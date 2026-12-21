@@ -258,6 +258,7 @@ class ValidationReport:
     url: str = ""
     source_files: int = 0
     overlap_matches: list[tuple[str, str, int, int, float]] = field(default_factory=list)
+    novel_code_pct: float | None = None
 
     @property
     def overall_status(self) -> str:
@@ -1013,15 +1014,22 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
             f"**{label}** `{pct:.0f}%` shared LOC ({shared}/{total} src files)"
             for label, _slug, shared, total, pct in report.overlap_matches[:3]
         )
+        if report.novel_code_pct is not None:
+            overlap_str += f"\nEst. Novel Code: **`~{report.novel_code_pct:.0f}%`** *(deduplicated vs anchors)*"
         fields.append({
             "name": "Codebase Overlap",
             "value": overlap_str,
             "inline": False,
         })
     elif report.tree_entries > 0:
+        novel_note = (
+            f" · Est. Novel Code: **`~{report.novel_code_pct:.0f}%`**"
+            if report.novel_code_pct is not None
+            else ""
+        )
         fields.append({
             "name": "Codebase Overlap",
-            "value": "Original / `<5%` shared source LOC vs Vodka, Larp, or advertised upstream.",
+            "value": f"Original / `<5%` shared source LOC vs configured anchors or advertised upstream{novel_note}.",
             "inline": False,
         })
 
@@ -1369,17 +1377,18 @@ class PublicRepoValidator:
         *,
         min_pct: float = 5.0,
         target_raw_url_fn: Callable[[str], str] | None = None,
-    ) -> list[tuple[str, str, int, int, float]]:
-        """Compute true line-verified shared LOC% against each reference repo.
+    ) -> tuple[list[tuple[str, str, int, int, float]], float | None]:
+        """Compute per-anchor line-verified shared LOC% and deduplicated novel code %.
 
         - Exact Git blob-SHA matches count as 100% shared without downloading.
-        - Path-matched files with different SHAs have their top-12 largest files fetched in
-          parallel from raw URLs and line-diffed (`line_overlap_ratio`), with the measured
-          ratio applied to smaller modified path matches.
+        - Path-matched (or unique-basename moved) files with different SHAs have their top-40
+          largest files fetched in parallel and line-diffed (`line_overlap_ratio`).
+        - Deduplicated novel code % takes the per-file max shared ratio across ALL anchors
+          (preventing double-counting when a repo vendors multiple anchors).
         """
         src_blobs = [(p, s, max(1, sz)) for p, s, sz in source_blobs if _is_source_file(p)]
         if not src_blobs:
-            return []
+            return [], None
 
         total_files = len(src_blobs)
         total_bytes = sum(sz for _, _, sz in src_blobs)
@@ -1426,6 +1435,8 @@ class PublicRepoValidator:
 
         # Cache fetched target files across multiple reference comparisons
         target_text_cache: dict[str, str] = {}
+        # Deduplicated per-file max shared ratio across all anchors (for Est. Novel Code %)
+        best_file_shared: dict[str, float] = {}
         matches: list[tuple[str, str, int, int, float]] = []
 
         for label, (ref_host, ref_slug, ref_branch, ref_shas, ref_norm_map) in ref_trees.items():
@@ -1465,6 +1476,7 @@ class PublicRepoValidator:
                 if sha and sha in ref_shas:
                     exact_bytes += sz
                     exact_files += 1
+                    best_file_shared[path] = 1.0
                 else:
                     ref_orig = ref_norm_map.get(_normalize_path(path))
                     if not ref_orig:
@@ -1482,7 +1494,7 @@ class PublicRepoValidator:
             if sampled:
                 diff_sem = asyncio.Semaphore(12)
 
-                async def _pair_ratio(t_path: str, r_path: str, sz: int) -> tuple[float, int]:
+                async def _pair_ratio(t_path: str, r_path: str, sz: int) -> tuple[str, float, int]:
                     async with diff_sem:
                         if t_path not in target_text_cache:
                             target_text_cache[t_path] = await _fetch_raw(
@@ -1491,15 +1503,20 @@ class PublicRepoValidator:
                         t_txt = target_text_cache[t_path]
                         r_txt = await _fetch_raw(ref_host, ref_slug, ref_branch, r_path)
                     if not t_txt or not r_txt:
-                        return (0.0, sz)
-                    return (line_overlap_ratio(t_txt, r_txt), sz)
+                        return (t_path, 0.0, sz)
+                    return (t_path, line_overlap_ratio(t_txt, r_txt), sz)
 
                 results = await asyncio.gather(*(_pair_ratio(tp, rp, sz) for tp, rp, sz in sampled))
-                for ratio, sz in results:
+                for t_path, ratio, sz in results:
                     sampled_shared_bytes += ratio * sz
                     sampled_total_bytes += sz
+                    if ratio > best_file_shared.get(t_path, 0.0):
+                        best_file_shared[t_path] = ratio
 
             avg_mod_ratio = (sampled_shared_bytes / sampled_total_bytes) if sampled_total_bytes else 0.0
+            for t_path, _, _ in rest:
+                if avg_mod_ratio > best_file_shared.get(t_path, 0.0):
+                    best_file_shared[t_path] = avg_mod_ratio
             rest_shared_bytes = sum(sz for _, _, sz in rest) * avg_mod_ratio
             total_shared_bytes = exact_bytes + sampled_shared_bytes + rest_shared_bytes
             pct = (100.0 * total_shared_bytes) / total_bytes if total_bytes else 0.0
@@ -1508,7 +1525,9 @@ class PublicRepoValidator:
                 matches.append((display_label, ref_slug, shared_files, total_files, pct))
 
         matches.sort(key=lambda item: (-item[4], item[0]))
-        return matches
+        union_shared_bytes = sum(sz * best_file_shared.get(p, 0.0) for p, _, sz in src_blobs)
+        novel_pct = max(0.0, min(100.0, 100.0 * (1.0 - (union_shared_bytes / total_bytes)))) if total_bytes else None
+        return matches, novel_pct
 
     def check_cooldown(self, channel_id: str) -> float:
         """Return remaining cooldown seconds (0.0 if ready)."""
@@ -1756,7 +1775,7 @@ class PublicRepoValidator:
                 except Exception as exc:
                     logger.debug("Skipped parent tree %s: %s", parent_slug, exc)
 
-            overlap_matches = await self._compute_line_verified_overlap(
+            overlap_matches, novel_code_pct = await self._compute_line_verified_overlap(
                 client, host, slug, default_branch, source_blobs, ref_trees
             )
 
@@ -1786,6 +1805,7 @@ class PublicRepoValidator:
         report.deep = deep
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
+        report.novel_code_pct = novel_code_pct
         if deep and deepseek is not None and getattr(deepseek, "enabled", False):
             report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
         return report
@@ -1966,7 +1986,7 @@ class PublicRepoValidator:
             def _gitlab_raw_url(path: str) -> str:
                 return f"https://{host}/{slug}/-/raw/{default_branch}/{quote(path, safe='/')}"
 
-            overlap_matches = await self._compute_line_verified_overlap(
+            overlap_matches, novel_code_pct = await self._compute_line_verified_overlap(
                 client,
                 host,
                 slug,
@@ -1994,6 +2014,7 @@ class PublicRepoValidator:
         report.deep = deep
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
+        report.novel_code_pct = novel_code_pct
         if deep and deepseek is not None and getattr(deepseek, "enabled", False):
             report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
         return report
@@ -2128,7 +2149,7 @@ class PublicRepoValidator:
                 return f"https://{seed_host}/raw/{rid}/{head_oid}/{path}"
 
             ref_trees = dict(await self._get_reference_trees(client, extra_anchors=extra_anchors))
-            overlap_matches = await self._compute_line_verified_overlap(
+            overlap_matches, novel_code_pct = await self._compute_line_verified_overlap(
                 client,
                 seed_host,
                 rid,
@@ -2155,6 +2176,7 @@ class PublicRepoValidator:
         report.deep = deep
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
+        report.novel_code_pct = novel_code_pct
         if deep and deepseek is not None and getattr(deepseek, "enabled", False):
             report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
         return report
@@ -2225,8 +2247,10 @@ async def _run_deep_audit(
     overlap_text = (
         ", ".join(f"{lbl} {pct:.0f}% shared LOC" for lbl, _, _, _, pct in report.overlap_matches[:3])
         if report.overlap_matches
-        else "<5% shared LOC vs Vodka/Larp/upstream"
+        else "<5% shared LOC vs configured anchors/upstream"
     )
+    if report.novel_code_pct is not None:
+        overlap_text += f" | Est. Novel Code: ~{report.novel_code_pct:.0f}% (deduplicated)"
     findings_text = "\n".join(
         f"- [{f.severity}] ({f.category}) {f.location}: {f.detail}" for f in report.findings[:10]
     ) or "None"
