@@ -22,6 +22,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from urllib.parse import quote
 
 import httpx
 
@@ -32,8 +33,54 @@ _GH_SLUG_RE = re.compile(
     r"^(?:https?://github\.com/)?([A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100})(?:\.git)?(?:(?:/tree/|@)([A-Za-z0-9_./-]+))?/?$"
 )
 _CUSTOM_HOST_RE = re.compile(
-    r"^https?://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100})(?:\.git)?(?:(?:/(?:src/branch|tree)/|@)([A-Za-z0-9_./-]+))?/?$"
+    r"^https?://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100})(?:\.git)?(?:(?:/(?:src/(?:branch|tag|commit)|tree)/|@)([A-Za-z0-9_./-]+))?/?$"
 )
+# GitLab URLs (supports nested subgroups `group/sub/repo`, `/-/tree/<branch>`, and `@<branch>`):
+# e.g. `https://gitlab.com/group/sub/repo/-/tree/main` or `https://gitlab.freedesktop.org/mesa/mesa`
+_GITLAB_URL_RE = re.compile(
+    r"^https?://([A-Za-z0-9.-]+)/((?:(?!-/)[A-Za-z0-9_.-]+/){1,5}(?!-(?:/|$))[A-Za-z0-9_.-]+?)(?:\.git)?(?:(?:/-/tree/|@)([A-Za-z0-9_./-]+))?/?$"
+)
+_GITLAB_HOSTS: frozenset[str] = frozenset({
+    "gitlab.com",
+    "salsa.debian.org",
+    "framagit.org",
+})
+_GITLAB_MAX_TREE_PAGES = 25
+_FORGEJO_MAX_TREE_PAGES = 10
+
+
+def _is_gitlab_host(host: str) -> bool:
+    """True for gitlab.com, `gitlab.*` subdomains, and known public GitLab instances."""
+    h = host.lower().split(":", 1)[0]
+    return h in _GITLAB_HOSTS or h.startswith("gitlab.")
+
+
+_GITLAB_LICENSE_MAP: dict[str, str] = {
+    "mit": "MIT",
+    "apache-2.0": "Apache-2.0",
+    "gpl-2.0": "GPL-2.0",
+    "gpl-3.0": "GPL-3.0",
+    "lgpl-2.1": "LGPL-2.1",
+    "lgpl-3.0": "LGPL-3.0",
+    "agpl-3.0": "AGPL-3.0",
+    "mpl-2.0": "MPL-2.0",
+    "bsd-2-clause": "BSD-2-Clause",
+    "bsd-3-clause": "BSD-3-Clause",
+    "isc": "ISC",
+    "unlicense": "Unlicense",
+    "zlib": "Zlib",
+    "cc0-1.0": "CC0-1.0",
+}
+
+
+def _normalize_gitlab_license(lic: Any) -> str:
+    """Normalize GitLab's lowercase project license key to canonical SPDX (or `NONE`)."""
+    if isinstance(lic, dict):
+        key = str(lic.get("key") or "").strip().lower()
+        if not key or key in ("other", "none", "unknown"):
+            return "NONE"
+        return _GITLAB_LICENSE_MAP.get(key, key.upper())
+    return "NONE"
 # Radicle URLs:
 # - Web explorer: `https://app.radicle.xyz/nodes/<seed>/rad:<rid>[/tree/<ref>]`
 # - Direct seed:  `https://<seed>/[api/v1/repos/]rad:<rid>[@<ref>]`
@@ -302,6 +349,16 @@ def parse_validate_args(
         if slug.endswith(".git"):
             slug = slug[:-4]
         return (f"{slug}@{branch}" if branch else slug, is_deep)
+    # GitLab URLs (known GitLab hosts or explicit `/-/tree/` branch syntax; supports subgroups).
+    gl_match = _GITLAB_URL_RE.match(repo_token)
+    if gl_match and (_is_gitlab_host(gl_match.group(1)) or "/-/tree/" in repo_token):
+        host = gl_match.group(1).lower()
+        slug = gl_match.group(2).rstrip("/")
+        branch = (gl_match.group(3) or "").strip("/")
+        if slug.endswith(".git"):
+            slug = slug[:-4]
+        base = f"https://{host}/{slug}"
+        return (f"{base}@{branch}" if branch else base, is_deep)
     custom_match = _CUSTOM_HOST_RE.match(repo_token)
     if custom_match:
         host = custom_match.group(1).lower()
@@ -1053,10 +1110,25 @@ class PublicRepoValidator:
                 deepseek=deepseek,
             )
 
-        # Parse host, owner/repo, and optional `@branch`
+        # Parse host, owner/repo (or GitLab group/sub/repo), and optional `@branch`
         host = "github.com"
         slug = repo_slug
         requested_branch = ""
+        gl_m = _GITLAB_URL_RE.match(repo_slug)
+        if gl_m and (_is_gitlab_host(gl_m.group(1)) or "/-/tree/" in repo_slug or gl_m.group(2).count("/") >= 2):
+            host = gl_m.group(1).lower()
+            slug = gl_m.group(2).rstrip("/")
+            requested_branch = (gl_m.group(3) or "").strip("/")
+            if slug.endswith(".git"):
+                slug = slug[:-4]
+            return await self._validate_gitlab(
+                host=host,
+                slug=slug,
+                requested_branch=requested_branch,
+                deep=deep,
+                deepseek=deepseek,
+            )
+
         custom_m = _CUSTOM_HOST_RE.match(repo_slug)
         if custom_m:
             host = custom_m.group(1).lower()
@@ -1064,6 +1136,14 @@ class PublicRepoValidator:
             requested_branch = (custom_m.group(3) or "").strip("/")
             if slug.endswith(".git"):
                 slug = slug[:-4]
+            if _is_gitlab_host(host):
+                return await self._validate_gitlab(
+                    host=host,
+                    slug=slug,
+                    requested_branch=requested_branch,
+                    deep=deep,
+                    deepseek=deepseek,
+                )
         else:
             gh_m = _GH_SLUG_RE.match(repo_slug)
             if gh_m:
@@ -1085,6 +1165,18 @@ class PublicRepoValidator:
         )
         async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
             meta_resp = await client.get(api_repo_url)
+            # Transparent fallback for self-hosted GitLab instances on arbitrary domains
+            # when Forgejo/Gitea `/api/v1/repos/` returns 404.
+            if meta_resp.status_code == 404 and not is_github:
+                gl_probe = await self._validate_gitlab(
+                    host=host,
+                    slug=slug,
+                    requested_branch=requested_branch,
+                    deep=deep,
+                    deepseek=deepseek,
+                )
+                if not gl_probe.error or "not found" not in gl_probe.error.lower():
+                    return gl_probe
             if meta_resp.status_code == 404:
                 return ValidationReport(
                     repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
@@ -1127,12 +1219,22 @@ class PublicRepoValidator:
                     if is_github
                     else f"https://{host}/api/v1/repos/{slug}/git/trees/{branch_name}"
                 )
-                t_resp = await client.get(t_url, params={"recursive": "1"})
                 t_paths: list[str] = []
                 t_shas: set[str] = set()
                 t_src: list[tuple[str, str, int]] = []
-                if t_resp.status_code == 200:
-                    for item in (t_resp.json().get("tree") or []):
+                max_pages = 1 if is_github else _FORGEJO_MAX_TREE_PAGES
+                for page in range(1, max_pages + 1):
+                    params: dict[str, str] = {"recursive": "1"}
+                    if not is_github and page > 1:
+                        params["page"] = str(page)
+                    t_resp = await client.get(t_url, params=params)
+                    if t_resp.status_code != 200:
+                        break
+                    data = t_resp.json()
+                    items = data.get("tree") or []
+                    if not items:
+                        break
+                    for item in items:
                         if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
                             p = str(item["path"])
                             s = str(item.get("sha") or "")
@@ -1142,6 +1244,8 @@ class PublicRepoValidator:
                                 t_shas.add(s)
                             if _is_source_file(p):
                                 t_src.append((p, s, sz))
+                    if is_github or not data.get("truncated"):
+                        break
                 return t_paths, t_shas, t_src
 
             tree_paths, tree_shas, source_blobs = await _fetch_tree(default_branch)
@@ -1226,6 +1330,213 @@ class PublicRepoValidator:
             license_spdx = _infer_license_from_files(file_contents)
         report = scan_tree_and_files(slug, default_branch, license_spdx, tree_paths, file_contents)
         report.host = host
+        report.deep = deep
+        report.source_files = len(source_blobs)
+        report.overlap_matches = overlap_matches
+        if deep and deepseek is not None and getattr(deepseek, "enabled", False):
+            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek)
+        return report
+
+    async def _validate_gitlab(
+        self,
+        *,
+        host: str,
+        slug: str,
+        requested_branch: str = "",
+        deep: bool = False,
+        deepseek: Any = None,
+    ) -> ValidationReport:
+        """Validate a public GitLab repository via GitLab REST API v4.
+
+        // INVARIANT (public-only-validation): never sends PRIVATE-TOKEN or Authorization
+        // headers, and rejects any project whose visibility is not `public`.
+        """
+        repo_url = f"https://{host}/{slug}"
+        encoded_slug = quote(slug, safe="")
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "axion-fluxer-bot-validator/1.0",
+        }
+        async with httpx.AsyncClient(timeout=15.0, headers=headers, follow_redirects=True) as client:
+            meta_resp = await client.get(
+                f"https://{host}/api/v4/projects/{encoded_slug}",
+                params={"license": "true"},
+            )
+            if meta_resp.status_code == 404:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host, url=repo_url,
+                    error="Repository not found or is private (only public repositories can be validated).",
+                )
+            if meta_resp.status_code in (403, 429):
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host, url=repo_url,
+                    error=f"{host} public API rate limit reached; try again shortly.",
+                )
+            if meta_resp.status_code >= 400:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host, url=repo_url,
+                    error=f"{host} API returned HTTP {meta_resp.status_code}.",
+                )
+
+            try:
+                meta: dict[str, Any] = meta_resp.json()
+            except ValueError:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host, url=repo_url,
+                    error=f"{host} returned a non-JSON response (may require browser verification or is not a GitLab API host).",
+                )
+            if not isinstance(meta, dict):
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host, url=repo_url,
+                    error=f"{host} returned an unexpected project metadata payload.",
+                )
+            if str(meta.get("visibility") or "").lower() != "public":
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host, url=repo_url,
+                    error="Private repositories are never audited.",
+                )
+
+            default_branch = requested_branch or str(meta.get("default_branch") or "main")
+            license_spdx = _normalize_gitlab_license(meta.get("license"))
+
+            async def _fetch_gl_tree(
+                proj_slug: str, branch_name: str
+            ) -> tuple[list[str], set[str], list[tuple[str, str, int]]]:
+                enc = quote(proj_slug, safe="")
+                t_url = f"https://{host}/api/v4/projects/{enc}/repository/tree"
+                t_paths: list[str] = []
+                t_shas: set[str] = set()
+                t_src: list[tuple[str, str, int]] = []
+
+                def _consume(items: Any) -> None:
+                    if not isinstance(items, list):
+                        return
+                    for item in items:
+                        if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
+                            p = str(item["path"])
+                            s = str(item.get("id") or "")
+                            t_paths.append(p)
+                            if s:
+                                t_shas.add(s)
+                            if _is_source_file(p):
+                                # GitLab tree API omits byte size; weight uniformly by file.
+                                t_src.append((p, s, 1))
+
+                first = await client.get(
+                    t_url,
+                    params={"ref": branch_name, "recursive": "true", "per_page": "100", "page": "1"},
+                )
+                if first.status_code != 200:
+                    return t_paths, t_shas, t_src
+                _consume(first.json())
+
+                try:
+                    total_pages = int(first.headers.get("x-total-pages") or "1")
+                except ValueError:
+                    total_pages = 1
+                total_pages = min(total_pages, _GITLAB_MAX_TREE_PAGES)
+                if total_pages > 1:
+                    sem = asyncio.Semaphore(8)
+
+                    async def _fetch_page(page_num: int) -> Any:
+                        async with sem:
+                            try:
+                                r = await client.get(
+                                    t_url,
+                                    params={
+                                        "ref": branch_name,
+                                        "recursive": "true",
+                                        "per_page": "100",
+                                        "page": str(page_num),
+                                    },
+                                )
+                                return r.json() if r.status_code == 200 else []
+                            except Exception:
+                                return []
+
+                    rest_pages = await asyncio.gather(*(_fetch_page(p) for p in range(2, total_pages + 1)))
+                    for page_items in rest_pages:
+                        _consume(page_items)
+                return t_paths, t_shas, t_src
+
+            tree_paths, tree_shas, source_blobs = await _fetch_gl_tree(slug, default_branch)
+
+            # Auto-fallback: if the default branch has 0 source files and no explicit branch was
+            # requested, inspect other branches to locate the real source branch.
+            if not source_blobs and not requested_branch:
+                try:
+                    bresp = await client.get(
+                        f"https://{host}/api/v4/projects/{encoded_slug}/repository/branches",
+                        params={"per_page": "10"},
+                    )
+                    if bresp.status_code == 200 and isinstance(bresp.json(), list):
+                        alt_names = [
+                            str(b["name"])
+                            for b in bresp.json()
+                            if isinstance(b, dict) and b.get("name") and str(b["name"]) != default_branch
+                        ]
+                        best_branch = default_branch
+                        best_tuple = (tree_paths, tree_shas, source_blobs)
+                        for bname in alt_names[:5]:
+                            cand = await _fetch_gl_tree(slug, bname)
+                            if len(cand[2]) > len(best_tuple[2]):
+                                best_branch = bname
+                                best_tuple = cand
+                        if best_branch != default_branch:
+                            default_branch = best_branch
+                            tree_paths, tree_shas, source_blobs = best_tuple
+                except Exception as exc:
+                    logger.debug("GitLab branch fallback check failed for %s: %s", slug, exc)
+
+            ref_trees = dict(await self._get_reference_trees(client))
+
+            # If this GitLab project is a fork, also compare against its upstream parent tree.
+            forked = meta.get("forked_from_project") if isinstance(meta.get("forked_from_project"), dict) else None
+            parent_slug = str(forked.get("path_with_namespace") or "").strip() if forked else ""
+            if parent_slug and parent_slug.lower() not in {s.lower() for s, _, _, _ in ref_trees.values()}:
+                parent_branch = str(forked.get("default_branch") or "main")
+                try:
+                    p_paths, p_shas, _ = await _fetch_gl_tree(parent_slug, parent_branch)
+                    p_norm = {_normalize_path(p): p for p in p_paths}
+                    if p_shas or p_norm:
+                        ref_trees[f"Upstream ({parent_slug})"] = (parent_slug, parent_branch, p_shas, p_norm)
+                except Exception as exc:
+                    logger.debug("Skipped GitLab parent tree %s: %s", parent_slug, exc)
+
+            def _gitlab_raw_url(path: str) -> str:
+                return f"https://{host}/{slug}/-/raw/{default_branch}/{quote(path, safe='/')}"
+
+            overlap_matches = await self._compute_line_verified_overlap(
+                client,
+                host,
+                slug,
+                default_branch,
+                source_blobs,
+                ref_trees,
+                target_raw_url_fn=_gitlab_raw_url,
+            )
+
+            file_contents: dict[str, str] = {}
+            for path in _select_files_to_fetch(tree_paths, deep=deep):
+                raw_url = _gitlab_raw_url(path)
+                try:
+                    fresp = await client.get(raw_url)
+                    if fresp.status_code == 200:
+                        file_contents[path] = fresp.text[:_MAX_FILE_BYTES]
+                except Exception as exc:
+                    logger.debug("Skipped fetching GitLab raw %s: %s", raw_url, exc)
+
+        if license_spdx == "NONE":
+            license_spdx = _infer_license_from_files(file_contents)
+        report = scan_tree_and_files(slug, default_branch, license_spdx, tree_paths, file_contents)
+        report.host = host
+        report.url = repo_url
         report.deep = deep
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches

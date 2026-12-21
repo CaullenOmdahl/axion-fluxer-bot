@@ -226,6 +226,34 @@ class RepoValidatorTests(unittest.TestCase):
             f"radicle://oak.radicle.garden/{rid}",
         )
 
+    def test_parse_gitlab_codeberg_and_codefloe_urls(self) -> None:
+        # GitLab (standard, nested subgroup, `/-/tree/<branch>`, and self-hosted `gitlab.*`)
+        self.assertEqual(
+            parse_validate_command("!validate https://gitlab.com/fdroid/fdroidclient"),
+            "https://gitlab.com/fdroid/fdroidclient",
+        )
+        self.assertEqual(
+            parse_validate_command("!validate https://gitlab.com/group/sub/project/-/tree/dev"),
+            "https://gitlab.com/group/sub/project@dev",
+        )
+        self.assertEqual(
+            parse_validate_command("!validate https://gitlab.freedesktop.org/mesa/mesa.git"),
+            "https://gitlab.freedesktop.org/mesa/mesa",
+        )
+        # Codeberg and Codefloe (Forgejo)
+        self.assertEqual(
+            parse_validate_command("!validate https://codeberg.org/forgejo/forgejo/src/branch/forgejo"),
+            "https://codeberg.org/forgejo/forgejo@forgejo",
+        )
+        self.assertEqual(
+            parse_validate_command("!validate https://codefloe.com/owner/repo"),
+            "https://codefloe.com/owner/repo",
+        )
+        self.assertEqual(
+            parse_validate_command("!validate https://codefloe.com/owner/repo/src/branch/dev"),
+            "https://codefloe.com/owner/repo@dev",
+        )
+
     def test_generic_bin_and_hud_font_not_hard_dmca_fail(self) -> None:
         report = scan_tree_and_files(
             "example/port",
