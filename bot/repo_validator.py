@@ -548,16 +548,23 @@ def scan_tree_and_files(
 
 
 def _select_files_to_fetch(tree_paths: list[str], *, deep: bool = False) -> list[str]:
-    """Pick highest-signal files (8 in fast mode, 16 in `--deep` mode)."""
-    max_files = 16 if deep else _MAX_FILES_TO_FETCH
+    """Pick highest-signal files (8 in fast mode, 20 in `--deep` mode)."""
+    max_files = 20 if deep else _MAX_FILES_TO_FETCH
     keywords = ("config", "settings", "options", "defaults", "present", "upscale", "framegen", "render", "swapchain")
     deep_keywords = ("shader", "ray", "shadow", "lod", "lighting", "post", "tonemap", "pipeline", "dlss", "fsr")
+    security_keywords = (
+        "telemetry", "analytics", "crash", "report", "update", "updater", "download",
+        "install", "network", "http", "webhook", "discord", "auth", "token", "login", "mod_browser",
+    )
     scored: list[tuple[int, str]] = []
     for path in tree_paths:
         lower = path.lower()
         base = lower.rsplit("/", 1)[-1]
         if base in ("license", "license.txt", "license.md", "license-mit", "license-apache", "copying"):
             scored.append((95, path))
+            continue
+        if deep and lower in ("readme.md", "readme.txt"):
+            scored.append((98, path))
             continue
         if not any(lower.endswith(ext) for ext in _CODE_EXTS):
             continue
@@ -568,6 +575,8 @@ def _select_files_to_fetch(tree_paths: list[str], *, deep: bool = False) -> list
             score += 40
         if any(k in lower for k in keywords):
             score += 60
+        if deep and any(k in lower for k in security_keywords):
+            score += 50
         if deep and any(k in lower for k in deep_keywords):
             score += 45
         if "test" in lower or "bench" in lower:
@@ -1334,7 +1343,7 @@ class PublicRepoValidator:
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
         if deep and deepseek is not None and getattr(deepseek, "enabled", False):
-            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek)
+            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
         return report
 
     async def _validate_gitlab(
@@ -1541,7 +1550,7 @@ class PublicRepoValidator:
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
         if deep and deepseek is not None and getattr(deepseek, "enabled", False):
-            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek)
+            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
         return report
 
     async def _validate_radicle(
@@ -1701,7 +1710,7 @@ class PublicRepoValidator:
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
         if deep and deepseek is not None and getattr(deepseek, "enabled", False):
-            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek)
+            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
         return report
 
 
@@ -1709,40 +1718,90 @@ async def _run_deep_audit(
     report: ValidationReport,
     file_contents: dict[str, str],
     deepseek: Any,
+    *,
+    tree_paths: list[str] | None = None,
 ) -> str:
-    """Run a concise, low-temperature DeepSeek V4.1 semantic check over sampled files."""
-    # Extract compact relevant lines (render/shader/RT/upscale/precision/budget) to keep prompt tight.
+    """Run a concise DeepSeek V4.1 semantic audit covering novelty, fidelity/DMCA, and security/privacy."""
     deep_re = re.compile(
         r"render_scale|resolution_scale|downscale|frame_?gen|fsr|dlss|upscal|mip_bias|lod_bias|"
         r"fp16|half_float|relaxed_precision|ray_count|max_bounces|skip_draw|skip_pass|streaming_budget",
         re.IGNORECASE,
     )
-    snippets: list[str] = []
-    for path, text in file_contents.items():
-        hits = []
-        for idx, line in enumerate(text.splitlines(), start=1):
-            if deep_re.search(line):
-                hits.append(f"L{idx}: {line.strip()[:120]}")
-            if len(hits) >= 6:
-                break
-        if hits:
-            snippets.append(f"## {path}\n" + "\n".join(hits))
-        if len(snippets) >= 8:
-            break
+    sec_re = re.compile(
+        r"reqwest|ureq|httpx|urllib|fetch\(|https?://|webhook|telemetry|analytics|crash_?report|"
+        r"sentry|posthog|upload|Command::new|powershell|cmd\.exe|eval\(|exec\(|base64|"
+        r"keyring|credential|cookie|discord\.com/api|auto_?update",
+        re.IGNORECASE,
+    )
 
-    findings_text = "\n".join(f"- [{f.severity}] ({f.category}) {f.location}: {f.detail}" for f in report.findings[:10]) or "None"
+    fidelity_snippets: list[str] = []
+    security_snippets: list[str] = []
+    readme_excerpt = ""
+
+    for path, text in file_contents.items():
+        low = path.lower()
+        if low in ("readme.md", "readme.txt") and not readme_excerpt:
+            # Strip badge/image lines so the excerpt focuses on actual project features & lineage
+            clean_lines = [
+                ln.strip()
+                for ln in text.splitlines()
+                if ln.strip() and not ln.strip().startswith(("[![", "!["))
+            ]
+            readme_excerpt = "\n".join(clean_lines)[:1200]
+            continue
+
+        f_hits: list[str] = []
+        s_hits: list[str] = []
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if len(f_hits) < 5 and deep_re.search(line):
+                f_hits.append(f"L{idx}: {line.strip()[:120]}")
+            if len(s_hits) < 5 and sec_re.search(line):
+                s_hits.append(f"L{idx}: {line.strip()[:120]}")
+            if len(f_hits) >= 5 and len(s_hits) >= 5:
+                break
+        if f_hits and len(fidelity_snippets) < 6:
+            fidelity_snippets.append(f"## {path}\n" + "\n".join(f_hits))
+        if s_hits and len(security_snippets) < 6:
+            security_snippets.append(f"## {path}\n" + "\n".join(s_hits))
+
+    # Summarize top-level layout (crates, apps, mods, patches) so the AI sees what's novel vs upstream
+    layout_summary = ""
+    if tree_paths:
+        top_dirs: set[str] = set()
+        for p in tree_paths:
+            parts = p.split("/")
+            if len(parts) >= 2 and parts[0] in ("crates", "apps", "mods", "patches"):
+                top_dirs.add(f"{parts[0]}/{parts[1]}")
+            elif len(parts) >= 2:
+                top_dirs.add(parts[0])
+        layout_summary = ", ".join(sorted(top_dirs)[:30])
+
+    overlap_text = (
+        ", ".join(f"{lbl} {pct:.0f}% shared LOC" for lbl, _, _, _, pct in report.overlap_matches[:3])
+        if report.overlap_matches
+        else "<5% shared LOC vs Vodka/Larp/upstream"
+    )
+    findings_text = "\n".join(
+        f"- [{f.severity}] ({f.category}) {f.location}: {f.detail}" for f in report.findings[:10]
+    ) or "None"
+
     prompt = (
-        f"Audit public repo `{report.repo}` (license: `{report.license_spdx}`).\n"
+        f"Audit public repo `{report.repo}` (license: `{report.license_spdx}`, {report.tree_entries} files, {report.source_files} src).\n"
+        f"Codebase overlap: {overlap_text}\n"
+        f"Top-level layout: {layout_summary or '(unknown)'}\n"
         f"Deterministic findings:\n{findings_text}\n\n"
-        f"Sampled rendering/config snippets:\n" + ("\n\n".join(snippets) if snippets else "(no rendering/config hits)") + "\n\n"
-        "In 2-3 short, plain-English sentences (ELI5, no code blocks), state:\n"
-        "1. Whether any fidelity shortcuts (forced downscaling, frame-gen ON by default, forced fp16/ray-count clamps, skipped passes) are actually enabled by default vs opt-in.\n"
-        "2. Whether any DMCA risk is Microsoft (platform/SDK/tables) or Publisher (game assets).\n"
-        "Be strictly fair and cite file names only when confirmed."
+        f"README excerpt:\n{readme_excerpt or '(none)'}\n\n"
+        f"Rendering/config snippets:\n" + ("\n\n".join(fidelity_snippets) if fidelity_snippets else "(none)") + "\n\n"
+        f"Network/security/telemetry snippets:\n" + ("\n\n".join(security_snippets) if security_snippets else "(none)") + "\n\n"
+        "Reply in EXACTLY 3 tight plain-English bullets (total <= 850 chars, NO code blocks, NO headings):\n"
+        "• **Novel / Upstream:** What makes this build notable or how it differs from upstream (or if it's a thin fork/patchset).\n"
+        "• **Fidelity & DMCA:** Confirm whether any fidelity shortcuts are default-on vs opt-in, and whether DMCA risk is Microsoft vs Publisher (or clean).\n"
+        "• **Security & Privacy:** Note any malware red flags, obfuscated/remote execution, outbound network calls, telemetry, crash reporting, or auto-updaters (state if opt-in vs default, or if none were spotted in sampled files).\n"
+        "Be strictly fair and cite file names only when directly confirmed in the snippets above."
     )
     try:
         return await deepseek._chat(
-            "You are a fair, concise ELI5 code auditor. Never invent findings not in the snippets.",
+            "You are a fair, concise ELI5 security and code auditor. Never invent findings not present in the provided snippets.",
             prompt,
             max_tokens=800,
         )
