@@ -1785,19 +1785,43 @@ async def _run_deep_audit(
         f"- [{f.severity}] ({f.category}) {f.location}: {f.detail}" for f in report.findings[:10]
     ) or "None"
 
+    has_fidelity_issues = report.fidelity_score < 100
+    has_dmca_issues = report.dmca_risk_score > 0
+    bullet_specs = [
+        "• **Novel / Upstream:** What makes this build notable or how it differs from upstream (or if it's a thin fork/patchset).",
+    ]
+    if has_fidelity_issues and has_dmca_issues:
+        bullet_specs.append(
+            "• **Fidelity & DMCA:** Confirm whether the flagged fidelity shortcuts are default-on vs opt-in, and whether DMCA risk is Microsoft vs Publisher."
+        )
+    elif has_fidelity_issues:
+        bullet_specs.append(
+            "• **Fidelity:** Confirm whether the flagged fidelity shortcuts (downscaling, frame-gen, fp16/ray-count clamps, skipped passes) are default-on vs opt-in."
+        )
+    elif has_dmca_issues:
+        bullet_specs.append(
+            "• **DMCA:** Clarify whether the flagged files are Microsoft (platform/SDK/tables) or Publisher (game assets) and whether provenance looks benign."
+        )
+    bullet_specs.append(
+        "• **Security & Privacy:** Note any malware red flags, obfuscated/remote execution, outbound network calls, telemetry, crash reporting, or auto-updaters (state if opt-in vs default, or if none were spotted in sampled files)."
+    )
+
+    fidelity_section = (
+        f"Rendering/config snippets:\n" + ("\n\n".join(fidelity_snippets) if fidelity_snippets else "(none)") + "\n\n"
+        if has_fidelity_issues
+        else ""
+    )
     prompt = (
         f"Audit public repo `{report.repo}` (license: `{report.license_spdx}`, {report.tree_entries} files, {report.source_files} src).\n"
         f"Codebase overlap: {overlap_text}\n"
         f"Top-level layout: {layout_summary or '(unknown)'}\n"
         f"Deterministic findings:\n{findings_text}\n\n"
         f"README excerpt:\n{readme_excerpt or '(none)'}\n\n"
-        f"Rendering/config snippets:\n" + ("\n\n".join(fidelity_snippets) if fidelity_snippets else "(none)") + "\n\n"
+        f"{fidelity_section}"
         f"Network/security/telemetry snippets:\n" + ("\n\n".join(security_snippets) if security_snippets else "(none)") + "\n\n"
-        "Reply in EXACTLY 3 tight plain-English bullets (total <= 850 chars, NO code blocks, NO headings):\n"
-        "• **Novel / Upstream:** What makes this build notable or how it differs from upstream (or if it's a thin fork/patchset).\n"
-        "• **Fidelity & DMCA:** Confirm whether any fidelity shortcuts are default-on vs opt-in, and whether DMCA risk is Microsoft vs Publisher (or clean).\n"
-        "• **Security & Privacy:** Note any malware red flags, obfuscated/remote execution, outbound network calls, telemetry, crash reporting, or auto-updaters (state if opt-in vs default, or if none were spotted in sampled files).\n"
-        "Be strictly fair and cite file names only when directly confirmed in the snippets above."
+        f"Reply in EXACTLY {len(bullet_specs)} tight plain-English bullets (total <= 850 chars, NO code blocks, NO headings):\n"
+        + "\n".join(bullet_specs)
+        + "\nBe strictly fair, do not expound on clean 100/100 fidelity or 0/100 DMCA scores, and cite file names only when directly confirmed."
     )
     try:
         return await deepseek._chat(
