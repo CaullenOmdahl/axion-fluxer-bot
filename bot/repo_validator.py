@@ -888,7 +888,7 @@ def compute_blob_overlap(
                     shared_bytes += sz
             pct = (100.0 * shared_bytes) / total_bytes if total_bytes else 0.0
             if pct >= min_pct:
-                matches.append((label, ref_slug, shared_files, total_files, pct))
+                matches.append((display_label, ref_slug, shared_files, total_files, pct))
         matches.sort(key=lambda item: (-item[4], item[0]))
         return matches
 
@@ -1087,11 +1087,87 @@ class PublicRepoValidator:
 
     def __init__(self) -> None:
         self._last_run: dict[str, float] = {}
-        # Per-anchor spec cache: spec_lower -> (fetched_at, ref_host, ref_slug, ref_branch, shas, norm_path -> orig_path)
-        self._ref_cache: dict[str, tuple[float, str, str, str, set[str], dict[str, str]]] = {}
+        # Per-anchor (spec_lower, ref) cache: (fetched_at, ref_host, ref_slug, ref_branch, shas, norm_path -> orig_path)
+        self._ref_cache: dict[tuple[str, str], tuple[float, str, str, str, set[str], dict[str, str]]] = {}
+        # Historical snapshot refs cache: (ref_host, ref_slug) -> (fetched_at, [(tag_or_short, ref_oid), ...])
+        self._snap_refs_cache: dict[tuple[str, str], tuple[float, list[tuple[str, str]]]] = {}
+
+    async def _list_historical_anchor_refs(
+        self, client: httpx.AsyncClient, ref_host: str, ref_slug: str, current_ref: str
+    ) -> list[tuple[str, str]]:
+        """Return up to 3 older release tags or commit checkpoints for version-drift matching (6h TTL)."""
+        key = (ref_host.lower(), ref_slug.lower())
+        now = time.monotonic()
+        cached = self._snap_refs_cache.get(key)
+        if cached and (now - cached[0]) < _REF_CACHE_TTL_SECONDS:
+            return cached[1]
+
+        snaps: list[tuple[str, str]] = []
+        try:
+            if ref_host.startswith("radicle://"):
+                seed = ref_host[len("radicle://"):]
+                r = await client.get(
+                    f"https://{seed}/api/v1/repos/{ref_slug}/commits",
+                    params={"perPage": "30"},
+                    headers={"Accept": "application/json"},
+                )
+                if r.status_code == 200 and isinstance(r.json(), list):
+                    commits = [c for c in r.json() if isinstance(c, dict) and c.get("id") and c["id"] != current_ref]
+                    # Prefer commits whose summary looks like a version/release (`0.x`, `v0.x`, `release`)
+                    rel_re = re.compile(r"\b(?:v?\d+\.\d+(?:\.\d+)?|release)\b", re.IGNORECASE)
+                    rel_picks = [
+                        (f"@{c['id'][:7]}", str(c["id"]))
+                        for c in commits
+                        if rel_re.search(str(c.get("summary") or ""))
+                    ]
+                    if rel_picks:
+                        snaps = rel_picks[:3]
+                    else:
+                        for idx in (4, 12, 24):
+                            if idx < len(commits):
+                                cid = str(commits[idx]["id"])
+                                snaps.append((f"@{cid[:7]}", cid))
+            elif ref_host == "github.com":
+                gh_h = {"Accept": "application/vnd.github+json", "User-Agent": "axion-fluxer-bot-validator/1.0"}
+                tr = await client.get(f"https://api.github.com/repos/{ref_slug}/tags", params={"per_page": "8"}, headers=gh_h)
+                if tr.status_code == 200 and isinstance(tr.json(), list) and tr.json():
+                    for t in tr.json()[:4]:
+                        name = str(t.get("name") or "")
+                        if name and name != current_ref:
+                            snaps.append((name, name))
+                    snaps = snaps[:3]
+                else:
+                    cr = await client.get(f"https://api.github.com/repos/{ref_slug}/commits", params={"per_page": "40"}, headers=gh_h)
+                    if cr.status_code == 200 and isinstance(cr.json(), list):
+                        commits = cr.json()
+                        for idx in (10, 22, 35):
+                            if idx < len(commits) and isinstance(commits[idx], dict) and commits[idx].get("sha"):
+                                sha = str(commits[idx]["sha"])
+                                snaps.append((f"@{sha[:7]}", sha))
+            elif _is_gitlab_host(ref_host):
+                enc = quote(ref_slug, safe="")
+                tr = await client.get(f"https://{ref_host}/api/v4/projects/{enc}/repository/tags", params={"per_page": "6"}, headers={"Accept": "application/json"})
+                if tr.status_code == 200 and isinstance(tr.json(), list) and tr.json():
+                    for t in tr.json()[:3]:
+                        name = str(t.get("name") or "")
+                        if name and name != current_ref:
+                            snaps.append((name, name))
+            else:
+                # Forgejo / Gitea
+                tr = await client.get(f"https://{ref_host}/api/v1/repos/{ref_slug}/tags", params={"limit": "6"}, headers={"Accept": "application/json"})
+                if tr.status_code == 200 and isinstance(tr.json(), list) and tr.json():
+                    for t in tr.json()[:3]:
+                        name = str(t.get("name") or "")
+                        if name and name != current_ref:
+                            snaps.append((name, name))
+        except Exception as exc:
+            logger.debug("Snapshot ref lookup failed for %s/%s: %s", ref_host, ref_slug, exc)
+
+        self._snap_refs_cache[key] = (now, snaps)
+        return snaps
 
     async def _fetch_single_anchor_tree(
-        self, client: httpx.AsyncClient, ref_spec: str
+        self, client: httpx.AsyncClient, ref_spec: str, *, ref_override: str = ""
     ) -> tuple[str, str, str, set[str], dict[str, str]] | None:
         """Fetch `(ref_host, ref_slug, ref_branch, shas, norm_map)` for GitHub, Forgejo, GitLab, or Radicle."""
         # 1. Radicle (`radicle://<seed>/rad:<rid>`)
@@ -1099,12 +1175,14 @@ class PublicRepoValidator:
         if rad_m:
             seed = rad_m.group(1).lower()
             rid = rad_m.group(2)
-            meta_r = await client.get(f"https://{seed}/api/v1/repos/{rid}", headers={"Accept": "application/json"})
-            if meta_r.status_code != 200:
-                return None
-            meta = meta_r.json()
-            proj = (meta.get("payloads") or {}).get("xyz.radicle.project") or {}
-            head_oid = str((proj.get("meta") or {}).get("head") or "")
+            head_oid = ref_override
+            if not head_oid:
+                meta_r = await client.get(f"https://{seed}/api/v1/repos/{rid}", headers={"Accept": "application/json"})
+                if meta_r.status_code != 200:
+                    return None
+                meta = meta_r.json()
+                proj = (meta.get("payloads") or {}).get("xyz.radicle.project") or {}
+                head_oid = str((proj.get("meta") or {}).get("head") or "")
             if not head_oid:
                 return None
             shas: set[str] = set()
@@ -1157,10 +1235,12 @@ class PublicRepoValidator:
             host = gl_m.group(1).lower()
             slug = gl_m.group(2).rstrip("/")
             enc = quote(slug, safe="")
-            mr = await client.get(f"https://{host}/api/v4/projects/{enc}", headers={"Accept": "application/json"})
-            if mr.status_code != 200:
-                return None
-            branch = str(mr.json().get("default_branch") or "main")
+            branch = ref_override
+            if not branch:
+                mr = await client.get(f"https://{host}/api/v4/projects/{enc}", headers={"Accept": "application/json"})
+                if mr.status_code != 200:
+                    return None
+                branch = str(mr.json().get("default_branch") or "main")
             shas, norm_map = set(), {}
             for page in range(1, 8):
                 tr = await client.get(
@@ -1188,10 +1268,12 @@ class PublicRepoValidator:
         if custom_m and custom_m.group(1).lower() != "github.com":
             host = custom_m.group(1).lower()
             slug = custom_m.group(2).rstrip("/")
-            mr = await client.get(f"https://{host}/api/v1/repos/{slug}", headers={"Accept": "application/json"})
-            if mr.status_code != 200:
-                return None
-            branch = str(mr.json().get("default_branch") or "main")
+            branch = ref_override
+            if not branch:
+                mr = await client.get(f"https://{host}/api/v1/repos/{slug}", headers={"Accept": "application/json"})
+                if mr.status_code != 200:
+                    return None
+                branch = str(mr.json().get("default_branch") or "main")
             shas, norm_map = set(), {}
             for page in range(1, _FORGEJO_MAX_TREE_PAGES + 1):
                 params: dict[str, str] = {"recursive": "1"}
@@ -1219,8 +1301,9 @@ class PublicRepoValidator:
             return (host, slug, branch, shas, norm_map) if (shas or norm_map) else None
 
         # 4. GitHub (`owner/repo`)
+        target_ref = ref_override or "HEAD"
         resp = await client.get(
-            f"https://api.github.com/repos/{ref_spec}/git/trees/HEAD",
+            f"https://api.github.com/repos/{ref_spec}/git/trees/{target_ref}",
             params={"recursive": "1"},
             headers={"Accept": "application/vnd.github+json", "User-Agent": "axion-fluxer-bot-validator/1.0"},
         )
@@ -1234,7 +1317,26 @@ class PublicRepoValidator:
                 if item.get("path"):
                     orig = str(item["path"])
                     norm_map.setdefault(_normalize_path(orig), orig)
-        return ("github.com", ref_spec, "HEAD", shas, norm_map) if (shas or norm_map) else None
+        return ("github.com", ref_spec, target_ref, shas, norm_map) if (shas or norm_map) else None
+
+    async def _get_cached_anchor_tree(
+        self, client: httpx.AsyncClient, ref_spec: str, *, ref_override: str = ""
+    ) -> tuple[str, str, str, set[str], dict[str, str]] | None:
+        key = (ref_spec.lower(), ref_override)
+        now = time.monotonic()
+        cached = self._ref_cache.get(key)
+        if cached and (now - cached[0]) < _REF_CACHE_TTL_SECONDS:
+            return (cached[1], cached[2], cached[3], cached[4], cached[5])
+        try:
+            fetched = await self._fetch_single_anchor_tree(client, ref_spec, ref_override=ref_override)
+            if fetched is not None:
+                self._ref_cache[key] = (now, *fetched)
+                return fetched
+        except Exception as exc:
+            logger.debug("Skipped reference tree %s@%s: %s", ref_spec, ref_override or "HEAD", exc)
+            if cached:
+                return (cached[1], cached[2], cached[3], cached[4], cached[5])
+        return None
 
     async def _get_reference_trees(
         self,
@@ -1242,7 +1344,6 @@ class PublicRepoValidator:
         extra_anchors: list[tuple[str, str]] | None = None,
     ) -> dict[str, tuple[str, str, str, set[str], dict[str, str]]]:
         """Fetch and cache Git blob SHAs + normalized-path maps for built-in + custom anchor repos (6h TTL)."""
-        now = time.monotonic()
         anchors: list[tuple[str, str]] = list(REFERENCE_REPOS)
         seen_labels = {lbl.lower() for lbl, _ in anchors}
         for label, slug in (extra_anchors or []):
@@ -1252,20 +1353,9 @@ class PublicRepoValidator:
 
         result: dict[str, tuple[str, str, str, set[str], dict[str, str]]] = {}
         for label, ref_spec in anchors:
-            key = ref_spec.lower()
-            cached = self._ref_cache.get(key)
-            if cached and (now - cached[0]) < _REF_CACHE_TTL_SECONDS:
-                result[label] = (cached[1], cached[2], cached[3], cached[4], cached[5])
-                continue
-            try:
-                fetched = await self._fetch_single_anchor_tree(client, ref_spec)
-                if fetched is not None:
-                    self._ref_cache[key] = (now, *fetched)
-                    result[label] = fetched
-            except Exception as exc:
-                logger.debug("Skipped reference tree %s: %s", ref_spec, exc)
-                if cached:
-                    result[label] = (cached[1], cached[2], cached[3], cached[4], cached[5])
+            fetched = await self._get_cached_anchor_tree(client, ref_spec)
+            if fetched is not None:
+                result[label] = fetched
         return result
 
     async def _compute_line_verified_overlap(
@@ -1311,10 +1401,28 @@ class PublicRepoValidator:
             try:
                 r = await client.get(url)
                 if r.status_code == 200:
-                    return r.text[:262_144]
+                    return r.text[:1_048_576]
             except Exception:
                 pass
             return ""
+
+        # Generic basenames that should NOT be used for moved-file basename fallback
+        generic_names = frozenset({
+            "mod.rs", "lib.rs", "main.rs", "build.rs", "config.rs", "settings.rs",
+            "types.rs", "utils.rs", "util.rs", "error.rs", "errors.rs", "tests.rs",
+            "index.ts", "index.js", "app.rs", "state.rs", "init.py", "__init__.py",
+        })
+
+        def _unique_basenames(norm_map: dict[str, str]) -> dict[str, str]:
+            counts: Counter[str] = Counter()
+            first: dict[str, str] = {}
+            for orig in norm_map.values():
+                base = orig.rsplit("/", 1)[-1].lower()
+                if base in generic_names or not _is_source_file(base):
+                    continue
+                counts[base] += 1
+                first.setdefault(base, orig)
+            return {b: p for b, p in first.items() if counts[b] == 1}
 
         # Cache fetched target files across multiple reference comparisons
         target_text_cache: dict[str, str] = {}
@@ -1323,6 +1431,32 @@ class PublicRepoValidator:
         for label, (ref_host, ref_slug, ref_branch, ref_shas, ref_norm_map) in ref_trees.items():
             if ref_slug.lower() == target_lower:
                 continue
+
+            # Version-drift check: if target has substantial path overlap with this anchor but
+            # <80% exact SHA matches against HEAD, check up to 3 cached older snapshots and lock
+            # onto whichever snapshot has the highest exact Git blob-SHA match count.
+            head_exact = sum(1 for _, sha, _ in src_blobs if sha and sha in ref_shas)
+            head_path = sum(1 for p, sha, _ in src_blobs if not (sha and sha in ref_shas) and _normalize_path(p) in ref_norm_map)
+            display_label = label
+            if (head_exact + head_path) >= 20 and head_exact < 0.80 * (head_exact + head_path):
+                ref_spec = (
+                    f"{ref_host}/{ref_slug}"
+                    if ref_host.startswith("radicle://")
+                    else (ref_slug if ref_host == "github.com" else f"https://{ref_host}/{ref_slug}")
+                )
+                hist_refs = await self._list_historical_anchor_refs(client, ref_host, ref_slug, ref_branch)
+                best_exact = head_exact
+                for snap_tag, snap_oid in hist_refs:
+                    cand = await self._get_cached_anchor_tree(client, ref_spec, ref_override=snap_oid)
+                    if cand is None:
+                        continue
+                    c_exact = sum(1 for _, sha, _ in src_blobs if sha and sha in cand[3])
+                    if c_exact > best_exact:
+                        best_exact = c_exact
+                        ref_host, ref_slug, ref_branch, ref_shas, ref_norm_map = cand
+                        display_label = f"{label} ({snap_tag})"
+
+            uniq_base = _unique_basenames(ref_norm_map)
             exact_bytes = 0
             exact_files = 0
             modified: list[tuple[str, str, int]] = []  # (target_path, ref_path, size)
@@ -1333,6 +1467,8 @@ class PublicRepoValidator:
                     exact_files += 1
                 else:
                     ref_orig = ref_norm_map.get(_normalize_path(path))
+                    if not ref_orig:
+                        ref_orig = uniq_base.get(path.rsplit("/", 1)[-1].lower())
                     if ref_orig:
                         modified.append((path, ref_orig, sz))
 
@@ -1369,7 +1505,7 @@ class PublicRepoValidator:
             pct = (100.0 * total_shared_bytes) / total_bytes if total_bytes else 0.0
             shared_files = exact_files + len(modified)
             if pct >= min_pct:
-                matches.append((label, ref_slug, shared_files, total_files, pct))
+                matches.append((display_label, ref_slug, shared_files, total_files, pct))
 
         matches.sort(key=lambda item: (-item[4], item[0]))
         return matches
