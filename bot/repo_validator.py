@@ -21,7 +21,7 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -34,6 +34,24 @@ _GH_SLUG_RE = re.compile(
 _CUSTOM_HOST_RE = re.compile(
     r"^https?://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100})(?:\.git)?(?:(?:/(?:src/branch|tree)/|@)([A-Za-z0-9_./-]+))?/?$"
 )
+# Radicle URLs:
+# - Web explorer: `https://app.radicle.xyz/nodes/<seed>/rad:<rid>[/tree/<ref>]`
+# - Direct seed:  `https://<seed>/[api/v1/repos/]rad:<rid>[@<ref>]`
+# - Bare RID:     `rad:<rid>[@<ref>]` (defaults to `seed.radicle.xyz`)
+_RADICLE_APP_RE = re.compile(
+    r"^https?://[A-Za-z0-9.-]+/nodes/([A-Za-z0-9.-]+(?::\d+)?)/(rad:[A-Za-z0-9]{10,64})(?:/tree/([A-Za-z0-9_./-]+))?/?$"
+)
+_RADICLE_SEED_RE = re.compile(
+    r"^https?://([A-Za-z0-9.-]+(?::\d+)?)/(?:api/v1/repos/)?(rad:[A-Za-z0-9]{10,64})(?:(?:/tree/|@)([A-Za-z0-9_./-]+))?/?$"
+)
+_RADICLE_URI_RE = re.compile(
+    r"^(rad:[A-Za-z0-9]{10,64})(?:@([A-Za-z0-9_./-]+))?$"
+)
+_RADICLE_SPEC_RE = re.compile(
+    r"^radicle://([A-Za-z0-9.-]+(?::\d+)?)/(rad:[A-Za-z0-9]{10,64})(?:@([A-Za-z0-9_./-]+))?$"
+)
+_DEFAULT_RADICLE_SEED = "seed.radicle.xyz"
+_RADICLE_MAX_TREE_DIRS = 60
 _VALIDATE_CMD_RE = re.compile(
     r"(?:^|\s)!validate(?:\s+(.*))?$",
     re.IGNORECASE,
@@ -161,6 +179,7 @@ class ValidationReport:
     deep: bool = False
     deep_summary: str = ""
     host: str = "github.com"
+    url: str = ""
     source_files: int = 0
     overlap_matches: list[tuple[str, str, int, int, float]] = field(default_factory=list)
 
@@ -249,8 +268,26 @@ def parse_validate_args(
 
     if not repo_token:
         return ("", is_deep)
-    # Accept `owner/repo[@branch]`, `https://github.com/owner/repo[/tree/branch]`,
-    # or `https://<forgejo-or-gitea-host>/owner/repo[/src/branch/<branch>]`
+    # Accept Radicle explorer/seed/RID links, GitHub `owner/repo[@branch]`,
+    # or `https://<forgejo-or-gitea-host>/owner/repo[/src/branch/<branch>]`.
+    rad_app = _RADICLE_APP_RE.match(repo_token)
+    if rad_app:
+        seed, rid, ref = rad_app.group(1).lower(), rad_app.group(2), (rad_app.group(3) or "").strip("/")
+        base = f"radicle://{seed}/{rid}"
+        return (f"{base}@{ref}" if ref else base, is_deep)
+    rad_seed = _RADICLE_SEED_RE.match(repo_token)
+    if rad_seed:
+        seed, rid, ref = rad_seed.group(1).lower(), rad_seed.group(2), (rad_seed.group(3) or "").strip("/")
+        base = f"radicle://{seed}/{rid}"
+        return (f"{base}@{ref}" if ref else base, is_deep)
+    rad_uri = _RADICLE_URI_RE.match(repo_token)
+    if rad_uri:
+        rid, ref = rad_uri.group(1), (rad_uri.group(2) or "").strip("/")
+        base = f"radicle://{_DEFAULT_RADICLE_SEED}/{rid}"
+        return (f"{base}@{ref}" if ref else base, is_deep)
+    rad_spec = _RADICLE_SPEC_RE.match(repo_token)
+    if rad_spec:
+        return (repo_token, is_deep)
     gh_match = _GH_SLUG_RE.match(repo_token)
     if gh_match:
         slug = gh_match.group(1).rstrip("/")
@@ -416,6 +453,10 @@ def _select_files_to_fetch(tree_paths: list[str], *, deep: bool = False) -> list
     scored: list[tuple[int, str]] = []
     for path in tree_paths:
         lower = path.lower()
+        base = lower.rsplit("/", 1)[-1]
+        if base in ("license", "license.txt", "license.md", "license-mit", "license-apache", "copying"):
+            scored.append((95, path))
+            continue
         if not any(lower.endswith(ext) for ext in _CODE_EXTS):
             continue
         score = 0
@@ -433,6 +474,39 @@ def _select_files_to_fetch(tree_paths: list[str], *, deep: bool = False) -> list
             scored.append((score, path))
     scored.sort(key=lambda item: (-item[0], len(item[1]), item[1]))
     return [path for _, path in scored[:max_files]]
+
+
+_CARGO_LICENSE_RE = re.compile(r'^\s*license\s*=\s*"([^"]+)"', re.MULTILINE)
+
+
+def _infer_license_from_files(file_contents: dict[str, str]) -> str:
+    """Infer an SPDX license string from `Cargo.toml` or `LICENSE*` files when API metadata omits it."""
+    for path, text in file_contents.items():
+        if path.lower() in ("cargo.toml", "pyproject.toml"):
+            m = _CARGO_LICENSE_RE.search(text)
+            if m:
+                return m.group(1).strip()
+    for path, text in file_contents.items():
+        base = path.lower().rsplit("/", 1)[-1]
+        if base in ("license", "license.txt", "license.md", "license-mit", "license-apache", "copying"):
+            head = text[:2000]
+            if "GNU GENERAL PUBLIC LICENSE" in head.upper():
+                if "VERSION 3" in head.upper():
+                    return "GPL-3.0"
+                if "VERSION 2" in head.upper():
+                    return "GPL-2.0"
+                return "GPL"
+            if "GNU AFFERO GENERAL PUBLIC LICENSE" in head.upper():
+                return "AGPL-3.0"
+            if "GNU LESSER GENERAL PUBLIC LICENSE" in head.upper():
+                return "LGPL-3.0"
+            if "APACHE LICENSE" in head.upper() and "2.0" in head:
+                return "Apache-2.0"
+            if "MIT LICENSE" in head.upper() or "PERMISSION IS HEREBY GRANTED, FREE OF CHARGE" in head.upper():
+                return "MIT"
+            if "MOZILLA PUBLIC LICENSE" in head.upper():
+                return "MPL-2.0"
+    return "NONE"
 
 
 def _score_bar(score: int, *, invert: bool = False) -> str:
@@ -700,7 +774,7 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
     return {
         "author": {"name": "Axion Validator"},
         "title": f"{report.repo} ({report.default_branch})",
-        "url": f"https://{report.host}/{report.repo}",
+        "url": report.url or f"https://{report.host}/{report.repo}",
         "color": color,
         "fields": fields,
         "timestamp": now_iso,
@@ -801,6 +875,7 @@ class PublicRepoValidator:
         ref_trees: dict[str, tuple[str, str, set[str], dict[str, str]]],
         *,
         min_pct: float = 5.0,
+        target_raw_url_fn: Callable[[str], str] | None = None,
     ) -> list[tuple[str, str, int, int, float]]:
         """Compute true line-verified shared LOC% against each reference repo.
 
@@ -818,12 +893,15 @@ class PublicRepoValidator:
         target_lower = target_slug.lower()
         target_is_gh = target_host == "github.com"
 
-        async def _fetch_raw(host: str, slug: str, branch: str, path: str) -> str:
-            url = (
-                f"https://raw.githubusercontent.com/{slug}/{branch}/{path}"
-                if host == "github.com"
-                else f"https://{host}/{slug}/raw/branch/{branch}/{path}"
-            )
+        async def _fetch_raw(host: str, slug: str, branch: str, path: str, *, is_target: bool = False) -> str:
+            if is_target and target_raw_url_fn is not None:
+                url = target_raw_url_fn(path)
+            else:
+                url = (
+                    f"https://raw.githubusercontent.com/{slug}/{branch}/{path}"
+                    if host == "github.com"
+                    else f"https://{host}/{slug}/raw/branch/{branch}/{path}"
+                )
             try:
                 r = await client.get(url)
                 if r.status_code == 200:
@@ -863,7 +941,7 @@ class PublicRepoValidator:
                 async def _pair_ratio(t_path: str, r_path: str, sz: int) -> tuple[float, int]:
                     if t_path not in target_text_cache:
                         target_text_cache[t_path] = await _fetch_raw(
-                            target_host if target_is_gh else target_host, target_slug, target_branch, t_path
+                            target_host, target_slug, target_branch, t_path, is_target=True
                         )
                     t_txt = target_text_cache[t_path]
                     r_txt = await _fetch_raw("github.com", ref_slug, ref_branch, r_path)
@@ -905,6 +983,30 @@ class PublicRepoValidator:
         """Fetch public metadata/tree/key files and run Axion's validation rules."""
         if channel_id:
             self._last_run[channel_id] = time.monotonic()
+
+        # Radicle HTTP seed node (`radicle://<seed>/rad:<rid>[@<ref>]` or direct URL/RID)
+        rad_m = (
+            _RADICLE_SPEC_RE.match(repo_slug)
+            or _RADICLE_APP_RE.match(repo_slug)
+            or _RADICLE_SEED_RE.match(repo_slug)
+        )
+        if rad_m:
+            return await self._validate_radicle(
+                seed_host=rad_m.group(1).lower(),
+                rid=rad_m.group(2),
+                requested_ref=(rad_m.group(3) or "").strip("/"),
+                deep=deep,
+                deepseek=deepseek,
+            )
+        rad_uri_m = _RADICLE_URI_RE.match(repo_slug)
+        if rad_uri_m:
+            return await self._validate_radicle(
+                seed_host=_DEFAULT_RADICLE_SEED,
+                rid=rad_uri_m.group(1),
+                requested_ref=(rad_uri_m.group(2) or "").strip("/"),
+                deep=deep,
+                deepseek=deepseek,
+            )
 
         # Parse host, owner/repo, and optional `@branch`
         host = "github.com"
@@ -1075,8 +1177,161 @@ class PublicRepoValidator:
                 except Exception as exc:
                     logger.debug("Skipped fetching %s: %s", raw_url, exc)
 
+        if license_spdx == "NONE":
+            license_spdx = _infer_license_from_files(file_contents)
         report = scan_tree_and_files(slug, default_branch, license_spdx, tree_paths, file_contents)
         report.host = host
+        report.deep = deep
+        report.source_files = len(source_blobs)
+        report.overlap_matches = overlap_matches
+        if deep and deepseek is not None and getattr(deepseek, "enabled", False):
+            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek)
+        return report
+
+    async def _validate_radicle(
+        self,
+        *,
+        seed_host: str,
+        rid: str,
+        requested_ref: str = "",
+        deep: bool = False,
+        deepseek: Any = None,
+    ) -> ValidationReport:
+        """Validate a public Radicle repository via `radicle-httpd` public JSON & raw endpoints.
+
+        Uses:
+        - `GET https://{seed_host}/api/v1/repos/{rid}` for project metadata & HEAD OID
+        - `GET https://{seed_host}/api/v1/repos/{rid}/tree/{oid}/{dir}` (BFS, capped at 60 dirs)
+        - `GET https://{seed_host}/raw/{rid}/{oid}/{path}` for sampled source files & line diffing
+        """
+        explorer_url = f"https://app.radicle.xyz/nodes/{seed_host}/{rid}"
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "axion-fluxer-bot-validator/1.0",
+        }
+        async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
+            meta_resp = await client.get(f"https://{seed_host}/api/v1/repos/{rid}")
+            if meta_resp.status_code == 404:
+                return ValidationReport(
+                    repo=rid, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=seed_host, url=explorer_url,
+                    error=f"Radicle repository not found on `{seed_host}` (or not seeded publicly).",
+                )
+            if meta_resp.status_code >= 400:
+                return ValidationReport(
+                    repo=rid, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=seed_host, url=explorer_url,
+                    error=f"Radicle seed `{seed_host}` returned HTTP {meta_resp.status_code}.",
+                )
+
+            meta: dict[str, Any] = meta_resp.json()
+            vis = meta.get("visibility") if isinstance(meta.get("visibility"), dict) else {}
+            if str(vis.get("type") or "").lower() == "private":
+                return ValidationReport(
+                    repo=rid, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=seed_host, url=explorer_url,
+                    error="Private repositories are never audited.",
+                )
+
+            payloads = meta.get("payloads") if isinstance(meta.get("payloads"), dict) else {}
+            proj = payloads.get("xyz.radicle.project") if isinstance(payloads.get("xyz.radicle.project"), dict) else {}
+            proj_data = proj.get("data") if isinstance(proj.get("data"), dict) else {}
+            proj_meta = proj.get("meta") if isinstance(proj.get("meta"), dict) else {}
+
+            repo_name = str(proj_data.get("name") or rid).strip() or rid
+            display_repo = f"{repo_name} ({rid})" if repo_name != rid else rid
+            default_branch = requested_ref or str(proj_data.get("defaultBranch") or "main")
+
+            # Resolve commit OID for tree/raw endpoints (supports branch name or 40-char commit SHA)
+            head_oid = str(proj_meta.get("head") or "")
+            if requested_ref:
+                refs_map = (meta.get("refs") or {}).get("refs") or {}
+                if isinstance(refs_map, dict) and f"refs/heads/{requested_ref}" in refs_map:
+                    head_oid = str(refs_map[f"refs/heads/{requested_ref}"])
+                elif re.fullmatch(r"[0-9a-fA-F]{7,40}", requested_ref):
+                    head_oid = requested_ref
+
+            if not head_oid:
+                return ValidationReport(
+                    repo=display_repo, default_branch=default_branch, license_spdx="NONE",
+                    files_scanned=0, tree_entries=0, host=seed_host, url=explorer_url,
+                    error=f"Could not resolve HEAD commit on Radicle seed `{seed_host}`.",
+                )
+
+            # Walk the Radicle git tree breadth-first (bounded concurrency & directory cap)
+            tree_paths: list[str] = []
+            source_blobs: list[tuple[str, str, int]] = []
+            sem = asyncio.Semaphore(8)
+            queue: list[str] = [""]
+            visited_dirs = 0
+            skip_dirs = frozenset({".git", "node_modules", "target", ".venv", "venv"})
+
+            async def _fetch_dir(dir_path: str) -> list[dict[str, Any]]:
+                url = (
+                    f"https://{seed_host}/api/v1/repos/{rid}/tree/{head_oid}/{dir_path}"
+                    if dir_path
+                    else f"https://{seed_host}/api/v1/repos/{rid}/tree/{head_oid}/"
+                )
+                async with sem:
+                    try:
+                        r = await client.get(url)
+                        if r.status_code == 200:
+                            entries = r.json().get("entries")
+                            return entries if isinstance(entries, list) else []
+                    except Exception as exc:
+                        logger.debug("Radicle tree dir %s failed: %s", dir_path, exc)
+                return []
+
+            while queue and visited_dirs < _RADICLE_MAX_TREE_DIRS:
+                batch = queue[: min(8, _RADICLE_MAX_TREE_DIRS - visited_dirs)]
+                queue = queue[len(batch):]
+                visited_dirs += len(batch)
+                results = await asyncio.gather(*(_fetch_dir(d) for d in batch))
+                for entries in results:
+                    for item in entries:
+                        if not isinstance(item, dict) or not item.get("path"):
+                            continue
+                        p = str(item["path"])
+                        kind = str(item.get("kind") or "")
+                        if kind == "tree":
+                            leaf = p.rsplit("/", 1)[-1].lower()
+                            if leaf not in skip_dirs:
+                                queue.append(p)
+                        elif kind == "blob":
+                            oid = str(item.get("oid") or "")
+                            tree_paths.append(p)
+                            if _is_source_file(p):
+                                # radicle-httpd tree entries omit byte size; weight uniformly by file.
+                                source_blobs.append((p, oid, 1))
+
+            def _radicle_raw_url(path: str) -> str:
+                return f"https://{seed_host}/raw/{rid}/{head_oid}/{path}"
+
+            ref_trees = dict(await self._get_reference_trees(client))
+            overlap_matches = await self._compute_line_verified_overlap(
+                client,
+                seed_host,
+                rid,
+                default_branch,
+                source_blobs,
+                ref_trees,
+                target_raw_url_fn=_radicle_raw_url,
+            )
+
+            file_contents: dict[str, str] = {}
+            for path in _select_files_to_fetch(tree_paths, deep=deep):
+                raw_url = _radicle_raw_url(path)
+                try:
+                    fresp = await client.get(raw_url)
+                    if fresp.status_code == 200:
+                        file_contents[path] = fresp.text[:_MAX_FILE_BYTES]
+                except Exception as exc:
+                    logger.debug("Skipped fetching Radicle raw %s: %s", raw_url, exc)
+
+        license_spdx = _infer_license_from_files(file_contents)
+        report = scan_tree_and_files(display_repo, default_branch, license_spdx, tree_paths, file_contents)
+        report.host = seed_host
+        report.url = explorer_url
         report.deep = deep
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches

@@ -6,7 +6,7 @@ Published publicly for full transparency into how **`Axion Validator` (`!validat
 
 ## Axion Validator (`@Axion !validate <repo>`)
 
-Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owner/repo[/tree/branch]`) and **Forgejo/Gitea** hosts (e.g., `https://git.gtahub.st/owner/repo`).
+Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owner/repo[/tree/branch]`), **Forgejo/Gitea** hosts (e.g., `https://git.gtahub.st/owner/repo`), and **Radicle** (`https://app.radicle.xyz/nodes/<seed>/rad:<rid>`, `https://<seed>/rad:<rid>`, or bare `rad:<rid>`).
 
 ### Deterministic Scoring Rubric (`bot/repo_validator.py`)
 

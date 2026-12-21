@@ -202,6 +202,21 @@ class RepoValidatorTests(unittest.TestCase):
         ratio = line_overlap_ratio(target, ref)
         self.assertAlmostEqual(ratio, 2.0 / 3.0, places=2)
 
+    def test_parse_radicle_urls_and_rids(self) -> None:
+        rid = "rad:zwTxygwuz5LDGBq255RA2CbNGrz8"
+        self.assertEqual(
+            parse_validate_command(f"!validate https://app.radicle.xyz/nodes/seed.radicle.xyz/{rid}"),
+            f"radicle://seed.radicle.xyz/{rid}",
+        )
+        self.assertEqual(
+            parse_validate_command(f"!validate https://seed.radicle.xyz/{rid}"),
+            f"radicle://seed.radicle.xyz/{rid}",
+        )
+        self.assertEqual(
+            parse_validate_command(f"!validate {rid}@main"),
+            f"radicle://seed.radicle.xyz/{rid}@main",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
