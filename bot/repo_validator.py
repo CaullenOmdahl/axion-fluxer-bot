@@ -67,9 +67,14 @@ _SUSPICIOUS_ASSET_EXTS: frozenset[str] = frozenset({
     ".zip", ".7z", ".rar",
     # Game asset / audio / texture / video containers
     ".rpf", ".pak", ".vpk", ".wad", ".dds", ".bnk", ".wem", ".xma", ".fsb", ".usm",
-    # Firmware, BIOS, microcode & console executables
-    ".bin", ".fw", ".elf", ".prx", ".sprx", ".self", ".nro", ".nso",
+    # Firmware, BIOS, microcode & console executables (generic `.bin` handled separately below)
+    ".fw", ".elf", ".prx", ".sprx", ".self", ".nro", ".nso",
 })
+# Clearly benign UI/HUD binary assets (e.g. bitmap font atlases) that are not DMCA/game dumps
+_BENIGN_BIN_RE = re.compile(
+    r"(?:^|/)(?:font|glyph|atlas|icon|cursor|palette|lut|ui_?font)[^/]*\.bin$",
+    re.IGNORECASE,
+)
 _SUSPICIOUS_PATH_RE = re.compile(
     r"(?:^|/)(?:prod\.keys|title\.keys|keyset|bootrom|bios|firmware|"
     r"bcpack_?tables?|decode_?tables?|d3d12_xs\.h|xg_xs\.h|dstorage_xs\.h|acphal|bink2|"
@@ -353,27 +358,53 @@ def scan_tree_and_files(
         )
 
     # 2. Tree-level DMCA / asset-policy & provenance check
-    # Note: `bcpack` decode tables alone are downgraded to WARN (+15 DMCA risk) so repos
-    # don't hard-FAIL solely for bcpack tables; any other proprietary binary/asset is FAIL.
+    # - Known console/game/SDK/executable extensions -> FAIL (+35 each).
+    # - Generic `.bin` files:
+    #   * Benign UI/HUD assets (`font.bin`, `atlas.bin`, etc.) -> ignored.
+    #   * `bcpack` decode tables -> WARN (+15, Microsoft).
+    #   * Restricted path fingerprints (`bootrom.bin`, `bios.bin`, `captures/*.bin`) -> FAIL (+35).
+    #   * Other opaque `.bin` data tables -> single grouped WARN (+15) so custom index/hash tables
+    #     don't stack to a false 100/100 DMCA FAIL.
+    opaque_bins: list[str] = []
     for path in tree_paths:
         lower = path.lower()
-        is_bcpack_only = "bcpack" in lower and lower.endswith(".bin")
         for ext in _SUSPICIOUS_ASSET_EXTS:
             if lower.endswith(ext):
                 report.findings.append(
                     Finding(
                         category="dmca",
-                        severity="WARN" if is_bcpack_only else "FAIL",
+                        severity="FAIL",
                         location=path,
-                        detail=(
-                            "Tracked BCPack decode table (Microsoft; WARN-only)."
-                            if is_bcpack_only
-                            else f"Tracked proprietary/binary/capture asset (`{ext}`)."
-                        ),
+                        detail=f"Tracked proprietary/binary/capture asset (`{ext}`).",
                     )
                 )
                 break
         else:
+            if lower.endswith(".bin"):
+                if _BENIGN_BIN_RE.search(path):
+                    continue
+                if "bcpack" in lower:
+                    report.findings.append(
+                        Finding(
+                            category="dmca",
+                            severity="WARN",
+                            location=path,
+                            detail="Tracked BCPack decode table (Microsoft; WARN-only).",
+                        )
+                    )
+                elif _SUSPICIOUS_PATH_RE.search(path):
+                    report.findings.append(
+                        Finding(
+                            category="dmca",
+                            severity="FAIL",
+                            location=path,
+                            detail="Path matches restricted SDK/key/capture/firmware binary.",
+                        )
+                    )
+                else:
+                    opaque_bins.append(path)
+                continue
+
             # Skip clean-room HLE/loader source files (e.g. `acphal.rs`, `bcpack_tables.rs`)
             # when matching path-keyword fingerprints; only flag non-source assets/headers/keys/dumps.
             is_clean_source = lower.endswith((".rs", ".py", ".ts", ".js", ".go", ".zig", ".md"))
@@ -391,6 +422,18 @@ def scan_tree_and_files(
                         ),
                     )
                 )
+
+    if opaque_bins:
+        sample = ", ".join(opaque_bins[:2])
+        more = f" (+{len(opaque_bins) - 2} more)" if len(opaque_bins) > 2 else ""
+        report.findings.append(
+            Finding(
+                category="dmca",
+                severity="WARN",
+                location=opaque_bins[0],
+                detail=f"Tracked opaque `.bin` data table(s) ({sample}{more}; provenance unverified, WARN-only).",
+            )
+        )
 
     # 3. Content-level checks (copyleft deps, downscaling/FPS cheats, framegen defaults)
     for path, text in file_contents.items():

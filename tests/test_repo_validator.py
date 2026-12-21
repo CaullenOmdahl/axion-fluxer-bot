@@ -226,6 +226,28 @@ class RepoValidatorTests(unittest.TestCase):
             f"radicle://oak.radicle.garden/{rid}",
         )
 
+    def test_generic_bin_and_hud_font_not_hard_dmca_fail(self) -> None:
+        report = scan_tree_and_files(
+            "example/port",
+            "main",
+            "GPL-3.0-or-later",
+            [
+                "crates/app/src/font.bin",
+                "first-uses/first-use.bin",
+                "first-uses/origins.bin",
+                "crates/formats/src/bcpack-tables.bin",
+                "crates/app/src/main.rs",
+            ],
+            {},
+        )
+        # font.bin ignored; opaque first-uses/*.bin grouped into 1 WARN (+15); bcpack WARN (+15) => 30/100 WARN
+        self.assertEqual(report.overall_status, "WARN")
+        self.assertEqual(report.dmca_risk_score, 30)
+        # Actual firmware/bios/capture .bin still hard-FAILs
+        bad = scan_tree_and_files("example/bad", "main", "MIT", ["roms/bootrom.bin"], {})
+        self.assertEqual(bad.overall_status, "FAIL")
+        self.assertEqual(bad.dmca_risk_score, 35)
+
 
 if __name__ == "__main__":
     unittest.main()
