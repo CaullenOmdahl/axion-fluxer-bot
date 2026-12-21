@@ -2,10 +2,12 @@ import unittest
 
 from bot.repo_validator import (
     compute_blob_overlap,
+    format_help_embed,
     format_validation_embed,
     format_validation_report,
     has_anchor_admin_role,
     has_validator_role,
+    is_help_command,
     line_overlap_ratio,
     parse_anchor_args,
     parse_validate_args,
@@ -296,6 +298,16 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertFalse(has_anchor_admin_role({"5"}, role_map))
         for rid in ("2", "3", "4"):
             self.assertTrue(has_anchor_admin_role({rid}, role_map))
+
+    def test_help_command_parsing_and_embed(self) -> None:
+        self.assertTrue(is_help_command("!help"))
+        self.assertFalse(is_help_command("!help", bot_user_id="123", require_mention=True))
+        self.assertTrue(is_help_command("<@123> !help", bot_user_id="123", require_mention=True))
+        self.assertTrue(is_help_command("@Axion !help", bot_user_id="123", require_mention=True))
+        ext = format_help_embed(is_external_guild=True)
+        home = format_help_embed(is_external_guild=False)
+        self.assertEqual(len(ext["fields"]), 2)
+        self.assertEqual(len(home["fields"]), 3)
 
 
 if __name__ == "__main__":

@@ -42,9 +42,11 @@ from bot.repo_validator import (
     MAX_CUSTOM_ANCHORS,
     REFERENCE_REPOS,
     PublicRepoValidator,
+    format_help_embed,
     format_validation_embed,
     has_anchor_admin_role,
     has_validator_role,
+    is_help_command,
     parse_anchor_args,
     parse_validate_args,
 )
@@ -318,6 +320,20 @@ class AxionBot:
         message_id = str(data.get("id", ""))
         content = str(data.get("content") or "")
         author_name = str(author.get("username") or author_id)
+
+        # --- Help Command (`@Axion !help` in external guilds, `!help` in home guild/DMs) ---
+        if event_name == "MESSAGE_CREATE" and is_help_command(
+            content,
+            self.fluxer.bot_user_id or "",
+            require_mention=is_external_guild,
+        ):
+            await self.fluxer.send_message(
+                channel_id,
+                "",
+                embeds=[format_help_embed(is_external_guild=is_external_guild)],
+                reply_to_message_id=message_id,
+            )
+            return
 
         # --- Anchor Repo Management (`@bot !anchor <list|add|remove>`) ---
         if event_name == "MESSAGE_CREATE":

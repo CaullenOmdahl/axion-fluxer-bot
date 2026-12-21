@@ -107,6 +107,10 @@ _ANCHOR_CMD_RE = re.compile(
     r"(?:^|\s)!anchor(?:\s+(.*))?$",
     re.IGNORECASE,
 )
+_HELP_CMD_RE = re.compile(
+    r"^(?:!help|help)$",
+    re.IGNORECASE,
+)
 MAX_CUSTOM_ANCHORS = 10
 
 # --- Rule 1: DMCA / Asset-Policy / Provenance Risk ---
@@ -458,6 +462,78 @@ def parse_anchor_args(
             return ("add", label, slug)
         return ("add", "", "")
     return ("help", "", "")
+
+
+def is_help_command(
+    content: str,
+    bot_user_id: str = "",
+    *,
+    require_mention: bool = False,
+) -> bool:
+    """True when `content` invokes `@Axion !help` (or bare `!help` in home guild/DMs)."""
+    text = (content or "").strip()
+    if not text:
+        return False
+    mentioned = bool(
+        (bot_user_id and (f"<@{bot_user_id}>" in text or f"<@!{bot_user_id}>" in text))
+        or re.match(r"^@axion\b", text, re.IGNORECASE)
+    )
+    if require_mention and not mentioned:
+        return False
+    cleaned = re.sub(r"<@!?\d+>", "", text)
+    cleaned = re.sub(r"^@axion\b[:,]?\s*", "", cleaned.strip(), flags=re.IGNORECASE).strip()
+    if require_mention:
+        return bool(_HELP_CMD_RE.match(cleaned))
+    return cleaned.lower() == "!help"
+
+
+def format_help_embed(*, is_external_guild: bool = False) -> dict[str, Any]:
+    """Build a Fluxer rich embed listing available bot commands."""
+    prefix = "@Axion " if is_external_guild else ""
+    fields: list[dict[str, Any]] = [
+        {
+            "name": "Repository Validator",
+            "value": (
+                f"• `{prefix}!validate <repo>` — audit Hardware Fidelity, DMCA Risk, Line-Verified Shared LOC, and AI Deep Audit.\n"
+                "• **Supported hosts:** GitHub (`owner/repo`, `owner/repo@branch`), GitLab (`https://gitlab.com/...`), "
+                "Forgejo/Gitea (`https://git.gtahub.st/owner/repo`), and Radicle (`https://radicle.network/nodes/<seed>/rad:<rid>` or `rad:<rid>`).\n"
+                "• **Roles:** Helper, Moderator, Admin, Lead Dev, Veteran Tester, or bot owner."
+            ),
+            "inline": False,
+        },
+        {
+            "name": "Anchor Repos (LOC Overlap)",
+            "value": (
+                f"• `{prefix}!anchor list` — show built-in (`Vodka`, `Larp`) and custom anchor repos.\n"
+                f"• `{prefix}!anchor add [label] <owner/repo>` — add a custom GitHub anchor *(Moderator / Admin / Lead Dev)*.\n"
+                f"• `{prefix}!anchor remove <label>` — remove a custom anchor *(Moderator / Admin / Lead Dev)*."
+            ),
+            "inline": False,
+        },
+    ]
+    if not is_external_guild:
+        fields.append(
+            {
+                "name": "Axion Community",
+                "value": (
+                    "• `!link <github_username>` — link Fluxer ↔ GitHub and mint a Contributor Kit code (best in DM).\n"
+                    "• `!whoami` — show your linked GitHub account.\n"
+                    "• `!mystrikes` — check your moderation strike count.\n"
+                    "• Mention `@Axion` with a question to ask the Axion help-desk assistant."
+                ),
+                "inline": False,
+            }
+        )
+    return {
+        "author": {"name": "Axion Validator"},
+        "title": "Command Reference",
+        "url": "https://github.com/CaullenOmdahl/axion-fluxer-bot",
+        "color": 0x3498DB,
+        "fields": fields,
+        "footer": {
+            "text": "Open-source rubric & code: github.com/CaullenOmdahl/axion-fluxer-bot"
+        },
+    }
 
 
 def scan_tree_and_files(
