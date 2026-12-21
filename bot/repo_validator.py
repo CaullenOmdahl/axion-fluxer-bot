@@ -51,7 +51,7 @@ _RADICLE_SPEC_RE = re.compile(
     r"^radicle://([A-Za-z0-9.-]+(?::\d+)?)/(rad:[A-Za-z0-9]{10,64})(?:@([A-Za-z0-9_./-]+))?$"
 )
 _DEFAULT_RADICLE_SEED = "seed.radicle.xyz"
-_RADICLE_MAX_TREE_DIRS = 60
+_RADICLE_MAX_TREE_DIRS = 250
 _VALIDATE_CMD_RE = re.compile(
     r"(?:^|\s)!validate(?:\s+(.*))?$",
     re.IGNORECASE,
@@ -1260,13 +1260,21 @@ class PublicRepoValidator:
                     error=f"Could not resolve HEAD commit on Radicle seed `{seed_host}`.",
                 )
 
-            # Walk the Radicle git tree breadth-first (bounded concurrency & directory cap)
+            # Walk the Radicle git tree breadth-first (bounded concurrency & directory cap).
+            # Prioritize `crates/` and `apps/` so core Rust source trees are always walked first
+            # before auxiliary dirs (`assets/`, `docs/`, `nix/`, `mods/`, etc.).
             tree_paths: list[str] = []
             source_blobs: list[tuple[str, str, int]] = []
-            sem = asyncio.Semaphore(8)
+            sem = asyncio.Semaphore(16)
             queue: list[str] = [""]
             visited_dirs = 0
             skip_dirs = frozenset({".git", "node_modules", "target", ".venv", "venv"})
+
+            def _dir_priority(path: str) -> tuple[int, int, str]:
+                low = path.lower()
+                if low == "crates" or low.startswith("crates/") or low == "apps" or low.startswith("apps/") or low == "src" or low.startswith("src/"):
+                    return (0, low.count("/"), low)
+                return (1, low.count("/"), low)
 
             async def _fetch_dir(dir_path: str) -> list[dict[str, Any]]:
                 url = (
@@ -1285,7 +1293,8 @@ class PublicRepoValidator:
                 return []
 
             while queue and visited_dirs < _RADICLE_MAX_TREE_DIRS:
-                batch = queue[: min(8, _RADICLE_MAX_TREE_DIRS - visited_dirs)]
+                queue.sort(key=_dir_priority)
+                batch = queue[: min(16, _RADICLE_MAX_TREE_DIRS - visited_dirs)]
                 queue = queue[len(batch):]
                 visited_dirs += len(batch)
                 results = await asyncio.gather(*(_fetch_dir(d) for d in batch))
