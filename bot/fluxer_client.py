@@ -182,6 +182,12 @@ class FluxerClient:
         resp = await self._request("POST", f"/channels/{channel_id}/messages", json=payload)
         if resp.status_code in (200, 201):
             return resp.json()
+        # If the replied-to message was deleted mid-scan, retry once without message_reference.
+        if resp.status_code == 404 and reply_to_message_id and "UNKNOWN_MESSAGE" in resp.text:
+            payload.pop("message_reference", None)
+            resp = await self._request("POST", f"/channels/{channel_id}/messages", json=payload)
+            if resp.status_code in (200, 201):
+                return resp.json()
         logger.warning("send_message(%s) failed: HTTP %s %s", channel_id, resp.status_code, resp.text[:250])
         return None
 

@@ -442,24 +442,25 @@ def parse_anchor_args(
     if sub in ("remove", "rm", "del", "delete"):
         return ("remove", tokens[1] if len(tokens) >= 2 else "", "")
     if sub == "add":
+        # Reuse `parse_validate_args` so anchors accept GitHub, GitLab, Forgejo/Gitea, and Radicle URLs.
+        def _normalize_anchor(raw_tok: str) -> str:
+            parsed = parse_validate_args(f"!validate {raw_tok}")
+            if not parsed or not parsed[0]:
+                return ""
+            return parsed[0].split("@", 1)[0]
+
         if len(tokens) == 2:
-            gh_m = _GH_SLUG_RE.match(tokens[1])
-            if not gh_m:
+            spec = _normalize_anchor(tokens[1])
+            if not spec:
                 return ("add", "", "")
-            slug = gh_m.group(1).rstrip("/")
-            if slug.endswith(".git"):
-                slug = slug[:-4]
-            label = slug.split("/")[-1][:32]
-            return ("add", label, slug)
+            label = spec.rstrip("/").rsplit("/", 1)[-1][:32]
+            return ("add", label, spec)
         if len(tokens) >= 3:
             label = re.sub(r"[^A-Za-z0-9_.-]", "", tokens[1])[:32]
-            gh_m = _GH_SLUG_RE.match(tokens[2])
-            if not label or not gh_m:
+            spec = _normalize_anchor(tokens[2])
+            if not label or not spec:
                 return ("add", "", "")
-            slug = gh_m.group(1).rstrip("/")
-            if slug.endswith(".git"):
-                slug = slug[:-4]
-            return ("add", label, slug)
+            return ("add", label, spec)
         return ("add", "", "")
     return ("help", "", "")
 
@@ -505,7 +506,7 @@ def format_help_embed(*, is_external_guild: bool = False) -> dict[str, Any]:
             "name": "Anchor Repos (LOC Overlap)",
             "value": (
                 f"• `{prefix}!anchor list` — show built-in (`Vodka`, `Larp`) and custom anchor repos.\n"
-                f"• `{prefix}!anchor add [label] <owner/repo>` — add a custom GitHub anchor *(Moderator / Admin / Lead Dev)*.\n"
+                f"• `{prefix}!anchor add [label] <repo_or_url>` — add a GitHub, GitLab, Forgejo, or Radicle anchor *(Moderator / Admin / Lead Dev)*.\n"
                 f"• `{prefix}!anchor remove <label>` — remove a custom anchor *(Moderator / Admin / Lead Dev)*."
             ),
             "inline": False,
@@ -1086,14 +1087,150 @@ class PublicRepoValidator:
 
     def __init__(self) -> None:
         self._last_run: dict[str, float] = {}
-        # Per-anchor slug cache: slug_lower -> (fetched_at, slug, branch, shas, norm_path -> orig_path)
-        self._ref_cache: dict[str, tuple[float, str, str, set[str], dict[str, str]]] = {}
+        # Per-anchor spec cache: spec_lower -> (fetched_at, ref_host, ref_slug, ref_branch, shas, norm_path -> orig_path)
+        self._ref_cache: dict[str, tuple[float, str, str, str, set[str], dict[str, str]]] = {}
+
+    async def _fetch_single_anchor_tree(
+        self, client: httpx.AsyncClient, ref_spec: str
+    ) -> tuple[str, str, str, set[str], dict[str, str]] | None:
+        """Fetch `(ref_host, ref_slug, ref_branch, shas, norm_map)` for GitHub, Forgejo, GitLab, or Radicle."""
+        # 1. Radicle (`radicle://<seed>/rad:<rid>`)
+        rad_m = _RADICLE_SPEC_RE.match(ref_spec) or _RADICLE_APP_RE.match(ref_spec) or _RADICLE_SEED_RE.match(ref_spec)
+        if rad_m:
+            seed = rad_m.group(1).lower()
+            rid = rad_m.group(2)
+            meta_r = await client.get(f"https://{seed}/api/v1/repos/{rid}", headers={"Accept": "application/json"})
+            if meta_r.status_code != 200:
+                return None
+            meta = meta_r.json()
+            proj = (meta.get("payloads") or {}).get("xyz.radicle.project") or {}
+            head_oid = str((proj.get("meta") or {}).get("head") or "")
+            if not head_oid:
+                return None
+            shas: set[str] = set()
+            norm_map: dict[str, str] = {}
+            sem = asyncio.Semaphore(16)
+            queue: list[str] = [""]
+            visited = 0
+            skip_dirs = frozenset({".git", "node_modules", "target", ".venv", "venv"})
+
+            def _prio(p: str) -> tuple[int, int, str]:
+                lo = p.lower()
+                if lo in ("crates", "apps", "src") or lo.startswith(("crates/", "apps/", "src/")):
+                    return (0, lo.count("/"), lo)
+                return (1, lo.count("/"), lo)
+
+            async def _dir(d: str) -> list[dict[str, Any]]:
+                u = f"https://{seed}/api/v1/repos/{rid}/tree/{head_oid}/{d}" if d else f"https://{seed}/api/v1/repos/{rid}/tree/{head_oid}/"
+                async with sem:
+                    try:
+                        r = await client.get(u, headers={"Accept": "application/json"})
+                        if r.status_code == 200:
+                            e = r.json().get("entries")
+                            return e if isinstance(e, list) else []
+                    except Exception:
+                        pass
+                return []
+
+            while queue and visited < _RADICLE_MAX_TREE_DIRS:
+                queue.sort(key=_prio)
+                batch = queue[: min(16, _RADICLE_MAX_TREE_DIRS - visited)]
+                queue = queue[len(batch):]
+                visited += len(batch)
+                for entries in await asyncio.gather(*(_dir(d) for d in batch)):
+                    for item in entries:
+                        if not isinstance(item, dict) or not item.get("path"):
+                            continue
+                        p = str(item["path"])
+                        if item.get("kind") == "tree":
+                            if p.rsplit("/", 1)[-1].lower() not in skip_dirs:
+                                queue.append(p)
+                        elif item.get("kind") == "blob":
+                            if item.get("oid"):
+                                shas.add(str(item["oid"]))
+                            norm_map.setdefault(_normalize_path(p), p)
+            return (f"radicle://{seed}", rid, head_oid, shas, norm_map) if (shas or norm_map) else None
+
+        # 2. GitLab (`https://gitlab.com/...`)
+        gl_m = _GITLAB_URL_RE.match(ref_spec)
+        if gl_m and (_is_gitlab_host(gl_m.group(1)) or gl_m.group(2).count("/") >= 2):
+            host = gl_m.group(1).lower()
+            slug = gl_m.group(2).rstrip("/")
+            enc = quote(slug, safe="")
+            mr = await client.get(f"https://{host}/api/v4/projects/{enc}", headers={"Accept": "application/json"})
+            if mr.status_code != 200:
+                return None
+            branch = str(mr.json().get("default_branch") or "main")
+            shas, norm_map = set(), {}
+            for page in range(1, 8):
+                tr = await client.get(
+                    f"https://{host}/api/v4/projects/{enc}/repository/tree",
+                    params={"ref": branch, "recursive": "true", "per_page": "100", "page": str(page)},
+                    headers={"Accept": "application/json"},
+                )
+                if tr.status_code != 200:
+                    break
+                items = tr.json()
+                if not isinstance(items, list) or not items:
+                    break
+                for item in items:
+                    if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
+                        p = str(item["path"])
+                        if item.get("id"):
+                            shas.add(str(item["id"]))
+                        norm_map.setdefault(_normalize_path(p), p)
+                if len(items) < 100:
+                    break
+            return (host, slug, branch, shas, norm_map) if (shas or norm_map) else None
+
+        # 3. Forgejo / Gitea (`https://<host>/<owner>/<repo>`)
+        custom_m = _CUSTOM_HOST_RE.match(ref_spec)
+        if custom_m and custom_m.group(1).lower() != "github.com":
+            host = custom_m.group(1).lower()
+            slug = custom_m.group(2).rstrip("/")
+            mr = await client.get(f"https://{host}/api/v1/repos/{slug}", headers={"Accept": "application/json"})
+            if mr.status_code != 200:
+                return None
+            branch = str(mr.json().get("default_branch") or "main")
+            tr = await client.get(
+                f"https://{host}/api/v1/repos/{slug}/git/trees/{branch}",
+                params={"recursive": "1"},
+                headers={"Accept": "application/json"},
+            )
+            if tr.status_code != 200:
+                return None
+            shas, norm_map = set(), {}
+            for item in (tr.json().get("tree") or []):
+                if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
+                    p = str(item["path"])
+                    if item.get("sha"):
+                        shas.add(str(item["sha"]))
+                    norm_map.setdefault(_normalize_path(p), p)
+            return (host, slug, branch, shas, norm_map) if (shas or norm_map) else None
+
+        # 4. GitHub (`owner/repo`)
+        resp = await client.get(
+            f"https://api.github.com/repos/{ref_spec}/git/trees/HEAD",
+            params={"recursive": "1"},
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "axion-fluxer-bot-validator/1.0"},
+        )
+        if resp.status_code != 200:
+            return None
+        shas, norm_map = set(), {}
+        for item in (resp.json().get("tree") or []):
+            if isinstance(item, dict) and item.get("type") == "blob":
+                if item.get("sha"):
+                    shas.add(str(item["sha"]))
+                if item.get("path"):
+                    orig = str(item["path"])
+                    norm_map.setdefault(_normalize_path(orig), orig)
+        return ("github.com", ref_spec, "HEAD", shas, norm_map) if (shas or norm_map) else None
 
     async def _get_reference_trees(
         self,
         client: httpx.AsyncClient,
         extra_anchors: list[tuple[str, str]] | None = None,
-    ) -> dict[str, tuple[str, str, set[str], dict[str, str]]]:
+    ) -> dict[str, tuple[str, str, str, set[str], dict[str, str]]]:
         """Fetch and cache Git blob SHAs + normalized-path maps for built-in + custom anchor repos (6h TTL)."""
         now = time.monotonic()
         anchors: list[tuple[str, str]] = list(REFERENCE_REPOS)
@@ -1103,40 +1240,22 @@ class PublicRepoValidator:
                 anchors.append((label, slug))
                 seen_labels.add(label.lower())
 
-        ref_headers = {
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "axion-fluxer-bot-validator/1.0",
-        }
-        result: dict[str, tuple[str, str, set[str], dict[str, str]]] = {}
-        for label, ref_slug in anchors:
-            key = ref_slug.lower()
+        result: dict[str, tuple[str, str, str, set[str], dict[str, str]]] = {}
+        for label, ref_spec in anchors:
+            key = ref_spec.lower()
             cached = self._ref_cache.get(key)
             if cached and (now - cached[0]) < _REF_CACHE_TTL_SECONDS:
-                result[label] = (cached[1], cached[2], cached[3], cached[4])
+                result[label] = (cached[1], cached[2], cached[3], cached[4], cached[5])
                 continue
             try:
-                resp = await client.get(
-                    f"https://api.github.com/repos/{ref_slug}/git/trees/HEAD",
-                    params={"recursive": "1"},
-                    headers=ref_headers,
-                )
-                if resp.status_code == 200:
-                    shas: set[str] = set()
-                    norm_map: dict[str, str] = {}
-                    for item in (resp.json().get("tree") or []):
-                        if isinstance(item, dict) and item.get("type") == "blob":
-                            if item.get("sha"):
-                                shas.add(str(item["sha"]))
-                            if item.get("path"):
-                                orig = str(item["path"])
-                                norm_map.setdefault(_normalize_path(orig), orig)
-                    if shas or norm_map:
-                        self._ref_cache[key] = (now, ref_slug, "HEAD", shas, norm_map)
-                        result[label] = (ref_slug, "HEAD", shas, norm_map)
+                fetched = await self._fetch_single_anchor_tree(client, ref_spec)
+                if fetched is not None:
+                    self._ref_cache[key] = (now, *fetched)
+                    result[label] = fetched
             except Exception as exc:
-                logger.debug("Skipped reference tree %s: %s", ref_slug, exc)
+                logger.debug("Skipped reference tree %s: %s", ref_spec, exc)
                 if cached:
-                    result[label] = (cached[1], cached[2], cached[3], cached[4])
+                    result[label] = (cached[1], cached[2], cached[3], cached[4], cached[5])
         return result
 
     async def _compute_line_verified_overlap(
@@ -1146,7 +1265,7 @@ class PublicRepoValidator:
         target_slug: str,
         target_branch: str,
         source_blobs: list[tuple[str, str, int]],
-        ref_trees: dict[str, tuple[str, str, set[str], dict[str, str]]],
+        ref_trees: dict[str, tuple[str, str, str, set[str], dict[str, str]]],
         *,
         min_pct: float = 5.0,
         target_raw_url_fn: Callable[[str], str] | None = None,
@@ -1170,12 +1289,15 @@ class PublicRepoValidator:
         async def _fetch_raw(host: str, slug: str, branch: str, path: str, *, is_target: bool = False) -> str:
             if is_target and target_raw_url_fn is not None:
                 url = target_raw_url_fn(path)
+            elif host.startswith("radicle://"):
+                seed = host[len("radicle://"):]
+                url = f"https://{seed}/raw/{slug}/{branch}/{path}"
+            elif host == "github.com":
+                url = f"https://raw.githubusercontent.com/{slug}/{branch}/{path}"
+            elif _is_gitlab_host(host):
+                url = f"https://{host}/api/v4/projects/{quote(slug, safe='')}/repository/files/{quote(path, safe='')}/raw?ref={quote(branch, safe='')}"
             else:
-                url = (
-                    f"https://raw.githubusercontent.com/{slug}/{branch}/{path}"
-                    if host == "github.com"
-                    else f"https://{host}/{slug}/raw/branch/{branch}/{path}"
-                )
+                url = f"https://{host}/{slug}/raw/branch/{branch}/{path}"
             try:
                 r = await client.get(url)
                 if r.status_code == 200:
@@ -1188,7 +1310,7 @@ class PublicRepoValidator:
         target_text_cache: dict[str, str] = {}
         matches: list[tuple[str, str, int, int, float]] = []
 
-        for label, (ref_slug, ref_branch, ref_shas, ref_norm_map) in ref_trees.items():
+        for label, (ref_host, ref_slug, ref_branch, ref_shas, ref_norm_map) in ref_trees.items():
             if ref_slug.lower() == target_lower:
                 continue
             exact_bytes = 0
@@ -1218,7 +1340,7 @@ class PublicRepoValidator:
                             target_host, target_slug, target_branch, t_path, is_target=True
                         )
                     t_txt = target_text_cache[t_path]
-                    r_txt = await _fetch_raw("github.com", ref_slug, ref_branch, r_path)
+                    r_txt = await _fetch_raw(ref_host, ref_slug, ref_branch, r_path)
                     if not t_txt or not r_txt:
                         return (0.0, sz)
                     return (line_overlap_ratio(t_txt, r_txt), sz)
@@ -1461,7 +1583,7 @@ class PublicRepoValidator:
             # If this repo is an advertised fork, also compare against its upstream parent tree.
             parent_info = meta.get("parent") if isinstance(meta.get("parent"), dict) else None
             parent_slug = str(parent_info.get("full_name") or "").strip() if parent_info else ""
-            if parent_slug and parent_slug.lower() not in {s.lower() for s, _, _, _ in ref_trees.values()}:
+            if parent_slug and parent_slug.lower() not in {s.lower() for _, s, _, _, _ in ref_trees.values()}:
                 parent_branch = str(parent_info.get("default_branch") or "HEAD")
                 parent_tree_url = (
                     f"https://api.github.com/repos/{parent_slug}/git/trees/{parent_branch}"
@@ -1481,7 +1603,7 @@ class PublicRepoValidator:
                                     orig = str(item["path"])
                                     pnorm.setdefault(_normalize_path(orig), orig)
                         if pshas or pnorm:
-                            ref_trees[f"Upstream ({parent_slug})"] = (parent_slug, parent_branch, pshas, pnorm)
+                            ref_trees[f"Upstream ({parent_slug})"] = (host, parent_slug, parent_branch, pshas, pnorm)
                 except Exception as exc:
                     logger.debug("Skipped parent tree %s: %s", parent_slug, exc)
 
@@ -1490,18 +1612,23 @@ class PublicRepoValidator:
             )
 
             file_contents: dict[str, str] = {}
-            for path in _select_files_to_fetch(tree_paths, deep=deep):
+            fetch_sem = asyncio.Semaphore(8)
+
+            async def _grab_file(path: str) -> None:
                 raw_url = (
                     f"https://raw.githubusercontent.com/{slug}/{default_branch}/{path}"
                     if is_github
                     else f"https://{host}/{slug}/raw/branch/{default_branch}/{path}"
                 )
-                try:
-                    fresp = await client.get(raw_url)
-                    if fresp.status_code == 200:
-                        file_contents[path] = fresp.text[:_MAX_FILE_BYTES]
-                except Exception as exc:
-                    logger.debug("Skipped fetching %s: %s", raw_url, exc)
+                async with fetch_sem:
+                    try:
+                        fresp = await client.get(raw_url)
+                        if fresp.status_code == 200:
+                            file_contents[path] = fresp.text[:_MAX_FILE_BYTES]
+                    except Exception as exc:
+                        logger.debug("Skipped fetching %s: %s", raw_url, exc)
+
+            await asyncio.gather(*(_grab_file(p) for p in _select_files_to_fetch(tree_paths, deep=deep)))
 
         if license_spdx == "NONE":
             license_spdx = _infer_license_from_files(file_contents)
@@ -1677,13 +1804,13 @@ class PublicRepoValidator:
             # If this GitLab project is a fork, also compare against its upstream parent tree.
             forked = meta.get("forked_from_project") if isinstance(meta.get("forked_from_project"), dict) else None
             parent_slug = str(forked.get("path_with_namespace") or "").strip() if forked else ""
-            if parent_slug and parent_slug.lower() not in {s.lower() for s, _, _, _ in ref_trees.values()}:
+            if parent_slug and parent_slug.lower() not in {s.lower() for _, s, _, _, _ in ref_trees.values()}:
                 parent_branch = str(forked.get("default_branch") or "main")
                 try:
                     p_paths, p_shas, _ = await _fetch_gl_tree(parent_slug, parent_branch)
                     p_norm = {_normalize_path(p): p for p in p_paths}
                     if p_shas or p_norm:
-                        ref_trees[f"Upstream ({parent_slug})"] = (parent_slug, parent_branch, p_shas, p_norm)
+                        ref_trees[f"Upstream ({parent_slug})"] = (host, parent_slug, parent_branch, p_shas, p_norm)
                 except Exception as exc:
                     logger.debug("Skipped GitLab parent tree %s: %s", parent_slug, exc)
 

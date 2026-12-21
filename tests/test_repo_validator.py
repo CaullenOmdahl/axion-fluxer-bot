@@ -289,6 +289,15 @@ class RepoValidatorTests(unittest.TestCase):
             parse_anchor_args("@Axion !anchor add https://github.com/KevRojo/MiniXS", bot_user_id="123", require_mention=True),
             ("add", "MiniXS", "KevRojo/MiniXS"),
         )
+        # Forgejo and Radicle URLs also work as anchors
+        self.assertEqual(
+            parse_anchor_args("!anchor add PengVIn https://git.gtahub.st/joshdude/PengVIn"),
+            ("add", "PengVIn", "https://git.gtahub.st/joshdude/PengVIn"),
+        )
+        self.assertEqual(
+            parse_anchor_args("!anchor add PengVIn https://radicle.network/nodes/oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b"),
+            ("add", "PengVIn", "radicle://oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b"),
+        )
         self.assertEqual(parse_anchor_args("!anchor remove MiniXS"), ("remove", "MiniXS", ""))
         self.assertEqual(parse_anchor_args("!anchor list"), ("list", "", ""))
         self.assertIsNone(parse_anchor_args("!anchor list", bot_user_id="123", require_mention=True))
