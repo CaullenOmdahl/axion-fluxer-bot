@@ -1,0 +1,207 @@
+import unittest
+
+from bot.repo_validator import (
+    compute_blob_overlap,
+    format_validation_embed,
+    format_validation_report,
+    has_validator_role,
+    line_overlap_ratio,
+    parse_validate_args,
+    parse_validate_command,
+    scan_tree_and_files,
+)
+
+
+class RepoValidatorTests(unittest.TestCase):
+    def test_parse_validate_command_external_requires_mention(self) -> None:
+        self.assertIsNone(
+            parse_validate_command("!validate CaullenOmdahl/Axion", "12345", require_mention=True)
+        )
+        self.assertEqual(
+            parse_validate_command("<@12345> !validate CaullenOmdahl/Axion", "12345", require_mention=True),
+            "CaullenOmdahl/Axion",
+        )
+        self.assertEqual(
+            parse_validate_command(
+                "<@!12345> !validate https://github.com/octocat/Hello-World.git",
+                "12345",
+                require_mention=True,
+            ),
+            "octocat/Hello-World",
+        )
+        self.assertEqual(
+            parse_validate_command("<@12345> !validate", "12345", require_mention=True),
+            "",
+        )
+
+    def test_parse_validate_command_home_guild_no_mention_needed(self) -> None:
+        self.assertEqual(
+            parse_validate_command("!validate CaullenOmdahl/Axion", "12345", require_mention=False),
+            "CaullenOmdahl/Axion",
+        )
+        self.assertEqual(
+            parse_validate_args("<@12345> !validate --deep Kosko4578/yotikz", "12345", require_mention=True),
+            ("Kosko4578/yotikz", True),
+        )
+        self.assertEqual(
+            parse_validate_args("!validate Kosko4578/yotikz --deep", "12345", require_mention=False),
+            ("Kosko4578/yotikz", True),
+        )
+
+    def test_clean_repo_passes(self) -> None:
+        report = scan_tree_and_files(
+            "example/clean-emu",
+            "main",
+            "MIT",
+            ["Cargo.toml", "src/main.rs", "src/render.rs"],
+            {
+                "Cargo.toml": '[package]\nname = "clean-emu"\nlicense = "MIT"\n',
+                "src/render.rs": (
+                    "pub const render_scale: f32 = 1.0;\n"
+                    "pub const frame_gen_default: bool = false;\n"
+                    "pub const mip_bias: f32 = 0.0;\n"
+                ),
+            },
+        )
+        self.assertEqual(report.overall_status, "PASS")
+        self.assertEqual(report.category_status("dmca"), "PASS")
+        self.assertEqual(report.category_status("license"), "PASS")
+        self.assertEqual(report.category_status("parity"), "PASS")
+        self.assertEqual(report.category_status("framegen"), "PASS")
+        self.assertEqual(report.fidelity_score, 100)
+        self.assertEqual(report.dmca_risk_score, 0)
+        embed = format_validation_embed(report)
+        self.assertEqual(embed["color"], 0x2ECC71)
+        self.assertEqual(embed["fields"][0]["name"], "Hardware Fidelity")
+        self.assertIn("100/100", embed["fields"][0]["value"])
+        self.assertIn("0/100", embed["fields"][1]["value"])
+
+    def test_flags_dmca_license_downscale_and_framegen(self) -> None:
+        # Non-copyleft repo (MIT) with GPL manifest reference -> license FAIL
+        report = scan_tree_and_files(
+            "example/sus-emu",
+            "main",
+            "MIT",
+            ["Cargo.toml", "assets/prod.keys", "captures/dump.xvd", "src/config.rs"],
+            {
+                "Cargo.toml": '[package]\nname = "sus"\nlicense = "GPL-3.0"\n',
+                "src/config.rs": (
+                    "pub const render_scale: f32 = 0.5;\n"
+                    "pub const frame_gen_default: bool = true;\n"
+                ),
+            },
+        )
+        self.assertEqual(report.overall_status, "FAIL")
+        self.assertEqual(report.category_status("dmca"), "FAIL")
+        self.assertEqual(report.category_status("license"), "FAIL")
+        self.assertEqual(report.category_status("parity"), "FAIL")
+        self.assertEqual(report.category_status("framegen"), "FAIL")
+        self.assertEqual(report.fidelity_score, 55)  # 100 - 20 (parity FAIL) - 25 (framegen FAIL)
+        self.assertEqual(report.dmca_risk_score, 95)  # 35*2 (dmca FAILs) + 25 (license FAIL)
+        embed = format_validation_embed(report)
+        self.assertEqual(embed["color"], 0xE74C3C)
+        self.assertIn("55/100", embed["fields"][0]["value"])
+        self.assertIn("95/100", embed["fields"][1]["value"])
+
+        # Copyleft repo (GPL-3.0) referencing GPL-3.0 in its own manifest -> license PASS
+        gpl_report = scan_tree_and_files(
+            "example/gpl-emu",
+            "main",
+            "GPL-3.0",
+            ["Cargo.toml"],
+            {"Cargo.toml": '[package]\nname = "gpl-emu"\nlicense = "GPL-3.0"\n'},
+        )
+        self.assertEqual(gpl_report.category_status("license"), "PASS")
+
+        # Bundled proprietary DLL, game archive, and bcpack table -> DMCA FAIL (85/100: 35+35+15)
+        blob_report = scan_tree_and_files(
+            "example/blobs-emu",
+            "main",
+            "MIT",
+            ["vendor/dstorage.dll", "data/world.rpf", "tables/bcpack_tables.bin"],
+            {},
+        )
+        self.assertEqual(blob_report.category_status("dmca"), "FAIL")
+        self.assertEqual(blob_report.dmca_risk_score, 85)
+
+        # Clean-room Rust HLE/loader source files (`acphal.rs`, `bcpack_tables.rs`) must NOT false-positive
+        axion_like = scan_tree_and_files(
+            "CaullenOmdahl/Axion",
+            "main",
+            "LicenseRef-Axion-Source-Available-1.0",
+            ["crates/axion-hle/src/exports/acphal.rs", "crates/axion-runtime/src/bcpack_tables.rs"],
+            {},
+        )
+        self.assertEqual(axion_like.overall_status, "PASS")
+        self.assertEqual(axion_like.dmca_risk_score, 0)
+
+        # Repo with ONLY bcpack-tables.bin -> WARN (15/100), not FAIL
+        bcpack_only = scan_tree_and_files(
+            "example/bcpack-only",
+            "main",
+            "GPL-3.0",
+            ["crates/formats/src/bcpack-tables.bin"],
+            {},
+        )
+        self.assertEqual(bcpack_only.overall_status, "WARN")
+        self.assertEqual(bcpack_only.dmca_risk_score, 15)
+
+        # Custom Forgejo/Gitea host URL and explicit branch syntax parse cleanly
+        self.assertEqual(
+            parse_validate_args("!validate https://git.gtahub.st/gimzzy/GimzzyLarp", "12345", require_mention=False),
+            ("https://git.gtahub.st/gimzzy/GimzzyLarp", False),
+        )
+        self.assertEqual(
+            parse_validate_args("!validate linkoovosh/LA-Port@larp", "12345", require_mention=False),
+            ("linkoovosh/LA-Port@larp", False),
+        )
+        self.assertEqual(
+            parse_validate_args("!validate https://github.com/linkoovosh/LA-Port/tree/larp", "12345", require_mention=False),
+            ("linkoovosh/LA-Port@larp", False),
+        )
+
+    def test_validator_role_gate(self) -> None:
+        role_map = {
+            "1": "Member",
+            "2": "Helper",
+            "3": "Moderator",
+            "4": "Admin",
+            "5": "Lead Dev",
+            "6": "Veteran Tester",
+        }
+        self.assertFalse(has_validator_role({"1"}, role_map))
+        for rid in ("2", "3", "4", "5", "6"):
+            self.assertTrue(has_validator_role({rid}, role_map), f"role {rid} should be allowed")
+
+    def test_codebase_blob_overlap(self) -> None:
+        refs = {
+            "Vodka": ("skuza-oss/vodka", {"a", "b", "c", "d"}, {"crates/<pkg>-hle/src/a.rs", "crates/<pkg>-gpu/src/b.rs"}),
+            "Larp": ("larp-more-better/larp-more-better", {"c", "d", "e", "f"}, {"crates/<pkg>-hle/src/a.rs"}),
+        }
+        matches = compute_blob_overlap("someone/fork", {"a", "b", "c", "x"}, refs)
+        self.assertEqual(len(matches), 2)
+        self.assertEqual(matches[0][0], "Vodka")
+        self.assertAlmostEqual(matches[0][4], 75.0)
+        # Renamed fork with different SHAs still matches via normalized structural paths
+        renamed = compute_blob_overlap(
+            "someone/renamed-fork",
+            {"z1", "z2"},
+            refs,
+            target_paths={"crates/myfork-hle/src/a.rs", "crates/myfork-gpu/src/b.rs"},
+        )
+        self.assertEqual(renamed[0][0], "Vodka")
+        self.assertAlmostEqual(renamed[0][4], 100.0)
+        # Self-comparison is skipped
+        self_matches = compute_blob_overlap("skuza-oss/vodka", {"a", "b", "c", "d"}, refs)
+        self.assertEqual([m[0] for m in self_matches], ["Larp"])
+
+    def test_line_overlap_ratio_true_loc(self) -> None:
+        ref = "let x = larp_init();\nlet y = compute_frame(x);\nreturn y;\n"
+        # Renamed crate prefix (darner_init vs larp_init) + 1 rewritten line -> 2/3 shared LOC
+        target = "let x = darner_init();\nlet y = compute_frame(x);\nlet z = custom_rewrite();\n"
+        ratio = line_overlap_ratio(target, ref)
+        self.assertAlmostEqual(ratio, 2.0 / 3.0, places=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

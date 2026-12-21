@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.db
+.env
+.env.*
+docs_public/*
+!docs_public/.gitkeep
+bot/owner_notes.md
+.venv/
+venv/

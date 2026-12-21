@@ -1,0 +1,11 @@
+# Railway upload ignore list (intentionally excludes git/venv/local DBs while
+# keeping private runtime docs_public/ and bot/owner_notes.md for production deploys).
+.git/
+__pycache__/
+*.py[cod]
+*.db
+.env
+.env.*
+.venv/
+venv/
+tests/

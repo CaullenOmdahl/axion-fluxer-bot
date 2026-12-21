@@ -1,0 +1,714 @@
+"""
+Entrypoint for the Axion Fluxer Moderation, Memory & Intelligent Agent Bot.
+
+Pipeline on MESSAGE_CREATE / MESSAGE_UPDATE:
+1. Ignore bots & system messages.
+2. Handle #verify (!verify grants Verified role and cleans up).
+3. Handle staff utility commands (!modstatus, !strikes <user_id>, !docs).
+4. Layer 1 (deterministic, <1ms): block magnets, warez domains, shorteners,
+   dangerous attachments, and untrusted public links; detect gray-area triggers.
+5. Layer 2 (DeepSeek V4.1): classify gray-area messages into SAFE / THIN_LINE /
+   VIOLATION. THIN_LINE posts a Legal Caution (no strike); VIOLATION deletes +
+   applies the strike escalation ladder (with Muted role fallback) and logs to #mod-log.
+6. Layer 3 (assistant). Who gets what is decided by access.py:
+   - the server owner: anything, in DMs or the server, including server changes;
+   - staff: moderation and Axion questions; contributors: Axion questions;
+   - verified members: Axion questions in the server, no DMs;
+   - everyone else: nothing.
+   Risky actions are held until the same person replies "yes" (see `_answer_pending`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import signal
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from typing import Any
+
+from bot.access import TIER_LABEL, Tier, resolve_tier
+from bot.admin_tools import Action, AdminTools, names_private_repo, redact_private_repo
+from bot.agent_tools import ToolContext, ToolExecutor, tools_for
+from bot.attachments import attachment_prompt_block, file_blocks, image_blocks, prepare_attachments
+from bot.config import Config
+from bot.deepseek import DeepSeekClient
+from bot.fluxer_client import FluxerClient
+from bot.memory import MemoryStore
+from bot.repo_knowledge import RepoKnowledge
+from bot.repo_validator import (
+    PublicRepoValidator,
+    format_validation_embed,
+    has_validator_role,
+    parse_validate_args,
+)
+from bot.rules import (
+    ACTION_CHECK_AI,
+    ACTION_DELETE_SEVERE,
+    ACTION_DELETE_STRIKE,
+    evaluate_message,
+)
+from bot.strikes import StrikeStore
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("axion.main")
+
+CONFIRM_SECS = 900
+YES = frozenset({"yes", "y", "confirm", "yes please"})
+NO = frozenset({"no", "n", "cancel", "stop"})
+# Hourly AI replies; contributors use HELPDESK_MAX_PER_HOUR and the owner has no limit.
+AI_REPLIES_PER_HOUR = {Tier.MEMBER: 5, Tier.MODERATOR: 40, Tier.MAINTAINER: 40}
+DM_REFUSAL = (
+    "I only take questions by DM from contributors and staff. For help with Axion, ask in the server's help forum.\n"
+    "These work here: `!link <github_username>`, `!whoami`, `!mystrikes`."
+)
+
+
+@dataclass
+class Pending:
+    """Actions shown to one person in one channel, waiting for their yes."""
+
+    actions: list[Action]
+    prompt_id: int
+    tier: Tier
+    expires: float
+    # Carried into the next step, so text read before the yes still counts as read after it.
+    read_outside_text: bool
+
+
+class AxionBot:
+    """Coordinates Fluxer events, moderation layers, memory, repo knowledge, and tools."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.fluxer = FluxerClient(cfg.fluxer_bot_token, cfg.fluxer_api_base)
+        self.deepseek = DeepSeekClient(
+            cfg.deepseek_api_key,
+            cfg.deepseek_base_url,
+            cfg.deepseek_model,
+        )
+        self.strikes = StrikeStore(cfg.strike_db_path)
+        self.memory = MemoryStore(cfg.memory_db_path)
+        self.validator = PublicRepoValidator()
+        self.repo = RepoKnowledge(cfg.docs_dir, cfg.github_repo, cfg.github_token)
+        self.admin = AdminTools(self.fluxer, self.strikes, self.memory, cfg)
+        self.tools = ToolExecutor(
+            self.fluxer, self.memory, self.repo, self.admin, cfg.github_repo, cfg.github_token,
+            self.deepseek.search_web,
+        )
+        # Keyed by (channel, person): nobody can confirm someone else's request.
+        self._pending: dict[tuple[str, str], Pending] = {}
+        # One request at a time per person and channel, so replies and confirmations stay in order.
+        self._locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._last_notice: dict[str, float] = {}
+        self._help_usage: dict[str, deque[float]] = defaultdict(deque)
+        self._answered_threads: set[str] = set()
+
+    async def close(self) -> None:
+        await self.tools.close()
+        await self.repo.close()
+        await self.fluxer.close()
+        await self.deepseek.close()
+        self.memory.close()
+        self.strikes.close()
+
+    def _member_roles(self, msg: dict[str, Any]) -> set[str]:
+        member = msg.get("member") or {}
+        return {str(r) for r in (member.get("roles") or [])}
+
+    def _is_staff(self, roles: set[str]) -> bool:
+        return bool(roles & self.cfg.staff_role_ids)
+
+    def _is_contributor(self, roles: set[str]) -> bool:
+        return self._is_staff(roles) or bool(roles & self.cfg.contributor_role_ids)
+
+    async def _log_mod(self, text: str) -> None:
+        if self.cfg.mod_log_channel_id:
+            await self.fluxer.send_message(self.cfg.mod_log_channel_id, text)
+
+    async def _enforce_violation(
+        self,
+        *,
+        guild_id: str,
+        channel_id: str,
+        message_id: str,
+        author_id: str,
+        author_name: str,
+        rule: str,
+        reason: str,
+        severity: str,
+        public_notice: str,
+        excerpt: str,
+    ) -> None:
+        await self.fluxer.delete_message(channel_id, message_id)
+        esc = self.strikes.record_strike(author_id, rule, reason, severity=severity)
+
+        action_note = f"Strike {esc.strike_count}"
+        if esc.action == "TIMEOUT_1H" and guild_id:
+            ok = await self.fluxer.timeout_member(guild_id, author_id, minutes=60, reason=f"{rule}: {reason}")
+            if ok:
+                action_note += " + 1h timeout"
+            elif self.cfg.muted_role_id:
+                m_ok = await self.fluxer.add_member_role(guild_id, author_id, self.cfg.muted_role_id)
+                action_note += " + Muted role" if m_ok else " (mute failed)"
+        elif esc.action == "BAN" and guild_id:
+            ok = await self.fluxer.ban_member(guild_id, author_id, reason=f"{rule}: {reason}")
+            action_note += " + BANNED" if ok else " (ban failed)"
+
+        if public_notice:
+            await self.fluxer.send_message(
+                channel_id,
+                f"<@{author_id}> {public_notice}\n*(Action: **{action_note}** — see `#welcome` rules.)*",
+            )
+
+        safe_excerpt = excerpt.replace("`", "'")[:180]
+        await self._log_mod(
+            f"**[MOD VIOLATION]** `{action_note}` | User: <@{author_id}> (`{author_name}` / `{author_id}`) "
+            f"| Channel: <#{channel_id}>\n"
+            f"- **Rule:** {rule} (`severity={severity}`)\n"
+            f"- **Reason:** {reason}\n"
+            f"- **Excerpt:** `{safe_excerpt}`"
+        )
+
+    def _helpdesk_rate_ok(self, user_id: str, tier: Tier) -> bool:
+        if tier >= Tier.OWNER:
+            return True
+        now = time.time()
+        q = self._help_usage[user_id]
+        while q and now - q[0] > 3600:
+            q.popleft()
+        if len(q) >= AI_REPLIES_PER_HOUR.get(tier, self.cfg.helpdesk_max_per_hour):
+            return False
+        q.append(now)
+        return True
+
+    async def _notice(self, channel_id: str, user_id: str, text: str) -> None:
+        """Send a fixed reply, at most once every ten minutes per person."""
+        now = time.time()
+        if now - self._last_notice.get(user_id, 0.0) > 600:
+            self._last_notice[user_id] = now
+            await self.fluxer.send_message(channel_id, text)
+
+    async def _tier(self, guild_id: str, user_id: str) -> Tier:
+        """
+        Current access of a member, read from Fluxer rather than from the event.
+
+        INVARIANT: any failed lookup lowers access; it never raises it.
+        """
+        if not guild_id:
+            return Tier.NONE
+        if not self.admin.owner_id:
+            self.admin.owner_id = await self.fluxer.get_owner_id(guild_id)
+        member = await self.fluxer.get_member(guild_id, user_id)
+        if not member:
+            return Tier.NONE
+        roles = {str(r) for r in member.get("roles") or []}
+        return resolve_tier(self.cfg, self.admin.owner_id, user_id, roles)
+
+    async def _can_validate(self, guild_id: str, author_id: str, data: dict[str, Any], is_dm: bool) -> bool:
+        """True if `author_id` is the bot owner or holds an allowed validator role in `guild_id`."""
+        # Always allow the home guild owner (maintainer) in any server or DM.
+        if not self.admin.owner_id and self.cfg.guild_id:
+            self.admin.owner_id = await self.fluxer.get_owner_id(self.cfg.guild_id)
+        if self.admin.owner_id and author_id == self.admin.owner_id:
+            return True
+        if is_dm or not guild_id:
+            return False
+
+        member_roles = self._member_roles(data)
+        if not member_roles:
+            member = await self.fluxer.get_member(guild_id, author_id)
+            if member:
+                member_roles = {str(r) for r in (member.get("roles") or [])}
+        if not member_roles:
+            return False
+
+        try:
+            guild_roles = await self.fluxer.list_guild_roles(guild_id)
+        except Exception as exc:
+            logger.warning("Failed to list roles for guild %s: %s", guild_id, exc)
+            return False
+        role_map = {str(r["id"]): str(r.get("name") or "") for r in guild_roles if isinstance(r, dict) and r.get("id")}
+        return has_validator_role(member_roles, role_map)
+
+    async def _answer_pending(self, guild_id: str, channel_id: str, message_id: str, author_id: str, author_name: str, content: str) -> bool:
+        """
+        Handle a yes or no to actions waiting for this person. True when `content` was one.
+
+        INVARIANT: only a yes sent after the prompt, by the same person, in the same channel,
+        while they still have the same access, runs anything. Any other message drops the
+        request, so a later "yes" to something else can't set it off.
+        """
+        waiting = self._pending.get((channel_id, author_id))
+        if not waiting:
+            return False
+        word = re.sub(r"<@!?\d+>", "", content).strip().lower().rstrip(".!")
+        # Message IDs grow with time: a "yes" typed before the prompt appeared isn't for it.
+        if word in YES and int(message_id) <= waiting.prompt_id:
+            return False
+        del self._pending[(channel_id, author_id)]
+        if word not in YES | NO:
+            return False
+        if word in NO:
+            text = "Cancelled. Nothing was changed."
+        elif time.time() > waiting.expires:
+            text = "That request has expired, so nothing was changed. Please ask again."
+        elif await self._tier(guild_id, author_id) < waiting.tier:
+            text = "Your access has changed, so nothing was done."
+        else:
+            text = "\n".join([await self.tools.perform(a, f"{author_name} ({author_id})") for a in waiting.actions])
+            if waiting.tier >= Tier.MAINTAINER:
+                # A task can have steps that depended on this one, such as posting in a channel
+                # that now exists. They pass through the same checks as any other request.
+                await self.fluxer.send_message(channel_id, text, reply_to_message_id=message_id)
+                await self._answer(
+                    guild_id, channel_id, message_id, author_id, author_name, waiting.tier,
+                    f"[System: the user said yes. Results:\n{text}\nIf their request has steps left, carry on with them now. "
+                    "If everything is finished, reply with only the word DONE.]",
+                    read_outside_text=waiting.read_outside_text,
+                )
+                return True
+        # Remembered so the assistant knows what really happened.
+        self.memory.append_turn(self._history_key(channel_id, author_id, waiting.tier), "assistant", "Axion", text)
+        await self.fluxer.send_message(channel_id, text, reply_to_message_id=message_id)
+        return True
+
+    @staticmethod
+    def _history_key(channel_id: str, author_id: str, tier: Tier) -> str:
+        """
+        Conversation to continue. Staff get their own thread in each channel, so what other
+        people said to the bot is never in front of it while it can change the server.
+        """
+        return f"{channel_id}:{author_id}" if tier >= Tier.MODERATOR else channel_id
+
+    async def handle_event(self, event_name: str, data: dict[str, Any]) -> None:
+        if event_name not in ("MESSAGE_CREATE", "MESSAGE_UPDATE"):
+            return
+
+        author = data.get("author") or {}
+        if author.get("bot") or not author.get("id"):
+            return
+        author_id = str(author["id"])
+        if author_id == self.fluxer.bot_user_id:
+            return
+
+        raw_guild_id = data.get("guild_id")
+        is_dm = not raw_guild_id
+        guild_id = str(raw_guild_id or self.cfg.guild_id)
+        is_external_guild = (not is_dm) and bool(self.cfg.guild_id) and bool(guild_id) and (guild_id != self.cfg.guild_id)
+
+        channel_id = str(data.get("channel_id", ""))
+        message_id = str(data.get("id", ""))
+        content = str(data.get("content") or "")
+        author_name = str(author.get("username") or author_id)
+
+        # --- Public Repo Validation (`@bot !validate owner/repo`) ---
+        # Allowed in BOTH external Fluxer servers (requiring @mention) and the home guild/DMs.
+        # INVARIANT (external-guild-isolation): external guilds may ONLY invoke `!validate`;
+        # they never trigger Axion moderation, strikes, `#verify`, `!link`, or Axion admin/memory tools.
+        if event_name == "MESSAGE_CREATE":
+            parsed_val = parse_validate_args(
+                content,
+                self.fluxer.bot_user_id or "",
+                require_mention=is_external_guild,
+            )
+            if parsed_val is not None:
+                val_repo, is_deep = parsed_val
+                if not await self._can_validate(guild_id, author_id, data, is_dm):
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> `!validate` is restricted to Helper, Moderator, Admin, Lead Dev, Veteran Tester, or the bot owner.",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                if not val_repo:
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Usage: `@bot !validate [--deep] owner/repo` (example: `!validate CaullenOmdahl/Axion`)",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                rem = self.validator.check_cooldown(channel_id)
+                if rem > 0:
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Please wait `{int(rem) + 1}s` before running another `!validate` in this channel.",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                report = await self.validator.validate(
+                    val_repo,
+                    channel_id=channel_id,
+                    deep=True,
+                    deepseek=self.deepseek,
+                )
+                await self.fluxer.send_message(
+                    channel_id,
+                    "",
+                    embeds=[format_validation_embed(report)],
+                    reply_to_message_id=message_id,
+                )
+                return
+
+        if is_external_guild:
+            return
+
+        raw_attachments = [a for a in (data.get("attachments") or []) if isinstance(a, dict)]
+        attachments = [str(a.get("filename", "")) for a in raw_attachments if a.get("filename")]
+
+        roles = self._member_roles(data) if not is_dm else set()
+        # These two only steer the message filter and the ! commands below. What the assistant
+        # may do is decided by `_tier`, which also works in DMs.
+        is_staff = (not is_dm) and self._is_staff(roles)
+        is_contributor = (not is_dm) and self._is_contributor(roles)
+
+        # --- #verify self-verification flow ---
+        if (
+            not is_dm
+            and event_name == "MESSAGE_CREATE"
+            and self.cfg.verify_channel_id
+            and channel_id == self.cfg.verify_channel_id
+            and not is_staff
+        ):
+            await self.fluxer.delete_message(channel_id, message_id)
+            if content.strip().lower() == "!verify" and self.cfg.verified_role_id and guild_id:
+                ok = await self.fluxer.add_member_role(guild_id, author_id, self.cfg.verified_role_id)
+                if ok:
+                    await self._log_mod(f"**[VERIFIED]** <@{author_id}> (`{author_name}`) accepted `#welcome` rules and unlocked community channels.")
+            return
+
+        # --- Contributor Kit <-> Fluxer Member Linking (!link / !whoami / !mystrikes) ---
+        if event_name == "MESSAGE_CREATE":
+            stripped_cmd = content.strip()
+            if stripped_cmd.lower().startswith("!link "):
+                gh_handle = stripped_cmd.split(None, 1)[1].strip().lstrip("@")
+                if not gh_handle or " " in gh_handle or len(gh_handle) > 40:
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Usage: `!link <github_username>` (example: `!link octocat`)",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                try:
+                    link, raw_code = self.memory.create_or_rotate_link(author_id, author_name, gh_handle)
+                except Exception as exc:
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Could not link `{gh_handle}` (that GitHub handle may already be linked to another member).",
+                        reply_to_message_id=message_id,
+                    )
+                    logger.warning("Contributor link error for %s: %s", author_id, exc)
+                    return
+
+                secret_msg = (
+                    f"Linked your Fluxer account to GitHub **`{link.github_username}`**.\n"
+                    f"- **Private Contributor Kit Code:** `{raw_code}`\n"
+                    f"- Put this in your kit's `.env` as `AXION_LINK_CODE={raw_code}`.\n"
+                    f"- Run `!link {link.github_username}` in DM anytime to rotate it."
+                )
+                if is_dm:
+                    await self.fluxer.send_message(channel_id, secret_msg, reply_to_message_id=message_id)
+                else:
+                    # INVARIANT: Never print secret AXION_LINK_CODE in a public server channel
+                    dm_ok = await self.fluxer.send_dm(author_id, secret_msg)
+                    if dm_ok:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Linked to GitHub **`{link.github_username}`** — I sent your private Contributor Kit code via DM.",
+                            reply_to_message_id=message_id,
+                        )
+                    else:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Linked to GitHub **`{link.github_username}`**, but I couldn't DM you. Send `!link {link.github_username}` to me in a **DM** to receive your kit code privately.",
+                            reply_to_message_id=message_id,
+                        )
+                await self._log_mod(
+                    f"**[CONTRIBUTOR LINKED]** <@{author_id}> (`{author_name}`) ↔ GitHub `https://github.com/{link.github_username}` (kit `{link.link_code_prefix}`)"
+                )
+                return
+
+            if stripped_cmd.lower() == "!whoami":
+                link = self.memory.get_link_by_fluxer(author_id)
+                if not link:
+                    msg_text = "Not linked yet. Send `!link <github_username>` (best in DM) to bind your Fluxer account and mint an Axion Contributor Kit code."
+                else:
+                    msg_text = f"Linked to GitHub **`{link.github_username}`** (kit code `{link.link_code_prefix}`)."
+                await self.fluxer.send_message(
+                    channel_id,
+                    msg_text if is_dm else f"<@{author_id}> {msg_text}",
+                    reply_to_message_id=message_id,
+                )
+                return
+
+            if stripped_cmd.lower() == "!mystrikes":
+                count = self.strikes.recent_strike_count(author_id)
+                msg_text = f"You currently have **{count}** strike(s) in the last 30 days."
+                if is_dm:
+                    await self.fluxer.send_message(channel_id, msg_text, reply_to_message_id=message_id)
+                else:
+                    if not await self.fluxer.send_dm(author_id, msg_text):
+                        await self.fluxer.send_message(channel_id, f"<@{author_id}> {msg_text}", reply_to_message_id=message_id)
+                return
+
+        # --- Staff utility commands ---
+        if is_staff and event_name == "MESSAGE_CREATE":
+            stripped = content.strip()
+            if stripped == "!modstatus":
+                ai_state = f"enabled (`{self.cfg.deepseek_model}`)" if self.deepseek.enabled else "disabled"
+                docs_count = len(self.repo.list_docs())
+                await self.fluxer.send_message(
+                    channel_id,
+                    f"Axion Bot online.\n"
+                    f"- **Layer 1 Filter:** active\n"
+                    f"- **DeepSeek Agent + Legal Guard:** {ai_state}\n"
+                    f"- **Indexed Public Docs:** {docs_count} (`{', '.join(self.repo.list_docs())}`)\n"
+                    f"- **Persistent Memory & Continuity:** active (`/data`)",
+                    reply_to_message_id=message_id,
+                )
+                return
+            if stripped.startswith("!strikes "):
+                target = stripped.split(None, 1)[1].strip("<@!> ")
+                count = self.strikes.recent_strike_count(target)
+                await self.fluxer.send_message(
+                    channel_id,
+                    f"User `{target}` has **{count}** strike(s) in the last 30 days.",
+                    reply_to_message_id=message_id,
+                )
+                return
+
+        # --- Layer 1: Deterministic anti-warez, link & attachment filter (server channels only) ---
+        l1 = (
+            evaluate_message(
+                content,
+                attachments,
+                is_staff=is_staff,
+                is_contributor=is_contributor,
+            )
+            if not is_dm
+            else None
+        )
+        if l1 and l1.action in (ACTION_DELETE_STRIKE, ACTION_DELETE_SEVERE):
+            severity = "high" if l1.action == ACTION_DELETE_SEVERE else "medium"
+            await self._enforce_violation(
+                guild_id=guild_id,
+                channel_id=channel_id,
+                message_id=message_id,
+                author_id=author_id,
+                author_name=author_name,
+                rule=l1.rule,
+                reason=l1.reason,
+                severity=severity,
+                public_notice=l1.public_notice,
+                excerpt=content or ", ".join(attachments),
+            )
+            return
+
+        # --- Layer 2: DeepSeek V4.1 "Thin Line" legal & clean-room classifier (server channels only) ---
+        if l1 and l1.action == ACTION_CHECK_AI and self.deepseek.enabled:
+            ch_info = await self.fluxer.get_channel(channel_id)
+            ch_name = str(ch_info.get("name", channel_id))
+            verdict = await self.deepseek.classify_message(ch_name, content)
+
+            if verdict.verdict == "VIOLATION":
+                await self._enforce_violation(
+                    guild_id=guild_id,
+                    channel_id=channel_id,
+                    message_id=message_id,
+                    author_id=author_id,
+                    author_name=author_name,
+                    rule=verdict.rule,
+                    reason=verdict.mod_note or "AI policy violation",
+                    severity=verdict.severity,
+                    public_notice=verdict.public_reply
+                    or "Your message was removed for violating Axion's community rules.",
+                    excerpt=content,
+                )
+                return
+
+            if verdict.verdict == "THIN_LINE":
+                caution = verdict.public_reply or (
+                    "Heads up—this is getting close to Axion's legal/clean-room boundary. "
+                    "Please keep discussion strictly clean-room and avoid proprietary dumps, bypasses, or third-party assets."
+                )
+                await self.fluxer.send_message(
+                    channel_id,
+                    f"**[Legal Caution]** <@{author_id}> {caution}",
+                    reply_to_message_id=message_id,
+                )
+                safe_excerpt = content.replace("`", "'")[:180]
+                await self._log_mod(
+                    f"**[THIN-LINE CAUTION]** User: <@{author_id}> (`{author_name}`) | Channel: <#{channel_id}>\n"
+                    f"- **Rule:** {verdict.rule}\n"
+                    f"- **Note:** {verdict.mod_note}\n"
+                    f"- **Excerpt:** `{safe_excerpt}`"
+                )
+                return
+
+        # --- Layer 3: assistant (DMs, help forums, @mention, !ask, !poll) ---
+        if event_name != "MESSAGE_CREATE" or (not content.strip() and not raw_attachments):
+            return
+        key = (channel_id, author_id)
+        async with self._locks[key]:
+            if await self._answer_pending(guild_id, channel_id, message_id, author_id, author_name, content):
+                return
+            if self.deepseek.enabled:
+                await self._assist(
+                    guild_id, channel_id, message_id, author_id, author_name, content, is_dm,
+                    raw_attachments,
+                )
+
+    async def _assist(
+        self, guild_id: str, channel_id: str, message_id: str, author_id: str, author_name: str,
+        content: str, is_dm: bool, attachments: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Answer one message with the AI, if it is meant for the bot and its sender may ask."""
+        ch_info = await self.fluxer.get_channel(channel_id) if not is_dm else {"name": "dm", "parent_id": ""}
+        is_help_forum_post = (
+            not is_dm
+            and str(ch_info.get("parent_id") or "") in self.cfg.help_forum_ids
+            and channel_id not in self._answered_threads
+        )
+        is_mentioned = bool(self.fluxer.bot_user_id and re.search(rf"<@!?{self.fluxer.bot_user_id}>", content))
+        is_cmd = content.strip().lower().startswith(("!ask ", "!poll "))
+        if not (is_dm or is_help_forum_post or is_mentioned or is_cmd):
+            return
+
+        tier = await self._tier(guild_id, author_id)
+        # Fixed replies below cost no AI call.
+        if is_dm and tier < Tier.CONTRIBUTOR:
+            await self._notice(channel_id, author_id, DM_REFUSAL)
+            return
+        if tier < Tier.MEMBER:
+            return
+        if not self._helpdesk_rate_ok(author_id, tier):
+            await self._notice(channel_id, author_id, "You've reached the hourly limit for questions. Please try again later.")
+            return
+        if is_help_forum_post:
+            self._answered_threads.add(channel_id)
+
+        await self._answer(
+            guild_id, channel_id, message_id, author_id, author_name, tier, content,
+            attachments=attachments,
+        )
+
+    async def _answer(
+        self,
+        guild_id: str,
+        channel_id: str,
+        message_id: str,
+        author_id: str,
+        author_name: str,
+        tier: Tier,
+        content: str,
+        *,
+        read_outside_text: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Run the AI for a sender whose access was already checked, and send its reply."""
+        ch_info = await self.fluxer.get_channel(channel_id)
+        is_dm = ch_info.get("type") == 1  # Unknown counts as public, the careful direction.
+        history = self._history_key(channel_id, author_id, tier)
+        prepared = await prepare_attachments(
+            self.fluxer,
+            attachments or [],
+            max_images=6 if tier >= Tier.OWNER else 4,
+            max_text_chars=24_000 if tier >= Tier.OWNER else 8_000,
+            max_total_text_chars=40_000 if tier >= Tier.OWNER else 12_000,
+            deepseek=self.deepseek,
+            rich_layout=tier >= Tier.OWNER,
+        )
+        ctx = ToolContext(
+            guild_id=guild_id,
+            channel_id=channel_id,
+            message_id=message_id,
+            author_id=author_id,
+            author_name=author_name,
+            tier=tier,
+            read_outside_text=read_outside_text,
+        )
+        recent = self.memory.get_recent_turns(history, limit=20 if tier >= Tier.OWNER else 12)
+        if is_dm and not recent and history != channel_id:
+            # DMs from before staff conversations had their own key; only one person writes there.
+            recent = self.memory.get_recent_turns(channel_id, limit=12)
+        uploaded_ids = [a.file_id for a in prepared if a.kind == "file" and a.file_id]
+        try:
+            reply = await self.deepseek.run_agent(
+                channel_name="dm" if is_dm else str(ch_info.get("name") or "general"),
+                author_name=author_name,
+                access=TIER_LABEL[tier],
+                is_owner=tier >= Tier.OWNER,
+                user_message=content,
+                recent_turns=recent,
+                community_memory_block=self.memory.format_community_memory_block(),
+                tools=tools_for(tier),
+                execute_tool=lambda fn, args: self.tools.execute(fn, args, ctx),
+                attachment_text=attachment_prompt_block(prepared),
+                images=image_blocks(prepared),
+                file_blocks=file_blocks(prepared),
+            )
+        finally:
+            for file_id in uploaded_ids:
+                if hasattr(self.deepseek, "delete_file"):
+                    await self.deepseek.delete_file(file_id)
+        # INVARIANT: only the owner, in private, can be shown a private repository's name.
+        if names_private_repo(reply) and not (is_dm and tier >= Tier.OWNER):
+            reply = redact_private_repo(reply)
+
+        if ctx.pending:
+            # Written by code from the queued actions, so it shows exactly what a yes will do.
+            listed = "\n".join(f"{i}. {a.summary}" if len(ctx.pending) > 1 else a.summary for i, a in enumerate(ctx.pending, 1))
+            reply = f"{reply}\n\n**Please confirm:**\n{listed}\n\nReply **yes** to go ahead or **no** to cancel (within 15 minutes).".strip()
+
+        stored = content.strip()
+        if prepared:
+            names = ", ".join(a.filename for a in prepared)
+            stored = f"{stored}\n[Attachments: {names}]".strip()
+        self.memory.append_turn(history, "user", author_name, stored or content)
+        if not reply or (content.startswith("[System:") and reply.strip(" .*") == "DONE"):
+            return  # The results were already sent.
+        self.memory.append_turn(history, "assistant", "Axion", reply)
+        sent = await self.fluxer.send_message(channel_id, reply, reply_to_message_id=message_id)
+        # Without a visible prompt there is nothing to say yes to.
+        if ctx.pending and sent:
+            self._pending[(channel_id, author_id)] = Pending(ctx.pending, int(sent["id"]), tier, time.time() + CONFIRM_SECS, ctx.read_outside_text)
+
+
+async def _amain() -> None:
+    cfg = Config.from_env()
+    bot = AxionBot(cfg)
+    me = await bot.fluxer.get_me()
+    logger.info(
+        "Authenticated as %s (%s) | guild=%s | deepseek=%s | docs=%d",
+        me.get("username"),
+        me.get("id"),
+        cfg.guild_id or "any",
+        "enabled" if bot.deepseek.enabled else "disabled",
+        len(bot.repo.list_docs()),
+    )
+
+    if cfg.guild_id:
+        # Read once here; `_tier` tries again if this fails.
+        bot.admin.owner_id = await bot.fluxer.get_owner_id(cfg.guild_id)
+    logger.info("Server owner %s", "known" if bot.admin.owner_id else "NOT KNOWN: nobody has owner access yet")
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop_event.set)
+
+    gw_task = asyncio.create_task(bot.fluxer.run_gateway(bot.handle_event))
+    stop_task = asyncio.create_task(stop_event.wait())
+    done, pending = await asyncio.wait({gw_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+    for task in pending:
+        task.cancel()
+    await bot.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(_amain())

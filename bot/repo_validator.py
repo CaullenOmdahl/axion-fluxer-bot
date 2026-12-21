@@ -1,0 +1,1131 @@
+"""
+Public GitHub repository validator (`@bot !validate owner/repo`) for Axion's Fluxer bot.
+
+Audits any *public* GitHub repository against Axion's own engineering & legal standards:
+1. DMCA / Asset-Policy & Provenance Risk (proprietary dumps/binaries/captures, leaked SDK markers)
+2. License / Copyleft Hygiene (GPL / LGPL / AGPL contamination)
+3. Engineering Parity & No-FPS-Cheats (hardcoded downscaling, mip/LOD drops, budget clamps, skipped draws)
+4. Frame-Gen & Upscaling Defaults (frame generation or aggressive upscaling enabled by default)
+
+// INVARIANT (public-only-validation): This module MUST NEVER send `GITHUB_TOKEN` or any
+// private credential to GitHub. All fetches use unauthenticated public endpoints and
+// reject any repo where `private` is true, so external Fluxer servers can never probe
+// private repositories.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger("axion.repo_validator")
+
+# Matches `owner/repo[@branch]` or `https://github.com/owner/repo[/tree/branch]`
+_GH_SLUG_RE = re.compile(
+    r"^(?:https?://github\.com/)?([A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100})(?:\.git)?(?:(?:/tree/|@)([A-Za-z0-9_./-]+))?/?$"
+)
+_CUSTOM_HOST_RE = re.compile(
+    r"^https?://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100})(?:\.git)?(?:(?:/(?:src/branch|tree)/|@)([A-Za-z0-9_./-]+))?/?$"
+)
+_VALIDATE_CMD_RE = re.compile(
+    r"(?:^|\s)!validate(?:\s+(.*))?$",
+    re.IGNORECASE,
+)
+
+# --- Rule 1: DMCA / Asset-Policy / Provenance Risk ---
+_SUSPICIOUS_ASSET_EXTS: frozenset[str] = frozenset({
+    # Console images, ROMs, dumps & captures
+    ".xvd", ".xex", ".iso", ".rom", ".nsp", ".xci", ".cia", ".pkg",
+    ".dmp", ".rdc", ".bik", ".bk2", ".dxbc", ".dxil", ".cso", ".spv", ".fxc",
+    # Bundled proprietary binaries & archives
+    ".dll", ".exe", ".so", ".dylib", ".lib", ".pdb", ".msi", ".cab",
+    ".zip", ".7z", ".rar",
+    # Game asset / audio / texture / video containers
+    ".rpf", ".pak", ".vpk", ".wad", ".dds", ".bnk", ".wem", ".xma", ".fsb", ".usm",
+    # Firmware, BIOS, microcode & console executables
+    ".bin", ".fw", ".elf", ".prx", ".sprx", ".self", ".nro", ".nso",
+})
+_SUSPICIOUS_PATH_RE = re.compile(
+    r"(?:^|/)(?:prod\.keys|title\.keys|keyset|bootrom|bios|firmware|"
+    r"bcpack_?tables?|decode_?tables?|d3d12_xs\.h|xg_xs\.h|dstorage_xs\.h|acphal|bink2|"
+    r"gdkx|scarlett|durango|anaconda|lockhart|game_dumps?|captures?/[^/]+\.(?:png|jpg|rdc|bin))",
+    re.IGNORECASE,
+)
+
+# --- Rule 2: Copyleft License Hygiene ---
+_COPYLEFT_SPDX_RE = re.compile(r"\b(?:A?L?GPL(?:-[0-9.]+)?)\b", re.IGNORECASE)
+
+# --- Rule 3: Downscaling / Fidelity & FPS Cheats ---
+_DOWNSCALE_CHEAT_RE = re.compile(
+    r"\b(?:render_scale|resolution_scale|downscale_factor|mip_bias|lod_bias|"
+    r"streaming_budget_mb|force_low_res|skip_draw|skip_pass|fake_fps|fps_multiplier)",
+    re.IGNORECASE,
+)
+# Hardcoded negative deviations below console-native Series S/X (0.67 = FSR Quality 1440p->4K, 1.0 = native).
+# Flags scales < 0.66 (e.g. 0.50, 0.5, 0.33), force_low_res = true, skip_draw = true, fps_multiplier >= 2.
+_HARD_CHEAT_RE = re.compile(
+    r"(?:(?:render_scale|resolution_scale|downscale_factor)(?:\s*:\s*[A-Za-z0-9_<>]+)?\s*[:=]\s*0\.(?:[0-5][0-9]*|6[0-5][0-9]*)\b)"
+    r"|(?:(?:force_low_res|skip_draw|skip_pass|fake_fps)(?:\s*:\s*[A-Za-z0-9_<>]+)?\s*[:=]\s*true\b)"
+    r"|(?:fps_multiplier(?:\s*:\s*[A-Za-z0-9_<>]+)?\s*[:=]\s*[2-9])",
+    re.IGNORECASE,
+)
+# Safe native / console-default / disabled values that must NEVER be penalized as false positives
+_SAFE_DEFAULT_RE = re.compile(
+    r"[:=]\s*(?:false|none|null|0\.0+f?|0\.66[67]f?|0\.67f?|1\.0+f?|100(?:\.0+)?f?|"
+    r"(?:[A-Za-z0-9_:]+::)?(?:Off|Disabled|Native|None))\b",
+    re.IGNORECASE,
+)
+
+# --- Rule 4: Frame-Gen & Upscaling Defaults ---
+_FRAMEGEN_DEFAULT_RE = re.compile(
+    r"\b(?:frame_?gen(?:eration)?|fsr3|dlss_?fg|optical_flow|interp_frames|"
+    r"upscale_mode|default_upscale)",
+    re.IGNORECASE,
+)
+_FRAMEGEN_ENABLED_RE = re.compile(
+    r"(?:default.*true|true.*default|[:=]\s*(?:true|(?:[A-Za-z0-9_:]+::)?(?:Enabled|On|UltraPerformance|Performance))\b)",
+    re.IGNORECASE,
+)
+
+_CODE_EXTS: frozenset[str] = frozenset({
+    ".rs", ".c", ".cc", ".cpp", ".h", ".hpp", ".toml", ".json", ".yaml", ".yml",
+    ".py", ".ts", ".js", ".hlsl", ".glsl", ".wgsl", ".slint", ".md",
+})
+# Strict source-code extensions for byte-weighted (~LOC) overlap & source-presence checks
+_SOURCE_ONLY_EXTS: frozenset[str] = frozenset({
+    ".rs", ".c", ".cc", ".cpp", ".h", ".hpp", ".py", ".ts", ".js",
+    ".hlsl", ".glsl", ".wgsl", ".slint", ".go", ".zig", ".cs", ".swift", ".mm", ".m",
+})
+
+# Per-channel cooldown (seconds) to protect unauthenticated GitHub API quota (60 req/hr)
+CHANNEL_COOLDOWN_SECONDS = 30.0
+_MAX_FILES_TO_FETCH = 8
+_MAX_FILE_BYTES = 16_384
+
+# Known reference repositories for exact Git blob-SHA codebase overlap / lineage comparison.
+# Also dynamically compares against any advertised fork parent (`meta["parent"]["full_name"]`).
+# Cached in-memory for 6 hours so reference lookups cost at most 2 API calls per 6 hours.
+REFERENCE_REPOS: tuple[tuple[str, str], ...] = (
+    ("Vodka", "skuza-oss/vodka"),
+    ("Larp", "larp-more-better/larp-more-better"),
+)
+_REF_CACHE_TTL_SECONDS = 6 * 3600.0
+
+# Role names (case-insensitive) authorized to invoke `!validate` in any guild.
+ALLOWED_VALIDATOR_ROLE_NAMES: frozenset[str] = frozenset({
+    "helper",
+    "moderator",
+    "admin",
+    "lead dev",
+    "veteran tester",
+})
+
+
+def has_validator_role(member_role_ids: set[str], guild_role_map: dict[str, str]) -> bool:
+    """Return True when any of `member_role_ids` matches an allowed validator role name."""
+    for rid in member_role_ids:
+        name = (guild_role_map.get(str(rid)) or "").strip().lower()
+        if name in ALLOWED_VALIDATOR_ROLE_NAMES:
+            return True
+    return False
+
+
+@dataclass
+class Finding:
+    """Single rule finding with optional file:line reference."""
+
+    category: str  # dmca | license | parity | framegen
+    severity: str  # FAIL | WARN
+    location: str
+    detail: str
+
+
+@dataclass
+class ValidationReport:
+    """Structured result of validating a public Git repository."""
+
+    repo: str
+    default_branch: str
+    license_spdx: str
+    files_scanned: int
+    tree_entries: int
+    findings: list[Finding] = field(default_factory=list)
+    error: str = ""
+    deep: bool = False
+    deep_summary: str = ""
+    host: str = "github.com"
+    source_files: int = 0
+    overlap_matches: list[tuple[str, str, int, int, float]] = field(default_factory=list)
+
+    @property
+    def overall_status(self) -> str:
+        if self.error:
+            return "ERROR"
+        if any(f.severity == "FAIL" for f in self.findings):
+            return "FAIL"
+        if any(f.severity == "WARN" for f in self.findings):
+            return "WARN"
+        return "PASS"
+
+    def category_status(self, category: str) -> str:
+        cat_findings = [f for f in self.findings if f.category == category]
+        if any(f.severity == "FAIL" for f in cat_findings):
+            return "FAIL"
+        if cat_findings:
+            return "WARN"
+        return "PASS"
+
+    @property
+    def fidelity_score(self) -> int:
+        """Hardware fidelity score starting at 100, deducting for negative deviations from HW defaults.
+
+        Deductions (clamped to [0, 100]):
+        - Frame-gen / upscaling enabled by default (`framegen` FAIL): -25 each (cap -50)
+        - Frame-gen / upscaling knob (`framegen` WARN): -5 each (cap -15)
+        - Hardcoded downscale / FPS cheat (`parity` FAIL): -20 each (cap -60)
+        - Potential downscale / budget / LOD clamp (`parity` WARN): -10 each (cap -40)
+        """
+        fg_fail = min(50, 25 * sum(1 for f in self.findings if f.category == "framegen" and f.severity == "FAIL"))
+        fg_warn = min(15, 5 * sum(1 for f in self.findings if f.category == "framegen" and f.severity == "WARN"))
+        par_fail = min(60, 20 * sum(1 for f in self.findings if f.category == "parity" and f.severity == "FAIL"))
+        par_warn = min(40, 10 * sum(1 for f in self.findings if f.category == "parity" and f.severity == "WARN"))
+        return max(0, 100 - (fg_fail + fg_warn + par_fail + par_warn))
+
+    @property
+    def dmca_risk_score(self) -> int:
+        """DMCA / legal risk score from 0 (100% clean-room zero risk) to 100 (clear violation).
+
+        Additions (clamped to [0, 100]):
+        - DMCA / proprietary asset / SDK fingerprint (`dmca` FAIL): +35 each
+        - DMCA warning (`dmca` WARN): +15 each
+        - License conflict / copyleft contamination (`license` FAIL): +25 each
+        """
+        dmca_fail = 35 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "FAIL")
+        dmca_warn = 15 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "WARN")
+        lic_fail = 25 * sum(1 for f in self.findings if f.category == "license" and f.severity == "FAIL")
+        return min(100, dmca_fail + dmca_warn + lic_fail)
+
+
+def parse_validate_args(
+    content: str,
+    bot_user_id: str = "",
+    *,
+    require_mention: bool = False,
+) -> tuple[str, bool] | None:
+    """Extract `(owner/repo, is_deep)` from `@bot !validate [--deep] owner/repo`.
+
+    Returns `("", is_deep)` when `!validate` was invoked without a valid repo argument.
+    """
+    text = (content or "").strip()
+    if not text:
+        return None
+
+    mentioned = bool(
+        bot_user_id and (f"<@{bot_user_id}>" in text or f"<@!{bot_user_id}>" in text)
+    )
+    if require_mention and not mentioned:
+        return None
+
+    cleaned = re.sub(r"<@!?\d+>", "", text).strip()
+    m = _VALIDATE_CMD_RE.search(cleaned)
+    if not m:
+        return None
+
+    tokens = [tok.strip().strip("<>`\"'") for tok in (m.group(1) or "").split() if tok.strip()]
+    is_deep = False
+    repo_token = ""
+    for tok in tokens:
+        if tok.lower() in ("--deep", "-d", "deep"):
+            is_deep = True
+        elif not repo_token:
+            repo_token = tok
+
+    if not repo_token:
+        return ("", is_deep)
+    # Accept `owner/repo[@branch]`, `https://github.com/owner/repo[/tree/branch]`,
+    # or `https://<forgejo-or-gitea-host>/owner/repo[/src/branch/<branch>]`
+    gh_match = _GH_SLUG_RE.match(repo_token)
+    if gh_match:
+        slug = gh_match.group(1).rstrip("/")
+        branch = (gh_match.group(2) or "").strip("/")
+        if slug.endswith(".git"):
+            slug = slug[:-4]
+        return (f"{slug}@{branch}" if branch else slug, is_deep)
+    custom_match = _CUSTOM_HOST_RE.match(repo_token)
+    if custom_match:
+        host = custom_match.group(1).lower()
+        slug = custom_match.group(2).rstrip("/")
+        branch = (custom_match.group(3) or "").strip("/")
+        if slug.endswith(".git"):
+            slug = slug[:-4]
+        base = f"https://{host}/{slug}"
+        return (f"{base}@{branch}" if branch else base, is_deep)
+    return ("", is_deep)
+
+
+def parse_validate_command(
+    content: str,
+    bot_user_id: str = "",
+    *,
+    require_mention: bool = False,
+) -> str | None:
+    """Backward-compatible wrapper returning only `owner/repo` (or `""` / `None`)."""
+    parsed = parse_validate_args(content, bot_user_id, require_mention=require_mention)
+    return None if parsed is None else parsed[0]
+
+
+def scan_tree_and_files(
+    repo: str,
+    default_branch: str,
+    license_spdx: str,
+    tree_paths: list[str],
+    file_contents: dict[str, str],
+) -> ValidationReport:
+    """Run deterministic Axion rule checks over a repo's file tree and sampled file contents."""
+    report = ValidationReport(
+        repo=repo,
+        default_branch=default_branch,
+        license_spdx=license_spdx or "UNKNOWN",
+        files_scanned=len(file_contents),
+        tree_entries=len(tree_paths),
+        source_files=sum(1 for p in tree_paths if _is_source_file(p)),
+    )
+
+    # 1. License adherence check: respect the repo's own declared license.
+    # - Missing license -> WARN.
+    # - Non-copyleft repo referencing GPL/LGPL/AGPL in manifests -> FAIL (contamination).
+    # - Copyleft-licensed repo -> allowed to declare/use its own copyleft license.
+    repo_is_copyleft = bool(license_spdx and _COPYLEFT_SPDX_RE.search(license_spdx))
+    if not license_spdx or license_spdx.upper() in ("NONE", "NOASSERTION", "UNKNOWN"):
+        report.findings.append(
+            Finding(
+                category="license",
+                severity="WARN",
+                location="LICENSE",
+                detail="No standard SPDX license detected on the repository.",
+            )
+        )
+
+    # 2. Tree-level DMCA / asset-policy & provenance check
+    # Note: `bcpack` decode tables alone are downgraded to WARN (+15 DMCA risk) so repos
+    # don't hard-FAIL solely for bcpack tables; any other proprietary binary/asset is FAIL.
+    for path in tree_paths:
+        lower = path.lower()
+        is_bcpack_only = "bcpack" in lower and lower.endswith(".bin")
+        for ext in _SUSPICIOUS_ASSET_EXTS:
+            if lower.endswith(ext):
+                report.findings.append(
+                    Finding(
+                        category="dmca",
+                        severity="WARN" if is_bcpack_only else "FAIL",
+                        location=path,
+                        detail=(
+                            "Tracked BCPack decode table (Microsoft; WARN-only)."
+                            if is_bcpack_only
+                            else f"Tracked proprietary/binary/capture asset (`{ext}`)."
+                        ),
+                    )
+                )
+                break
+        else:
+            # Skip clean-room HLE/loader source files (e.g. `acphal.rs`, `bcpack_tables.rs`)
+            # when matching path-keyword fingerprints; only flag non-source assets/headers/keys/dumps.
+            is_clean_source = lower.endswith((".rs", ".py", ".ts", ".js", ".go", ".zig", ".md"))
+            if (not is_clean_source) and _SUSPICIOUS_PATH_RE.search(path):
+                is_bcpack_path = "bcpack" in lower
+                report.findings.append(
+                    Finding(
+                        category="dmca",
+                        severity="WARN" if is_bcpack_path else "FAIL",
+                        location=path,
+                        detail=(
+                            "Tracked BCPack decode table (Microsoft; WARN-only)."
+                            if is_bcpack_path
+                            else "Path matches restricted SDK/key/capture/codename fingerprint."
+                        ),
+                    )
+                )
+
+    # 3. Content-level checks (copyleft deps, downscaling/FPS cheats, framegen defaults)
+    for path, text in file_contents.items():
+        lower = path.lower()
+        is_manifest = lower.endswith(("cargo.toml", "package.json", "pyproject.toml"))
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+
+            if is_manifest and (not repo_is_copyleft) and _COPYLEFT_SPDX_RE.search(stripped):
+                report.findings.append(
+                    Finding(
+                        category="license",
+                        severity="FAIL",
+                        location=f"{path}:{lineno}",
+                        detail=f"Copyleft reference conflicts with repo license `{report.license_spdx}`: `{stripped[:90]}`",
+                    )
+                )
+
+            if _DOWNSCALE_CHEAT_RE.search(stripped):
+                # Only flag actual negative defaults/assignments (e.g. render_scale = 0.5, force_low_res = true),
+                # never bare struct field declarations like `pub render_scale: f32,` or native defaults (`= 1.0`).
+                if (
+                    not stripped.startswith(("//", "#", "*", "///", "//!"))
+                    and not _SAFE_DEFAULT_RE.search(stripped)
+                    and _HARD_CHEAT_RE.search(stripped)
+                ):
+                    report.findings.append(
+                        Finding(
+                            category="parity",
+                            severity="FAIL",
+                            location=f"{path}:{lineno}",
+                            detail=f"Hardcoded downscale/FPS-cheat default: `{stripped[:90]}`",
+                        )
+                    )
+
+            if _FRAMEGEN_DEFAULT_RE.search(stripped):
+                # Only flag when frame-gen/upscaling is actually enabled by default (not opt-in toggles/struct fields).
+                if (
+                    not stripped.startswith(("//", "#", "*", "///", "//!"))
+                    and not _SAFE_DEFAULT_RE.search(stripped)
+                    and _FRAMEGEN_ENABLED_RE.search(stripped)
+                ):
+                    report.findings.append(
+                        Finding(
+                            category="framegen",
+                            severity="FAIL",
+                            location=f"{path}:{lineno}",
+                            detail=f"Frame-gen/upscaling enabled by default: `{stripped[:90]}`",
+                        )
+                    )
+
+    return report
+
+
+def _select_files_to_fetch(tree_paths: list[str], *, deep: bool = False) -> list[str]:
+    """Pick highest-signal files (8 in fast mode, 16 in `--deep` mode)."""
+    max_files = 16 if deep else _MAX_FILES_TO_FETCH
+    keywords = ("config", "settings", "options", "defaults", "present", "upscale", "framegen", "render", "swapchain")
+    deep_keywords = ("shader", "ray", "shadow", "lod", "lighting", "post", "tonemap", "pipeline", "dlss", "fsr")
+    scored: list[tuple[int, str]] = []
+    for path in tree_paths:
+        lower = path.lower()
+        if not any(lower.endswith(ext) for ext in _CODE_EXTS):
+            continue
+        score = 0
+        if lower in ("cargo.toml", "package.json", "pyproject.toml"):
+            score += 100
+        elif lower.endswith("/cargo.toml"):
+            score += 40
+        if any(k in lower for k in keywords):
+            score += 60
+        if deep and any(k in lower for k in deep_keywords):
+            score += 45
+        if "test" in lower or "bench" in lower:
+            score -= 25
+        if score > 0:
+            scored.append((score, path))
+    scored.sort(key=lambda item: (-item[0], len(item[1]), item[1]))
+    return [path for _, path in scored[:max_files]]
+
+
+def _score_bar(score: int, *, invert: bool = False) -> str:
+    """Render a deterministic 5-block color-coded progress bar (fits 1 line in Fluxer inline fields).
+
+    When `invert=False` (Hardware Fidelity): high = green, mid = yellow, low = red.
+    When `invert=True` (DMCA Risk): low = green, mid = yellow, high = red.
+    """
+    filled = max(0, min(5, round(score / 20)))
+    good_score = (100 - score) if invert else score
+    if good_score >= 85:
+        block = "🟩"
+    elif good_score >= 50:
+        block = "🟨"
+    else:
+        block = "🟥"
+    return (block * filled) + ("⬛" * (5 - filled))
+
+
+_MICROSOFT_DMCA_RE = re.compile(
+    r"(?:bcpack|d3d12_xs|xg_xs|dstorage_xs|dstorage\.dll|acphal|gdkx|"
+    r"scarlett|durango|anaconda|lockhart|\.xvd$|\.xex$|xmem|xdk|xbox)",
+    re.IGNORECASE,
+)
+
+
+def _dmca_owner(path: str) -> str:
+    """Classify a DMCA-flagged path as Microsoft (platform/SDK/tables) or Publisher (game assets)."""
+    if _MICROSOFT_DMCA_RE.search(path):
+        return "Microsoft"
+    return "Publisher"
+
+
+_CRATE_PREFIX_RE = re.compile(r"(?:^|.+?/)?(crates/|apps/)([a-z0-9]+)-", re.IGNORECASE)
+_IDENT_PREFIX_RE = re.compile(
+    r"\b(?:larp|vodka|boxon|darner|yotikz|clancy|vcrr|bogdy|vx|omega)_",
+    re.IGNORECASE,
+)
+
+
+def _normalize_path(path: str) -> str:
+    """Normalize nested prefixes & crate/app renames (e.g. `third_party/runner/crates/darner-hle/...`
+    -> `crates/<pkg>-hle/...`) so vendored or renamed forks still match structural file layout."""
+    return _CRATE_PREFIX_RE.sub(r"\1<pkg>-", path.lower())
+
+
+def line_overlap_ratio(target_text: str, ref_text: str) -> float:
+    """Return the fraction [0.0, 1.0] of meaningful target source lines shared with `ref_text`.
+
+    Ignores blank lines, pure comment lines, and single-brace/punctuation lines so structural
+    syntax (`}`, `{`, `);`) never inflates shared LOC; normalizes known fork crate prefixes.
+    """
+    def _clean_lines(text: str) -> Counter[str]:
+        counts: Counter[str] = Counter()
+        for raw in text.splitlines():
+            s = raw.strip()
+            if not s or len(s) < 6 or s.startswith(("//", "#", "/*", "*", "*/")):
+                continue
+            s = _IDENT_PREFIX_RE.sub("<pkg>_", s)
+            counts[s] += 1
+        return counts
+
+    t_lines = _clean_lines(target_text)
+    if not t_lines:
+        return 0.0
+    r_lines = _clean_lines(ref_text)
+    if not r_lines:
+        return 0.0
+    shared = sum((t_lines & r_lines).values())
+    total = sum(t_lines.values())
+    return shared / total if total else 0.0
+
+
+def _is_source_file(path: str) -> bool:
+    """True when `path` is an actual source code file (excludes LICENSE, README, PNGs, etc.)."""
+    lower = path.lower()
+    return any(lower.endswith(ext) for ext in _SOURCE_ONLY_EXTS)
+
+
+def compute_blob_overlap(
+    target_slug: str,
+    target_shas: set[str],
+    ref_trees: dict[str, tuple[str, set[str], set[str]]],
+    *,
+    target_paths: set[str] | None = None,
+    target_source_blobs: list[tuple[str, str, int]] | None = None,
+    min_pct: float = 5.0,
+) -> list[tuple[str, str, int, int, float]]:
+    """Compute source-code overlap weighted by file bytes (~LOC) when `target_source_blobs`
+    (`(path, sha, size_bytes)`) is provided, falling back to file count otherwise.
+
+    Only actual source-code files are counted (never `LICENSE`, `README.md`, images, or `.txt`),
+    and matches either exact Git blob SHA or normalized relative path (catching renamed forks).
+    Returns sorted `(label, slug, shared_files, total_source_files, weighted_pct)` tuples.
+    """
+    target_lower = target_slug.lower()
+    matches: list[tuple[str, str, int, int, float]] = []
+
+    if target_source_blobs is not None:
+        src_blobs = [(p, s, max(1, sz)) for p, s, sz in target_source_blobs if _is_source_file(p)]
+        if not src_blobs:
+            return []
+        total_files = len(src_blobs)
+        total_bytes = sum(sz for _, _, sz in src_blobs)
+        for label, (ref_slug, ref_shas, ref_norm_paths) in ref_trees.items():
+            if ref_slug.lower() == target_lower:
+                continue
+            shared_files = 0
+            shared_bytes = 0
+            for path, sha, sz in src_blobs:
+                if (sha and sha in ref_shas) or (_normalize_path(path) in ref_norm_paths):
+                    shared_files += 1
+                    shared_bytes += sz
+            pct = (100.0 * shared_bytes) / total_bytes if total_bytes else 0.0
+            if pct >= min_pct:
+                matches.append((label, ref_slug, shared_files, total_files, pct))
+        matches.sort(key=lambda item: (-item[4], item[0]))
+        return matches
+
+    if not target_shas and not target_paths:
+        return []
+    norm_target = {_normalize_path(p) for p in (target_paths or set()) if _is_source_file(p)}
+    for label, (ref_slug, ref_shas, ref_norm_paths) in ref_trees.items():
+        if ref_slug.lower() == target_lower:
+            continue
+        sha_total = len(target_shas)
+        sha_shared = len(target_shas & ref_shas) if (target_shas and ref_shas) else 0
+        sha_pct = (100.0 * sha_shared) / sha_total if sha_total else 0.0
+
+        path_total = len(norm_target)
+        path_shared = len(norm_target & ref_norm_paths) if (norm_target and ref_norm_paths) else 0
+        path_pct = (100.0 * path_shared) / path_total if path_total else 0.0
+
+        if path_pct > sha_pct:
+            shared, total, pct = path_shared, path_total, path_pct
+        else:
+            shared, total, pct = sha_shared, sha_total, sha_pct
+
+        if pct >= min_pct:
+            matches.append((label, ref_slug, shared, total, pct))
+    matches.sort(key=lambda item: (-item[4], item[0]))
+    return matches
+
+
+def _eli5_summary(report: ValidationReport) -> str:
+    """Build a short, plain-English ELI5 summary of the validation results (no code dumps)."""
+    if not report.findings:
+        return "Looks clean — no copyrighted assets, license conflicts, downscaling tricks, or frame-gen defaults found."
+
+    bullets: list[str] = []
+    dmca = [f for f in report.findings if f.category == "dmca"]
+    lic = [f for f in report.findings if f.category == "license"]
+    parity = [f for f in report.findings if f.category == "parity"]
+    fg = [f for f in report.findings if f.category == "framegen"]
+
+    if dmca:
+        owners = sorted({_dmca_owner(f.location) for f in dmca})
+        owner_label = " & ".join(owners)
+        sample = ", ".join(f"`{f.location}`" for f in dmca[:2])
+        extra = f" (+{len(dmca) - 2} more)" if len(dmca) > 2 else ""
+        bullets.append(f"• **DMCA risk ({owner_label}):** found {len(dmca)} restricted/proprietary file(s) ({sample}{extra}).")
+    if lic:
+        if any(f.severity == "FAIL" for f in lic):
+            bullets.append(f"• **License:** manifest references GPL/copyleft code that conflicts with its `{report.license_spdx}` license.")
+        else:
+            bullets.append("• **License:** no standard SPDX license file detected.")
+    if parity:
+        sample = f"`{parity[0].location}`"
+        bullets.append(f"• **Fidelity:** lowers resolution, LOD, or draw fidelity from hardware defaults ({sample}).")
+    if fg:
+        sample = f"`{fg[0].location}`"
+        if any(f.severity == "FAIL" for f in fg):
+            bullets.append(f"• **Frame-Gen:** frame generation or aggressive upscaling is turned on by default ({sample}).")
+        else:
+            bullets.append(f"• **Frame-Gen:** custom upscaling/frame-gen setting detected ({sample}).")
+
+    return "\n".join(bullets)
+
+
+def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
+    """Build a polished, color-coded Fluxer rich embed with an ELI5 summary."""
+    from datetime import datetime, timezone
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if report.error:
+        return {
+            "author": {"name": "Axion Validator"},
+            "title": f"🔴 Validation Error — {report.repo}",
+            "description": report.error,
+            "color": 0xE74C3C,
+            "timestamp": now_iso,
+            "footer": {"text": "Deterministic Rubric v1"},
+        }
+
+    status = report.overall_status
+    no_source = report.tree_entries > 0 and report.source_files == 0
+    if no_source and status == "PASS":
+        status = "WARN"
+    color = {"PASS": 0x2ECC71, "WARN": 0xF1C40F, "FAIL": 0xE74C3C}.get(status, 0x95A5A6)
+    badge = {"PASS": "🟢 PASS", "WARN": "🟡 WARN", "FAIL": "🔴 FAIL"}.get(status, status)
+
+    fidelity_val = (
+        "**`N/A`**\nNo source code"
+        if no_source
+        else f"**`{report.fidelity_score}/100`**\n{_score_bar(report.fidelity_score, invert=False)}"
+    )
+    fields: list[dict[str, Any]] = [
+        {
+            "name": "Hardware Fidelity",
+            "value": fidelity_val,
+            "inline": True,
+        },
+        {
+            "name": "DMCA Risk",
+            "value": f"**`{report.dmca_risk_score}/100`**\n{_score_bar(report.dmca_risk_score, invert=True)}",
+            "inline": True,
+        },
+        {
+            "name": "Verdict",
+            "value": f"**{badge}**\nLicense: `{report.license_spdx}`",
+            "inline": True,
+        },
+        {
+            "name": "ELI5 Summary",
+            "value": _eli5_summary(report),
+            "inline": False,
+        },
+    ]
+
+    if no_source:
+        fields.append({
+            "name": "Codebase Overlap",
+            "value": "Unverifiable (`0` source code files — binary-only / docs repo).",
+            "inline": False,
+        })
+    elif report.overlap_matches:
+        overlap_str = " · ".join(
+            f"**{label}** `{pct:.0f}%` shared LOC ({shared}/{total} src files)"
+            for label, _slug, shared, total, pct in report.overlap_matches[:3]
+        )
+        fields.append({
+            "name": "Codebase Overlap",
+            "value": overlap_str,
+            "inline": False,
+        })
+    elif report.tree_entries > 0:
+        fields.append({
+            "name": "Codebase Overlap",
+            "value": "Original / `<5%` shared source LOC vs Vodka, Larp, or advertised upstream.",
+            "inline": False,
+        })
+
+    if report.deep and report.deep_summary:
+        fields.append({
+            "name": "Deep Audit (AI)",
+            "value": report.deep_summary[:1000],
+            "inline": False,
+        })
+
+    mode_label = (
+        f"Deep Audit (DeepSeek V4.1) · {report.tree_entries} files · {report.files_scanned} sampled"
+        if report.deep
+        else f"Deterministic Rubric v1 · {report.tree_entries} files scanned"
+    )
+    return {
+        "author": {"name": "Axion Validator"},
+        "title": f"{report.repo} ({report.default_branch})",
+        "url": f"https://{report.host}/{report.repo}",
+        "color": color,
+        "fields": fields,
+        "timestamp": now_iso,
+        "footer": {
+            "text": mode_label
+        },
+    }
+
+
+def format_validation_report(report: ValidationReport) -> str:
+    """Format a compact, Fluxer-friendly Markdown scorecard."""
+    if report.error:
+        return f"**Validation Error (`{report.repo}`):** {report.error}"
+
+    badge = {"PASS": "PASS", "WARN": "WARN", "FAIL": "FAIL"}.get(report.overall_status, report.overall_status)
+    lines = [
+        f"**Repo Validation — `{report.repo}` (`{report.default_branch}`) — `{badge}`**",
+        f"Hardware Fidelity: **`{report.fidelity_score}/100`** · DMCA Risk: **`{report.dmca_risk_score}/100`** · License: `{report.license_spdx}` · Tree: `{report.tree_entries}` files · Sampled: `{report.files_scanned}` files",
+        "",
+        f"- **DMCA / Asset Policy:** `{report.category_status('dmca')}`",
+        f"- **License Adherence (`{report.license_spdx}`):** `{report.category_status('license')}`",
+        f"- **Engineering Parity (No Downscale/FPS Cheats):** `{report.category_status('parity')}`",
+        f"- **Frame-Gen / Upscale Defaults:** `{report.category_status('framegen')}`",
+    ]
+
+    if report.findings:
+        lines.append("")
+        lines.append("**Top Findings:**")
+        # Show FAILs first, then WARNs, capped at 8 lines to stay concise in chat
+        ordered = sorted(report.findings, key=lambda f: (0 if f.severity == "FAIL" else 1, f.category, f.location))
+        for f in ordered[:8]:
+            lines.append(f"- `[{f.severity}]` `{f.location}` — {f.detail}")
+        if len(ordered) > 8:
+            lines.append(f"- *…and {len(ordered) - 8} more finding(s).*")
+    else:
+        lines.append("")
+        lines.append("No DMCA, copyleft, downscaling, or frame-gen-default issues detected in the sampled tree.")
+
+    return "\n".join(lines)[:1900]
+
+
+class PublicRepoValidator:
+    """Async public-only GitHub repository validator with per-channel cooldown."""
+
+    def __init__(self) -> None:
+        self._last_run: dict[str, float] = {}
+        # label -> (slug, branch, shas, norm_path -> orig_path)
+        self._ref_cache: dict[str, tuple[str, str, set[str], dict[str, str]]] = {}
+        self._ref_cache_at: float = 0.0
+
+    async def _get_reference_trees(
+        self, client: httpx.AsyncClient
+    ) -> dict[str, tuple[str, str, set[str], dict[str, str]]]:
+        """Fetch and cache Git blob SHAs + normalized-path maps for known reference repos (6h TTL)."""
+        now = time.monotonic()
+        if self._ref_cache and (now - self._ref_cache_at) < _REF_CACHE_TTL_SECONDS:
+            return self._ref_cache
+
+        ref_headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "axion-fluxer-bot-validator/1.0",
+        }
+        fresh: dict[str, tuple[str, str, set[str], dict[str, str]]] = {}
+        for label, ref_slug in REFERENCE_REPOS:
+            try:
+                resp = await client.get(
+                    f"https://api.github.com/repos/{ref_slug}/git/trees/HEAD",
+                    params={"recursive": "1"},
+                    headers=ref_headers,
+                )
+                if resp.status_code == 200:
+                    shas: set[str] = set()
+                    norm_map: dict[str, str] = {}
+                    for item in (resp.json().get("tree") or []):
+                        if isinstance(item, dict) and item.get("type") == "blob":
+                            if item.get("sha"):
+                                shas.add(str(item["sha"]))
+                            if item.get("path"):
+                                orig = str(item["path"])
+                                norm_map.setdefault(_normalize_path(orig), orig)
+                    if shas or norm_map:
+                        fresh[label] = (ref_slug, "HEAD", shas, norm_map)
+            except Exception as exc:
+                logger.debug("Skipped reference tree %s: %s", ref_slug, exc)
+
+        if fresh:
+            self._ref_cache = fresh
+            self._ref_cache_at = now
+        return self._ref_cache
+
+    async def _compute_line_verified_overlap(
+        self,
+        client: httpx.AsyncClient,
+        target_host: str,
+        target_slug: str,
+        target_branch: str,
+        source_blobs: list[tuple[str, str, int]],
+        ref_trees: dict[str, tuple[str, str, set[str], dict[str, str]]],
+        *,
+        min_pct: float = 5.0,
+    ) -> list[tuple[str, str, int, int, float]]:
+        """Compute true line-verified shared LOC% against each reference repo.
+
+        - Exact Git blob-SHA matches count as 100% shared without downloading.
+        - Path-matched files with different SHAs have their top-12 largest files fetched in
+          parallel from raw URLs and line-diffed (`line_overlap_ratio`), with the measured
+          ratio applied to smaller modified path matches.
+        """
+        src_blobs = [(p, s, max(1, sz)) for p, s, sz in source_blobs if _is_source_file(p)]
+        if not src_blobs:
+            return []
+
+        total_files = len(src_blobs)
+        total_bytes = sum(sz for _, _, sz in src_blobs)
+        target_lower = target_slug.lower()
+        target_is_gh = target_host == "github.com"
+
+        async def _fetch_raw(host: str, slug: str, branch: str, path: str) -> str:
+            url = (
+                f"https://raw.githubusercontent.com/{slug}/{branch}/{path}"
+                if host == "github.com"
+                else f"https://{host}/{slug}/raw/branch/{branch}/{path}"
+            )
+            try:
+                r = await client.get(url)
+                if r.status_code == 200:
+                    return r.text[:65_536]
+            except Exception:
+                pass
+            return ""
+
+        # Cache fetched target files across multiple reference comparisons
+        target_text_cache: dict[str, str] = {}
+        matches: list[tuple[str, str, int, int, float]] = []
+
+        for label, (ref_slug, ref_branch, ref_shas, ref_norm_map) in ref_trees.items():
+            if ref_slug.lower() == target_lower:
+                continue
+            exact_bytes = 0
+            exact_files = 0
+            modified: list[tuple[str, str, int]] = []  # (target_path, ref_path, size)
+
+            for path, sha, sz in src_blobs:
+                if sha and sha in ref_shas:
+                    exact_bytes += sz
+                    exact_files += 1
+                else:
+                    ref_orig = ref_norm_map.get(_normalize_path(path))
+                    if ref_orig:
+                        modified.append((path, ref_orig, sz))
+
+            # Sample top 12 largest modified path-matched files in parallel for real line diffing
+            modified.sort(key=lambda x: -x[2])
+            sampled = modified[:12]
+            rest = modified[12:]
+
+            sampled_shared_bytes = 0.0
+            sampled_total_bytes = 0
+            if sampled:
+                async def _pair_ratio(t_path: str, r_path: str, sz: int) -> tuple[float, int]:
+                    if t_path not in target_text_cache:
+                        target_text_cache[t_path] = await _fetch_raw(
+                            target_host if target_is_gh else target_host, target_slug, target_branch, t_path
+                        )
+                    t_txt = target_text_cache[t_path]
+                    r_txt = await _fetch_raw("github.com", ref_slug, ref_branch, r_path)
+                    if not t_txt or not r_txt:
+                        return (0.0, sz)
+                    return (line_overlap_ratio(t_txt, r_txt), sz)
+
+                results = await asyncio.gather(*(_pair_ratio(tp, rp, sz) for tp, rp, sz in sampled))
+                for ratio, sz in results:
+                    sampled_shared_bytes += ratio * sz
+                    sampled_total_bytes += sz
+
+            avg_mod_ratio = (sampled_shared_bytes / sampled_total_bytes) if sampled_total_bytes else 0.0
+            rest_shared_bytes = sum(sz for _, _, sz in rest) * avg_mod_ratio
+            total_shared_bytes = exact_bytes + sampled_shared_bytes + rest_shared_bytes
+            pct = (100.0 * total_shared_bytes) / total_bytes if total_bytes else 0.0
+            shared_files = exact_files + len(modified)
+            if pct >= min_pct:
+                matches.append((label, ref_slug, shared_files, total_files, pct))
+
+        matches.sort(key=lambda item: (-item[4], item[0]))
+        return matches
+
+    def check_cooldown(self, channel_id: str) -> float:
+        """Return remaining cooldown seconds (0.0 if ready)."""
+        now = time.monotonic()
+        prev = self._last_run.get(channel_id, 0.0)
+        rem = CHANNEL_COOLDOWN_SECONDS - (now - prev)
+        return max(0.0, rem)
+
+    async def validate(
+        self,
+        repo_slug: str,
+        *,
+        channel_id: str = "",
+        deep: bool = False,
+        deepseek: Any = None,
+    ) -> ValidationReport:
+        """Fetch public metadata/tree/key files and run Axion's validation rules."""
+        if channel_id:
+            self._last_run[channel_id] = time.monotonic()
+
+        # Parse host, owner/repo, and optional `@branch`
+        host = "github.com"
+        slug = repo_slug
+        requested_branch = ""
+        custom_m = _CUSTOM_HOST_RE.match(repo_slug)
+        if custom_m:
+            host = custom_m.group(1).lower()
+            slug = custom_m.group(2).rstrip("/")
+            requested_branch = (custom_m.group(3) or "").strip("/")
+            if slug.endswith(".git"):
+                slug = slug[:-4]
+        else:
+            gh_m = _GH_SLUG_RE.match(repo_slug)
+            if gh_m:
+                slug = gh_m.group(1).rstrip("/")
+                requested_branch = (gh_m.group(2) or "").strip("/")
+                if slug.endswith(".git"):
+                    slug = slug[:-4]
+        is_github = host == "github.com"
+
+        # INVARIANT (public-only-validation): never send Authorization headers.
+        headers = {
+            "Accept": "application/vnd.github+json" if is_github else "application/json",
+            "User-Agent": "axion-fluxer-bot-validator/1.0",
+        }
+        api_repo_url = (
+            f"https://api.github.com/repos/{slug}"
+            if is_github
+            else f"https://{host}/api/v1/repos/{slug}"
+        )
+        async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
+            meta_resp = await client.get(api_repo_url)
+            if meta_resp.status_code == 404:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host,
+                    error="Repository not found or is private (only public repositories can be validated).",
+                )
+            if meta_resp.status_code == 403:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host,
+                    error=f"{host} public API rate limit reached; try again shortly.",
+                )
+            if meta_resp.status_code >= 400:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host,
+                    error=f"{host} API returned HTTP {meta_resp.status_code}.",
+                )
+
+            meta: dict[str, Any] = meta_resp.json()
+            if meta.get("private") is True:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host,
+                    error="Private repositories are never audited.",
+                )
+
+            default_branch = requested_branch or str(meta.get("default_branch") or "main")
+            lic = meta.get("license")
+            if isinstance(lic, dict):
+                license_spdx = str(lic.get("spdx_id") or lic.get("key") or "NONE")
+            elif isinstance(lic, str) and lic.strip():
+                license_spdx = lic.strip()
+            else:
+                license_spdx = "NONE"
+
+            async def _fetch_tree(branch_name: str) -> tuple[list[str], set[str], list[tuple[str, str, int]]]:
+                t_url = (
+                    f"https://api.github.com/repos/{slug}/git/trees/{branch_name}"
+                    if is_github
+                    else f"https://{host}/api/v1/repos/{slug}/git/trees/{branch_name}"
+                )
+                t_resp = await client.get(t_url, params={"recursive": "1"})
+                t_paths: list[str] = []
+                t_shas: set[str] = set()
+                t_src: list[tuple[str, str, int]] = []
+                if t_resp.status_code == 200:
+                    for item in (t_resp.json().get("tree") or []):
+                        if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
+                            p = str(item["path"])
+                            s = str(item.get("sha") or "")
+                            sz = int(item.get("size") or 0)
+                            t_paths.append(p)
+                            if s:
+                                t_shas.add(s)
+                            if _is_source_file(p):
+                                t_src.append((p, s, sz))
+                return t_paths, t_shas, t_src
+
+            tree_paths, tree_shas, source_blobs = await _fetch_tree(default_branch)
+
+            # Auto-fallback: if the default branch is just a landing page (0 source files)
+            # and no explicit branch was requested, check other branches for the real source code.
+            if not source_blobs and not requested_branch:
+                branches_url = (
+                    f"https://api.github.com/repos/{slug}/branches"
+                    if is_github
+                    else f"https://{host}/api/v1/repos/{slug}/branches"
+                )
+                try:
+                    bresp = await client.get(branches_url, params={"per_page": "10"})
+                    if bresp.status_code == 200 and isinstance(bresp.json(), list):
+                        alt_names = [
+                            str(b["name"])
+                            for b in bresp.json()
+                            if isinstance(b, dict) and b.get("name") and str(b["name"]) != default_branch
+                        ]
+                        best_branch = default_branch
+                        best_tuple = (tree_paths, tree_shas, source_blobs)
+                        for bname in alt_names[:5]:
+                            cand = await _fetch_tree(bname)
+                            if len(cand[2]) > len(best_tuple[2]):
+                                best_branch = bname
+                                best_tuple = cand
+                        if best_branch != default_branch:
+                            default_branch = best_branch
+                            tree_paths, tree_shas, source_blobs = best_tuple
+                except Exception as exc:
+                    logger.debug("Branch fallback check failed for %s: %s", slug, exc)
+
+            ref_trees = dict(await self._get_reference_trees(client))
+
+            # If this repo is an advertised fork, also compare against its upstream parent tree.
+            parent_info = meta.get("parent") if isinstance(meta.get("parent"), dict) else None
+            parent_slug = str(parent_info.get("full_name") or "").strip() if parent_info else ""
+            if parent_slug and parent_slug.lower() not in {s.lower() for s, _, _, _ in ref_trees.values()}:
+                parent_branch = str(parent_info.get("default_branch") or "HEAD")
+                parent_tree_url = (
+                    f"https://api.github.com/repos/{parent_slug}/git/trees/{parent_branch}"
+                    if is_github
+                    else f"https://{host}/api/v1/repos/{parent_slug}/git/trees/{parent_branch}"
+                )
+                try:
+                    presp = await client.get(parent_tree_url, params={"recursive": "1"})
+                    if presp.status_code == 200:
+                        pshas: set[str] = set()
+                        pnorm: dict[str, str] = {}
+                        for item in (presp.json().get("tree") or []):
+                            if isinstance(item, dict) and item.get("type") == "blob":
+                                if item.get("sha"):
+                                    pshas.add(str(item["sha"]))
+                                if item.get("path"):
+                                    orig = str(item["path"])
+                                    pnorm.setdefault(_normalize_path(orig), orig)
+                        if pshas or pnorm:
+                            ref_trees[f"Upstream ({parent_slug})"] = (parent_slug, parent_branch, pshas, pnorm)
+                except Exception as exc:
+                    logger.debug("Skipped parent tree %s: %s", parent_slug, exc)
+
+            overlap_matches = await self._compute_line_verified_overlap(
+                client, host, slug, default_branch, source_blobs, ref_trees
+            )
+
+            file_contents: dict[str, str] = {}
+            for path in _select_files_to_fetch(tree_paths, deep=deep):
+                raw_url = (
+                    f"https://raw.githubusercontent.com/{slug}/{default_branch}/{path}"
+                    if is_github
+                    else f"https://{host}/{slug}/raw/branch/{default_branch}/{path}"
+                )
+                try:
+                    fresp = await client.get(raw_url)
+                    if fresp.status_code == 200:
+                        file_contents[path] = fresp.text[:_MAX_FILE_BYTES]
+                except Exception as exc:
+                    logger.debug("Skipped fetching %s: %s", raw_url, exc)
+
+        report = scan_tree_and_files(slug, default_branch, license_spdx, tree_paths, file_contents)
+        report.host = host
+        report.deep = deep
+        report.source_files = len(source_blobs)
+        report.overlap_matches = overlap_matches
+        if deep and deepseek is not None and getattr(deepseek, "enabled", False):
+            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek)
+        return report
+
+
+async def _run_deep_audit(
+    report: ValidationReport,
+    file_contents: dict[str, str],
+    deepseek: Any,
+) -> str:
+    """Run a concise, low-temperature DeepSeek V4.1 semantic check over sampled files."""
+    # Extract compact relevant lines (render/shader/RT/upscale/precision/budget) to keep prompt tight.
+    deep_re = re.compile(
+        r"render_scale|resolution_scale|downscale|frame_?gen|fsr|dlss|upscal|mip_bias|lod_bias|"
+        r"fp16|half_float|relaxed_precision|ray_count|max_bounces|skip_draw|skip_pass|streaming_budget",
+        re.IGNORECASE,
+    )
+    snippets: list[str] = []
+    for path, text in file_contents.items():
+        hits = []
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if deep_re.search(line):
+                hits.append(f"L{idx}: {line.strip()[:120]}")
+            if len(hits) >= 6:
+                break
+        if hits:
+            snippets.append(f"## {path}\n" + "\n".join(hits))
+        if len(snippets) >= 8:
+            break
+
+    findings_text = "\n".join(f"- [{f.severity}] ({f.category}) {f.location}: {f.detail}" for f in report.findings[:10]) or "None"
+    prompt = (
+        f"Audit public repo `{report.repo}` (license: `{report.license_spdx}`).\n"
+        f"Deterministic findings:\n{findings_text}\n\n"
+        f"Sampled rendering/config snippets:\n" + ("\n\n".join(snippets) if snippets else "(no rendering/config hits)") + "\n\n"
+        "In 2-3 short, plain-English sentences (ELI5, no code blocks), state:\n"
+        "1. Whether any fidelity shortcuts (forced downscaling, frame-gen ON by default, forced fp16/ray-count clamps, skipped passes) are actually enabled by default vs opt-in.\n"
+        "2. Whether any DMCA risk is Microsoft (platform/SDK/tables) or Publisher (game assets).\n"
+        "Be strictly fair and cite file names only when confirmed."
+    )
+    try:
+        return await deepseek._chat(
+            "You are a fair, concise ELI5 code auditor. Never invent findings not in the snippets.",
+            prompt,
+            max_tokens=800,
+        )
+    except Exception as exc:
+        logger.warning("Deep audit failed for %s: %s", report.repo, exc)
+        return "Deep AI audit unavailable right now; deterministic scores above still apply."

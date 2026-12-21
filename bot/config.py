@@ -1,0 +1,91 @@
+"""
+Configuration loader for the Axion Fluxer Moderation & Help Desk Bot.
+
+All secrets and IDs are supplied via environment variables (set in Railway)
+so no credentials ever live in source control.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+
+def _csv_set(name: str, default: str = "") -> frozenset[str]:
+    raw = os.environ.get(name, default)
+    return frozenset(item.strip() for item in raw.split(",") if item.strip())
+
+
+@dataclass(frozen=True)
+class Config:
+    """Immutable runtime configuration for the Axion Fluxer bot."""
+
+    fluxer_bot_token: str
+    fluxer_api_base: str = "https://api.fluxer.app/v1"
+    guild_id: str = ""
+    mod_log_channel_id: str = ""
+
+    # Role IDs that bypass automated link/attachment/AI moderation
+    staff_role_ids: frozenset[str] = field(default_factory=frozenset)
+    # Subset of staff that may also kick, ban, post as the bot and hand out community roles.
+    # Left empty, Maintainers only get Moderator access (the safe direction to fail in).
+    maintainer_role_ids: frozenset[str] = field(default_factory=frozenset)
+    # Hardware Tester / Compute Donor: same bot access as Contributor, but no extra link rights
+    tester_role_ids: frozenset[str] = field(default_factory=frozenset)
+    # Role IDs allowed to post broader technical links & archives (e.g. Contributor+)
+    contributor_role_ids: frozenset[str] = field(default_factory=frozenset)
+
+    # Forum channel IDs (parent_id of threads) where the AI Help Desk answers
+    help_forum_ids: frozenset[str] = field(default_factory=frozenset)
+
+    # Verification & Mute role/channel IDs
+    verify_channel_id: str = ""
+    verified_role_id: str = ""
+    muted_role_id: str = ""
+
+    # Repo knowledge & GitHub API
+    docs_dir: str = "/app/docs_public"
+    github_repo: str = "CaullenOmdahl/Axion"
+    github_token: str = ""
+
+    # DeepSeek V4.1 via Command Code Provider API (OpenAI-compatible endpoint)
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.commandcode.ai/provider/v1"
+    deepseek_model: str = "deepseek/deepseek-v4.1-flash"
+
+    # Persistence (mount a Railway volume at /data for durability across deploys)
+    strike_db_path: str = "/tmp/axion-bot-strikes.db"
+    memory_db_path: str = "/tmp/axion-bot-memory.db"
+
+    # Hourly AI replies for a contributor; other tiers are set in main.AI_REPLIES_PER_HOUR
+    helpdesk_max_per_hour: int = 12
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        token = os.environ.get("FLUXER_BOT_TOKEN", "").strip()
+        if not token:
+            raise RuntimeError("FLUXER_BOT_TOKEN environment variable is required")
+
+        return cls(
+            fluxer_bot_token=token,
+            fluxer_api_base=os.environ.get("FLUXER_API_BASE", "https://api.fluxer.app/v1").rstrip("/"),
+            guild_id=os.environ.get("FLUXER_GUILD_ID", "").strip(),
+            mod_log_channel_id=os.environ.get("MOD_LOG_CHANNEL_ID", "").strip(),
+            staff_role_ids=_csv_set("STAFF_ROLE_IDS"),
+            maintainer_role_ids=_csv_set("MAINTAINER_ROLE_IDS"),
+            tester_role_ids=_csv_set("TESTER_ROLE_IDS"),
+            contributor_role_ids=_csv_set("CONTRIBUTOR_ROLE_IDS"),
+            help_forum_ids=_csv_set("HELP_FORUM_IDS"),
+            verify_channel_id=os.environ.get("VERIFY_CHANNEL_ID", "").strip(),
+            verified_role_id=os.environ.get("VERIFIED_ROLE_ID", "").strip(),
+            muted_role_id=os.environ.get("MUTED_ROLE_ID", "").strip(),
+            docs_dir=os.environ.get("DOCS_DIR", "/app/docs_public").strip(),
+            github_repo=os.environ.get("GITHUB_REPO", "CaullenOmdahl/Axion").strip(),
+            github_token=os.environ.get("GITHUB_TOKEN", "").strip(),
+            deepseek_api_key=os.environ.get("DEEPSEEK_API_KEY", "").strip(),
+            deepseek_base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.commandcode.ai/provider/v1").rstrip("/"),
+            deepseek_model=os.environ.get("DEEPSEEK_MODEL", "deepseek/deepseek-v4.1-flash").strip(),
+            strike_db_path=os.environ.get("STRIKE_DB_PATH", "/tmp/axion-bot-strikes.db").strip(),
+            memory_db_path=os.environ.get("MEMORY_DB_PATH", "/tmp/axion-bot-memory.db").strip(),
+            helpdesk_max_per_hour=int(os.environ.get("HELPDESK_MAX_PER_HOUR", "12")),
+        )
