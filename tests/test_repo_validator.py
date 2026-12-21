@@ -4,8 +4,10 @@ from bot.repo_validator import (
     compute_blob_overlap,
     format_validation_embed,
     format_validation_report,
+    has_anchor_admin_role,
     has_validator_role,
     line_overlap_ratio,
+    parse_anchor_args,
     parse_validate_args,
     parse_validate_command,
     scan_tree_and_files,
@@ -275,6 +277,25 @@ class RepoValidatorTests(unittest.TestCase):
         bad = scan_tree_and_files("example/bad", "main", "MIT", ["roms/bootrom.bin"], {})
         self.assertEqual(bad.overall_status, "FAIL")
         self.assertEqual(bad.dmca_risk_score, 35)
+
+    def test_anchor_command_parsing_and_role_gate(self) -> None:
+        self.assertEqual(
+            parse_anchor_args("!anchor add MiniXS KevRojo/MiniXS"),
+            ("add", "MiniXS", "KevRojo/MiniXS"),
+        )
+        self.assertEqual(
+            parse_anchor_args("@Axion !anchor add https://github.com/KevRojo/MiniXS", bot_user_id="123", require_mention=True),
+            ("add", "MiniXS", "KevRojo/MiniXS"),
+        )
+        self.assertEqual(parse_anchor_args("!anchor remove MiniXS"), ("remove", "MiniXS", ""))
+        self.assertEqual(parse_anchor_args("!anchor list"), ("list", "", ""))
+        self.assertIsNone(parse_anchor_args("!anchor list", bot_user_id="123", require_mention=True))
+
+        role_map = {"1": "Helper", "2": "Moderator", "3": "Admin", "4": "Lead Dev", "5": "Veteran Tester"}
+        self.assertFalse(has_anchor_admin_role({"1"}, role_map))
+        self.assertFalse(has_anchor_admin_role({"5"}, role_map))
+        for rid in ("2", "3", "4"):
+            self.assertTrue(has_anchor_admin_role({rid}, role_map))
 
 
 if __name__ == "__main__":

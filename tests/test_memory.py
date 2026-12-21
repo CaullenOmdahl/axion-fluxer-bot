@@ -63,6 +63,23 @@ class TestMemoryStore(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_validator_anchor_crud(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(os.path.join(tmp, "mem.db"))
+            try:
+                self.assertEqual(store.list_anchors(), [])
+                store.upsert_anchor("MiniXS", "KevRojo/MiniXS", "caullen")
+                self.assertEqual(store.list_anchors(), [("MiniXS", "KevRojo/MiniXS")])
+                # Case-insensitive upsert updates existing entry
+                store.upsert_anchor("minixs", "KevRojo/MiniXS-v2", "caullen")
+                self.assertEqual(len(store.list_anchors()), 1)
+                self.assertEqual(store.list_anchors()[0][1], "KevRojo/MiniXS-v2")
+                self.assertTrue(store.remove_anchor("MINIXS"))
+                self.assertFalse(store.remove_anchor("MINIXS"))
+                self.assertEqual(store.list_anchors(), [])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,6 +83,16 @@ class MemoryStore:
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS validator_anchors (
+                label TEXT PRIMARY KEY COLLATE NOCASE,
+                repo_slug TEXT NOT NULL,
+                added_by TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -253,3 +263,37 @@ class MemoryStore:
             (limit,),
         ).fetchall()
         return [ContributorLink(*r) for r in rows]
+
+    # --- Validator Anchor Repos ---
+
+    def list_anchors(self) -> list[tuple[str, str]]:
+        """Return custom `(label, repo_slug)` anchor repos sorted by label."""
+        rows = self._conn.execute(
+            "SELECT label, repo_slug FROM validator_anchors ORDER BY LOWER(label)"
+        ).fetchall()
+        return [(str(r[0]), str(r[1])) for r in rows]
+
+    def upsert_anchor(self, label: str, repo_slug: str, added_by: str) -> None:
+        """Add or update a custom validator anchor repository."""
+        now = int(time.time())
+        self._conn.execute(
+            """
+            INSERT INTO validator_anchors (label, repo_slug, added_by, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(label) DO UPDATE SET
+                repo_slug = excluded.repo_slug,
+                added_by = excluded.added_by,
+                created_at = excluded.created_at
+            """,
+            (label.strip()[:32], repo_slug.strip()[:140], added_by[:80], now),
+        )
+        self._conn.commit()
+
+    def remove_anchor(self, label: str) -> bool:
+        """Remove a custom anchor by label (case-insensitive). Returns True if deleted."""
+        cur = self._conn.execute(
+            "DELETE FROM validator_anchors WHERE LOWER(label) = LOWER(?)",
+            (label.strip(),),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0

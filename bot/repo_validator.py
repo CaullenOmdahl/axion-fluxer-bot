@@ -103,6 +103,11 @@ _VALIDATE_CMD_RE = re.compile(
     r"(?:^|\s)!validate(?:\s+(.*))?$",
     re.IGNORECASE,
 )
+_ANCHOR_CMD_RE = re.compile(
+    r"(?:^|\s)!anchor(?:\s+(.*))?$",
+    re.IGNORECASE,
+)
+MAX_CUSTOM_ANCHORS = 10
 
 # --- Rule 1: DMCA / Asset-Policy / Provenance Risk ---
 _SUSPICIOUS_ASSET_EXTS: frozenset[str] = frozenset({
@@ -196,6 +201,12 @@ ALLOWED_VALIDATOR_ROLE_NAMES: frozenset[str] = frozenset({
     "lead dev",
     "veteran tester",
 })
+# Roles authorized to add/remove persistent anchor repos (`!anchor add/remove`).
+ALLOWED_ANCHOR_ADMIN_ROLE_NAMES: frozenset[str] = frozenset({
+    "moderator",
+    "admin",
+    "lead dev",
+})
 
 
 def has_validator_role(member_role_ids: set[str], guild_role_map: dict[str, str]) -> bool:
@@ -203,6 +214,15 @@ def has_validator_role(member_role_ids: set[str], guild_role_map: dict[str, str]
     for rid in member_role_ids:
         name = (guild_role_map.get(str(rid)) or "").strip().lower()
         if name in ALLOWED_VALIDATOR_ROLE_NAMES:
+            return True
+    return False
+
+
+def has_anchor_admin_role(member_role_ids: set[str], guild_role_map: dict[str, str]) -> bool:
+    """Return True when any of `member_role_ids` matches a role allowed to manage anchor repos."""
+    for rid in member_role_ids:
+        name = (guild_role_map.get(str(rid)) or "").strip().lower()
+        if name in ALLOWED_ANCHOR_ADMIN_ROLE_NAMES:
             return True
     return False
 
@@ -380,6 +400,64 @@ def parse_validate_command(
     """Backward-compatible wrapper returning only `owner/repo` (or `""` / `None`)."""
     parsed = parse_validate_args(content, bot_user_id, require_mention=require_mention)
     return None if parsed is None else parsed[0]
+
+
+def parse_anchor_args(
+    content: str,
+    bot_user_id: str = "",
+    *,
+    require_mention: bool = False,
+) -> tuple[str, str, str] | None:
+    """Parse `@bot !anchor <add|remove|list> [label] [owner/repo]`.
+
+    Returns `(action, label, repo_slug)` where `action` is `"list"`, `"add"`, `"remove"`, or `"help"`.
+    For `add`, accepts either `!anchor add <label> <owner/repo>` or `!anchor add <owner/repo>`
+    (which auto-derives `label` from the repo name).
+    """
+    text = (content or "").strip()
+    if not text:
+        return None
+    mentioned = bool(
+        (bot_user_id and (f"<@{bot_user_id}>" in text or f"<@!{bot_user_id}>" in text))
+        or re.match(r"^@axion\b", text, re.IGNORECASE)
+    )
+    if require_mention and not mentioned:
+        return None
+    cleaned = re.sub(r"<@!?\d+>", "", text)
+    cleaned = re.sub(r"^@axion\b[:,]?\s*", "", cleaned.strip(), flags=re.IGNORECASE).strip()
+    m = _ANCHOR_CMD_RE.search(cleaned)
+    if not m:
+        return None
+
+    tokens = [tok.strip().strip("<>`\"'") for tok in (m.group(1) or "").split() if tok.strip()]
+    if not tokens:
+        return ("help", "", "")
+    sub = tokens[0].lower()
+    if sub in ("list", "ls"):
+        return ("list", "", "")
+    if sub in ("remove", "rm", "del", "delete"):
+        return ("remove", tokens[1] if len(tokens) >= 2 else "", "")
+    if sub == "add":
+        if len(tokens) == 2:
+            gh_m = _GH_SLUG_RE.match(tokens[1])
+            if not gh_m:
+                return ("add", "", "")
+            slug = gh_m.group(1).rstrip("/")
+            if slug.endswith(".git"):
+                slug = slug[:-4]
+            label = slug.split("/")[-1][:32]
+            return ("add", label, slug)
+        if len(tokens) >= 3:
+            label = re.sub(r"[^A-Za-z0-9_.-]", "", tokens[1])[:32]
+            gh_m = _GH_SLUG_RE.match(tokens[2])
+            if not label or not gh_m:
+                return ("add", "", "")
+            slug = gh_m.group(1).rstrip("/")
+            if slug.endswith(".git"):
+                slug = slug[:-4]
+            return ("add", label, slug)
+        return ("add", "", "")
+    return ("help", "", "")
 
 
 def scan_tree_and_files(
@@ -932,24 +1010,34 @@ class PublicRepoValidator:
 
     def __init__(self) -> None:
         self._last_run: dict[str, float] = {}
-        # label -> (slug, branch, shas, norm_path -> orig_path)
-        self._ref_cache: dict[str, tuple[str, str, set[str], dict[str, str]]] = {}
-        self._ref_cache_at: float = 0.0
+        # Per-anchor slug cache: slug_lower -> (fetched_at, slug, branch, shas, norm_path -> orig_path)
+        self._ref_cache: dict[str, tuple[float, str, str, set[str], dict[str, str]]] = {}
 
     async def _get_reference_trees(
-        self, client: httpx.AsyncClient
+        self,
+        client: httpx.AsyncClient,
+        extra_anchors: list[tuple[str, str]] | None = None,
     ) -> dict[str, tuple[str, str, set[str], dict[str, str]]]:
-        """Fetch and cache Git blob SHAs + normalized-path maps for known reference repos (6h TTL)."""
+        """Fetch and cache Git blob SHAs + normalized-path maps for built-in + custom anchor repos (6h TTL)."""
         now = time.monotonic()
-        if self._ref_cache and (now - self._ref_cache_at) < _REF_CACHE_TTL_SECONDS:
-            return self._ref_cache
+        anchors: list[tuple[str, str]] = list(REFERENCE_REPOS)
+        seen_labels = {lbl.lower() for lbl, _ in anchors}
+        for label, slug in (extra_anchors or []):
+            if label.lower() not in seen_labels:
+                anchors.append((label, slug))
+                seen_labels.add(label.lower())
 
         ref_headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "axion-fluxer-bot-validator/1.0",
         }
-        fresh: dict[str, tuple[str, str, set[str], dict[str, str]]] = {}
-        for label, ref_slug in REFERENCE_REPOS:
+        result: dict[str, tuple[str, str, set[str], dict[str, str]]] = {}
+        for label, ref_slug in anchors:
+            key = ref_slug.lower()
+            cached = self._ref_cache.get(key)
+            if cached and (now - cached[0]) < _REF_CACHE_TTL_SECONDS:
+                result[label] = (cached[1], cached[2], cached[3], cached[4])
+                continue
             try:
                 resp = await client.get(
                     f"https://api.github.com/repos/{ref_slug}/git/trees/HEAD",
@@ -967,14 +1055,13 @@ class PublicRepoValidator:
                                 orig = str(item["path"])
                                 norm_map.setdefault(_normalize_path(orig), orig)
                     if shas or norm_map:
-                        fresh[label] = (ref_slug, "HEAD", shas, norm_map)
+                        self._ref_cache[key] = (now, ref_slug, "HEAD", shas, norm_map)
+                        result[label] = (ref_slug, "HEAD", shas, norm_map)
             except Exception as exc:
                 logger.debug("Skipped reference tree %s: %s", ref_slug, exc)
-
-        if fresh:
-            self._ref_cache = fresh
-            self._ref_cache_at = now
-        return self._ref_cache
+                if cached:
+                    result[label] = (cached[1], cached[2], cached[3], cached[4])
+        return result
 
     async def _compute_line_verified_overlap(
         self,
@@ -1090,6 +1177,7 @@ class PublicRepoValidator:
         channel_id: str = "",
         deep: bool = False,
         deepseek: Any = None,
+        extra_anchors: list[tuple[str, str]] | None = None,
     ) -> ValidationReport:
         """Fetch public metadata/tree/key files and run Axion's validation rules."""
         if channel_id:
@@ -1108,6 +1196,7 @@ class PublicRepoValidator:
                 requested_ref=(rad_m.group(3) or "").strip("/"),
                 deep=deep,
                 deepseek=deepseek,
+                extra_anchors=extra_anchors,
             )
         rad_uri_m = _RADICLE_URI_RE.match(repo_slug)
         if rad_uri_m:
@@ -1117,6 +1206,7 @@ class PublicRepoValidator:
                 requested_ref=(rad_uri_m.group(2) or "").strip("/"),
                 deep=deep,
                 deepseek=deepseek,
+                extra_anchors=extra_anchors,
             )
 
         # Parse host, owner/repo (or GitLab group/sub/repo), and optional `@branch`
@@ -1136,6 +1226,7 @@ class PublicRepoValidator:
                 requested_branch=requested_branch,
                 deep=deep,
                 deepseek=deepseek,
+                extra_anchors=extra_anchors,
             )
 
         custom_m = _CUSTOM_HOST_RE.match(repo_slug)
@@ -1152,6 +1243,7 @@ class PublicRepoValidator:
                     requested_branch=requested_branch,
                     deep=deep,
                     deepseek=deepseek,
+                    extra_anchors=extra_anchors,
                 )
         else:
             gh_m = _GH_SLUG_RE.match(repo_slug)
@@ -1288,7 +1380,7 @@ class PublicRepoValidator:
                 except Exception as exc:
                     logger.debug("Branch fallback check failed for %s: %s", slug, exc)
 
-            ref_trees = dict(await self._get_reference_trees(client))
+            ref_trees = dict(await self._get_reference_trees(client, extra_anchors=extra_anchors))
 
             # If this repo is an advertised fork, also compare against its upstream parent tree.
             parent_info = meta.get("parent") if isinstance(meta.get("parent"), dict) else None
@@ -1354,6 +1446,7 @@ class PublicRepoValidator:
         requested_branch: str = "",
         deep: bool = False,
         deepseek: Any = None,
+        extra_anchors: list[tuple[str, str]] | None = None,
     ) -> ValidationReport:
         """Validate a public GitLab repository via GitLab REST API v4.
 
@@ -1503,7 +1596,7 @@ class PublicRepoValidator:
                 except Exception as exc:
                     logger.debug("GitLab branch fallback check failed for %s: %s", slug, exc)
 
-            ref_trees = dict(await self._get_reference_trees(client))
+            ref_trees = dict(await self._get_reference_trees(client, extra_anchors=extra_anchors))
 
             # If this GitLab project is a fork, also compare against its upstream parent tree.
             forked = meta.get("forked_from_project") if isinstance(meta.get("forked_from_project"), dict) else None
@@ -1561,6 +1654,7 @@ class PublicRepoValidator:
         requested_ref: str = "",
         deep: bool = False,
         deepseek: Any = None,
+        extra_anchors: list[tuple[str, str]] | None = None,
     ) -> ValidationReport:
         """Validate a public Radicle repository via `radicle-httpd` public JSON & raw endpoints.
 
@@ -1681,7 +1775,7 @@ class PublicRepoValidator:
             def _radicle_raw_url(path: str) -> str:
                 return f"https://{seed_host}/raw/{rid}/{head_oid}/{path}"
 
-            ref_trees = dict(await self._get_reference_trees(client))
+            ref_trees = dict(await self._get_reference_trees(client, extra_anchors=extra_anchors))
             overlap_matches = await self._compute_line_verified_overlap(
                 client,
                 seed_host,

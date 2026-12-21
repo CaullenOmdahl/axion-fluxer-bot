@@ -39,9 +39,13 @@ from bot.fluxer_client import FluxerClient
 from bot.memory import MemoryStore
 from bot.repo_knowledge import RepoKnowledge
 from bot.repo_validator import (
+    MAX_CUSTOM_ANCHORS,
+    REFERENCE_REPOS,
     PublicRepoValidator,
     format_validation_embed,
+    has_anchor_admin_role,
     has_validator_role,
+    parse_anchor_args,
     parse_validate_args,
 )
 from bot.rules import (
@@ -210,8 +214,16 @@ class AxionBot:
         roles = {str(r) for r in member.get("roles") or []}
         return resolve_tier(self.cfg, self.admin.owner_id, user_id, roles)
 
-    async def _can_validate(self, guild_id: str, author_id: str, data: dict[str, Any], is_dm: bool) -> bool:
-        """True if `author_id` is the bot owner or holds an allowed validator role in `guild_id`."""
+    async def _can_validate(
+        self,
+        guild_id: str,
+        author_id: str,
+        data: dict[str, Any],
+        is_dm: bool,
+        *,
+        admin_only: bool = False,
+    ) -> bool:
+        """True if `author_id` is the bot owner or holds an allowed validator/anchor role in `guild_id`."""
         # Always allow the home guild owner (maintainer) in any server or DM.
         if not self.admin.owner_id and self.cfg.guild_id:
             self.admin.owner_id = await self.fluxer.get_owner_id(self.cfg.guild_id)
@@ -234,7 +246,7 @@ class AxionBot:
             logger.warning("Failed to list roles for guild %s: %s", guild_id, exc)
             return False
         role_map = {str(r["id"]): str(r.get("name") or "") for r in guild_roles if isinstance(r, dict) and r.get("id")}
-        return has_validator_role(member_roles, role_map)
+        return has_anchor_admin_role(member_roles, role_map) if admin_only else has_validator_role(member_roles, role_map)
 
     async def _answer_pending(self, guild_id: str, channel_id: str, message_id: str, author_id: str, author_name: str, content: str) -> bool:
         """
@@ -307,9 +319,106 @@ class AxionBot:
         content = str(data.get("content") or "")
         author_name = str(author.get("username") or author_id)
 
+        # --- Anchor Repo Management (`@bot !anchor <list|add|remove>`) ---
+        if event_name == "MESSAGE_CREATE":
+            parsed_anchor = parse_anchor_args(
+                content,
+                self.fluxer.bot_user_id or "",
+                require_mention=is_external_guild,
+            )
+            if parsed_anchor is not None:
+                action, label, repo_slug = parsed_anchor
+                if action in ("list", "help"):
+                    if not await self._can_validate(guild_id, author_id, data, is_dm):
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> `!anchor` is restricted to authorized validator roles or the bot owner.",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    if action == "help":
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Usage:\n"
+                            "• `!anchor list` — show built-in and custom anchor repos\n"
+                            "• `!anchor add <label> <owner/repo>` (or `!anchor add <owner/repo>`) — add a GitHub anchor repo\n"
+                            "• `!anchor remove <label>` — remove a custom anchor repo",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    built_in = ", ".join(f"**{lbl}** (`{slug}`)" for lbl, slug in REFERENCE_REPOS)
+                    custom = self.memory.list_anchors()
+                    custom_str = (
+                        ", ".join(f"**{lbl}** (`{slug}`)" for lbl, slug in custom)
+                        if custom
+                        else "*none*"
+                    )
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"**Validator Anchor Repos**\n• **Built-in:** {built_in}\n• **Custom ({len(custom)}/{MAX_CUSTOM_ANCHORS}):** {custom_str}",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+
+                # `add` / `remove` require Moderator, Admin, Lead Dev, or bot owner
+                if not await self._can_validate(guild_id, author_id, data, is_dm, admin_only=True):
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Adding or removing anchor repos requires Moderator, Admin, Lead Dev, or the bot owner.",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                if action == "add":
+                    if not label or not repo_slug:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Usage: `!anchor add <label> <owner/repo>` (example: `!anchor add MiniXS KevRojo/MiniXS`)",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    existing = self.memory.list_anchors()
+                    is_update = any(lbl.lower() == label.lower() for lbl, _ in existing)
+                    if not is_update and len(existing) >= MAX_CUSTOM_ANCHORS:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Maximum of `{MAX_CUSTOM_ANCHORS}` custom anchors reached; remove one with `!anchor remove <label>` first.",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    self.memory.upsert_anchor(label, repo_slug, f"{author_name} ({author_id})")
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Anchor **{label}** (`{repo_slug}`) {'updated' if is_update else 'added'}. Future `!validate` runs will compare shared LOC against it.",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                if action == "remove":
+                    if not label:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Usage: `!anchor remove <label>`",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    if any(lbl.lower() == label.lower() for lbl, _ in REFERENCE_REPOS):
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> `{label}` is a built-in anchor and cannot be removed.",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    removed = self.memory.remove_anchor(label)
+                    msg = (
+                        f"<@{author_id}> Removed custom anchor **{label}**."
+                        if removed
+                        else f"<@{author_id}> No custom anchor named `{label}` found."
+                    )
+                    await self.fluxer.send_message(channel_id, msg, reply_to_message_id=message_id)
+                    return
+
         # --- Public Repo Validation (`@bot !validate owner/repo`) ---
         # Allowed in BOTH external Fluxer servers (requiring @mention) and the home guild/DMs.
-        # INVARIANT (external-guild-isolation): external guilds may ONLY invoke `!validate`;
+        # INVARIANT (external-guild-isolation): external guilds may ONLY invoke `!validate` / `!anchor`;
         # they never trigger Axion moderation, strikes, `#verify`, `!link`, or Axion admin/memory tools.
         if event_name == "MESSAGE_CREATE":
             parsed_val = parse_validate_args(
@@ -346,6 +455,7 @@ class AxionBot:
                     channel_id=channel_id,
                     deep=True,
                     deepseek=self.deepseek,
+                    extra_anchors=self.memory.list_anchors(),
                 )
                 await self.fluxer.send_message(
                     channel_id,
