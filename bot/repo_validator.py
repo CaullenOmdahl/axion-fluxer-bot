@@ -98,7 +98,7 @@ _RADICLE_SPEC_RE = re.compile(
     r"^radicle://([A-Za-z0-9.-]+(?::\d+)?)/(rad:[A-Za-z0-9]{10,64})(?:@([A-Za-z0-9_./-]+))?$"
 )
 _DEFAULT_RADICLE_SEED = "seed.radicle.xyz"
-_RADICLE_MAX_TREE_DIRS = 250
+_RADICLE_MAX_TREE_DIRS = 1000
 _VALIDATE_CMD_RE = re.compile(
     r"(?:^|\s)!validate(?:\s+(.*))?$",
     re.IGNORECASE,
@@ -1109,14 +1109,14 @@ class PublicRepoValidator:
                 return None
             shas: set[str] = set()
             norm_map: dict[str, str] = {}
-            sem = asyncio.Semaphore(16)
+            sem = asyncio.Semaphore(24)
             queue: list[str] = [""]
             visited = 0
             skip_dirs = frozenset({".git", "node_modules", "target", ".venv", "venv"})
 
             def _prio(p: str) -> tuple[int, int, str]:
                 lo = p.lower()
-                if lo in ("crates", "apps", "src") or lo.startswith(("crates/", "apps/", "src/")):
+                if lo in ("crates", "apps", "src", "mods") or lo.startswith(("crates/", "apps/", "src/", "mods/")):
                     return (0, lo.count("/"), lo)
                 return (1, lo.count("/"), lo)
 
@@ -1134,7 +1134,7 @@ class PublicRepoValidator:
 
             while queue and visited < _RADICLE_MAX_TREE_DIRS:
                 queue.sort(key=_prio)
-                batch = queue[: min(16, _RADICLE_MAX_TREE_DIRS - visited)]
+                batch = queue[: min(24, _RADICLE_MAX_TREE_DIRS - visited)]
                 queue = queue[len(batch):]
                 visited += len(batch)
                 for entries in await asyncio.gather(*(_dir(d) for d in batch)):
@@ -1192,20 +1192,30 @@ class PublicRepoValidator:
             if mr.status_code != 200:
                 return None
             branch = str(mr.json().get("default_branch") or "main")
-            tr = await client.get(
-                f"https://{host}/api/v1/repos/{slug}/git/trees/{branch}",
-                params={"recursive": "1"},
-                headers={"Accept": "application/json"},
-            )
-            if tr.status_code != 200:
-                return None
             shas, norm_map = set(), {}
-            for item in (tr.json().get("tree") or []):
-                if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
-                    p = str(item["path"])
-                    if item.get("sha"):
-                        shas.add(str(item["sha"]))
-                    norm_map.setdefault(_normalize_path(p), p)
+            for page in range(1, _FORGEJO_MAX_TREE_PAGES + 1):
+                params: dict[str, str] = {"recursive": "1"}
+                if page > 1:
+                    params["page"] = str(page)
+                tr = await client.get(
+                    f"https://{host}/api/v1/repos/{slug}/git/trees/{branch}",
+                    params=params,
+                    headers={"Accept": "application/json"},
+                )
+                if tr.status_code != 200:
+                    break
+                data = tr.json()
+                items = data.get("tree") or []
+                if not items:
+                    break
+                for item in items:
+                    if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
+                        p = str(item["path"])
+                        if item.get("sha"):
+                            shas.add(str(item["sha"]))
+                        norm_map.setdefault(_normalize_path(p), p)
+                if not data.get("truncated"):
+                    break
             return (host, slug, branch, shas, norm_map) if (shas or norm_map) else None
 
         # 4. GitHub (`owner/repo`)
@@ -1301,7 +1311,7 @@ class PublicRepoValidator:
             try:
                 r = await client.get(url)
                 if r.status_code == 200:
-                    return r.text[:65_536]
+                    return r.text[:262_144]
             except Exception:
                 pass
             return ""
@@ -1326,21 +1336,24 @@ class PublicRepoValidator:
                     if ref_orig:
                         modified.append((path, ref_orig, sz))
 
-            # Sample top 12 largest modified path-matched files in parallel for real line diffing
+            # Sample top 40 largest modified path-matched files in parallel for accurate line diffing
             modified.sort(key=lambda x: -x[2])
-            sampled = modified[:12]
-            rest = modified[12:]
+            sampled = modified[:40]
+            rest = modified[40:]
 
             sampled_shared_bytes = 0.0
             sampled_total_bytes = 0
             if sampled:
+                diff_sem = asyncio.Semaphore(12)
+
                 async def _pair_ratio(t_path: str, r_path: str, sz: int) -> tuple[float, int]:
-                    if t_path not in target_text_cache:
-                        target_text_cache[t_path] = await _fetch_raw(
-                            target_host, target_slug, target_branch, t_path, is_target=True
-                        )
-                    t_txt = target_text_cache[t_path]
-                    r_txt = await _fetch_raw(ref_host, ref_slug, ref_branch, r_path)
+                    async with diff_sem:
+                        if t_path not in target_text_cache:
+                            target_text_cache[t_path] = await _fetch_raw(
+                                target_host, target_slug, target_branch, t_path, is_target=True
+                            )
+                        t_txt = target_text_cache[t_path]
+                        r_txt = await _fetch_raw(ref_host, ref_slug, ref_branch, r_path)
                     if not t_txt or not r_txt:
                         return (0.0, sz)
                     return (line_overlap_ratio(t_txt, r_txt), sz)
@@ -1925,14 +1938,14 @@ class PublicRepoValidator:
             # before auxiliary dirs (`assets/`, `docs/`, `nix/`, `mods/`, etc.).
             tree_paths: list[str] = []
             source_blobs: list[tuple[str, str, int]] = []
-            sem = asyncio.Semaphore(16)
+            sem = asyncio.Semaphore(24)
             queue: list[str] = [""]
             visited_dirs = 0
             skip_dirs = frozenset({".git", "node_modules", "target", ".venv", "venv"})
 
             def _dir_priority(path: str) -> tuple[int, int, str]:
                 low = path.lower()
-                if low == "crates" or low.startswith("crates/") or low == "apps" or low.startswith("apps/") or low == "src" or low.startswith("src/"):
+                if low in ("crates", "apps", "src", "mods") or low.startswith(("crates/", "apps/", "src/", "mods/")):
                     return (0, low.count("/"), low)
                 return (1, low.count("/"), low)
 
@@ -1954,7 +1967,7 @@ class PublicRepoValidator:
 
             while queue and visited_dirs < _RADICLE_MAX_TREE_DIRS:
                 queue.sort(key=_dir_priority)
-                batch = queue[: min(16, _RADICLE_MAX_TREE_DIRS - visited_dirs)]
+                batch = queue[: min(24, _RADICLE_MAX_TREE_DIRS - visited_dirs)]
                 queue = queue[len(batch):]
                 visited_dirs += len(batch)
                 results = await asyncio.gather(*(_fetch_dir(d) for d in batch))
