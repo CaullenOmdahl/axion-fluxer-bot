@@ -247,12 +247,14 @@ def parse_validate_args(
         return None
 
     mentioned = bool(
-        bot_user_id and (f"<@{bot_user_id}>" in text or f"<@!{bot_user_id}>" in text)
+        (bot_user_id and (f"<@{bot_user_id}>" in text or f"<@!{bot_user_id}>" in text))
+        or re.match(r"^@axion\b", text, re.IGNORECASE)
     )
     if require_mention and not mentioned:
         return None
 
-    cleaned = re.sub(r"<@!?\d+>", "", text).strip()
+    cleaned = re.sub(r"<@!?\d+>", "", text)
+    cleaned = re.sub(r"^@axion\b[:,]?\s*", "", cleaned.strip(), flags=re.IGNORECASE).strip()
     m = _VALIDATE_CMD_RE.search(cleaned)
     if not m:
         return None

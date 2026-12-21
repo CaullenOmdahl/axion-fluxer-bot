@@ -216,6 +216,15 @@ class RepoValidatorTests(unittest.TestCase):
             parse_validate_command(f"!validate {rid}@main"),
             f"radicle://seed.radicle.xyz/{rid}@main",
         )
+        # Plain-text `@Axion !validate ...` (copy-pasted without mention autocomplete) also works
+        self.assertEqual(
+            parse_validate_command(
+                f"@Axion !validate https://radicle.network/nodes/oak.radicle.garden/{rid}",
+                bot_user_id="1582703691738128384",
+                require_mention=True,
+            ),
+            f"radicle://oak.radicle.garden/{rid}",
+        )
 
 
 if __name__ == "__main__":
