@@ -347,6 +347,27 @@ def parse_validate_args(
 
     if not repo_token:
         return ("", is_deep)
+
+    # Forgiving URL normalization:
+    # - Strip query strings (`?tab=...`), fragments (`#readme`), and trailing punctuation.
+    # - Prepend `https://` for schemeless host URLs (`github.com/a/b`, `codeberg.org/a/b`,
+    #   `www.github.com/a/b`, `git.gtahub.st/a/b`, `radicle.network/nodes/...`, etc.).
+    # - Normalize `www.github.com` / `www.gitlab.com` and strip common browser subpages
+    #   (`/releases/...`, `/issues`, `/pulls`, `/commits/...`, `/blob/...`, `/actions`, `/wiki`).
+    repo_token = repo_token.split("#", 1)[0].split("?", 1)[0].rstrip("/.,;)")
+    if not re.match(r"^(?:https?://|radicle://|rad:)", repo_token, re.IGNORECASE):
+        first_seg = repo_token.split("/", 1)[0]
+        if "/" in repo_token and "." in first_seg and not first_seg.startswith("."):
+            repo_token = f"https://{repo_token}"
+    repo_token = re.sub(r"^https?://www\.(github\.com|gitlab\.com)/", r"https://\1/", repo_token, flags=re.IGNORECASE)
+    if re.match(r"^https?://", repo_token, re.IGNORECASE) and "/nodes/" not in repo_token:
+        repo_token = re.sub(
+            r"/(?:-/)?(?:releases|issues|pulls|pull|merge_requests|actions|commits|commit|wiki|tags|branches|packages|blob|raw)(?:/.*)?$",
+            "",
+            repo_token,
+            flags=re.IGNORECASE,
+        )
+
     # Accept Radicle explorer/seed/RID links, GitHub `owner/repo[@branch]`,
     # or `https://<forgejo-or-gitea-host>/owner/repo[/src/branch/<branch>]`.
     rad_app = _RADICLE_APP_RE.match(repo_token)

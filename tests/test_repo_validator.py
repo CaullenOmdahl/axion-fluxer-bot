@@ -318,6 +318,16 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertEqual(len(ext["fields"]), 2)
         self.assertEqual(len(home["fields"]), 3)
 
+    def test_forgiving_url_parsing(self) -> None:
+        self.assertEqual(parse_validate_command("!validate github.com/CaullenOmdahl/Axion"), "CaullenOmdahl/Axion")
+        self.assertEqual(parse_validate_command("!validate www.github.com/CaullenOmdahl/Axion/releases/latest?tab=1"), "CaullenOmdahl/Axion")
+        self.assertEqual(parse_validate_command("!validate codeberg.org/nari442/vesper/commits/branch/main#top"), "https://codeberg.org/nari442/vesper")
+        self.assertEqual(parse_validate_command("!validate git.gtahub.st/joshdude/PengVIn/"), "https://git.gtahub.st/joshdude/PengVIn")
+        self.assertEqual(
+            parse_validate_command("!validate radicle.network/nodes/oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b"),
+            "radicle://oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
