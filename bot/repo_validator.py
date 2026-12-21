@@ -1037,6 +1037,7 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
         )
         if report.novel_code_pct is not None:
             overlap_str += f"\nEst. Novel Code: **`~{report.novel_code_pct:.0f}%`** *(deduplicated vs anchors)*"
+        overlap_str += "\n*Note: compares vs HEAD + last 3 releases; older forks may share more code.*"
         fields.append({
             "name": "Codebase Overlap",
             "value": overlap_str,
@@ -1050,7 +1051,10 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
         )
         fields.append({
             "name": "Codebase Overlap",
-            "value": f"Original / `<5%` shared source LOC vs configured anchors or advertised upstream{novel_note}.",
+            "value": (
+                f"Original / `<5%` shared source LOC vs configured anchors or advertised upstream{novel_note}.\n"
+                "*Note: compares vs HEAD + last 3 releases; older forks may share more code.*"
+            ),
             "inline": False,
         })
 
