@@ -496,6 +496,7 @@ class AxionBot:
                     deepseek=self.deepseek,
                     extra_anchors=self.memory.list_anchors(),
                     mode=val_mode,
+                    allow_mod_scans=(is_dm or guild_id not in self.cfg.mod_scans_disabled_guild_ids),
                 )
                 await self.fluxer.send_message(
                     channel_id,
