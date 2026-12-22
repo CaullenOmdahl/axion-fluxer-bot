@@ -369,6 +369,29 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertNotIn("Hardware Fidelity", field_names)
         self.assertNotIn("Codebase Overlap", field_names)
 
+        # Native DLL mod with WinHttp + ShellExecuteW + hooks surfaces Security & Trust WARN
+        native_mod = scan_mod_tree_and_files(
+            "example/native-menu",
+            "main",
+            "MIT",
+            ["Cargo.toml", "src/core/hook.rs", "src/core/update.rs"],
+            {
+                "Cargo.toml": 'crate-type = ["cdylib"]\nfeatures = ["Win32_Networking_WinHttp"]\n',
+                "src/core/update.rs": "ShellExecuteW(None, url);\n",
+            },
+        )
+        self.assertEqual(native_mod.overall_status, "WARN")
+        self.assertEqual(native_mod.security_risk_score, 20)
+        cap_names = {n for n, _ in native_mod.security_capabilities}
+        self.assertIn("Native DLL/ASI", cap_names)
+        self.assertIn("Memory / Hooks", cap_names)
+        self.assertIn("Outbound Network", cap_names)
+        self.assertIn("Shell / Subprocess", cap_names)
+        native_embed = format_validation_embed(native_mod)
+        eli5_field = next(f["value"] for f in native_embed["fields"] if f["name"] == "ELI5 Summary")
+        self.assertIn("Security & Trust", eli5_field)
+        self.assertIn("unsandboxed", eli5_field.lower())
+
         # Malicious mod: obfuscated exec + stealer -> FAIL
         bad = scan_mod_tree_and_files(
             "example/bad-mod",

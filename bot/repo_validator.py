@@ -228,6 +228,78 @@ _REMOTE_EXEC_RE = re.compile(
     re.IGNORECASE,
 )
 
+# --- Capability / Trust Surface Detection (ELI5 Security) ---
+_CAP_NATIVE_CODE_RE = re.compile(
+    r'crate-type\s*=\s*\[[^\]]*"(?:cdylib|dylib)"|\bDllMain\b|#\[no_mangle\]|\bextern\s+"(?:system|C)"',
+    re.IGNORECASE,
+)
+_CAP_HOOK_MEM_RE = re.compile(
+    r"\b(?:MinHook|detour|retour|VirtualProtect|WriteProcessMemory|ReadProcessMemory|"
+    r"SetWindowsHookEx|GetAsyncKeyState|CreateRemoteThread|OpenProcess)\b|ptr::write",
+    re.IGNORECASE,
+)
+_CAP_NETWORK_RE = re.compile(
+    r"(?:WinHttp|WinInet)|"
+    r"\b(?:reqwest|ureq|httpx|urllib|TcpStream|HttpClient)\b|"
+    r"requests\.(?:get|post|put)\s*\(|fetch\s*\(|api\.github\.com/repos/",
+    re.IGNORECASE,
+)
+_CAP_SHELL_RE = re.compile(
+    r"\b(?:ShellExecute[AW]?|CreateProcess[AW]?)\b|Command::new\s*\(|"
+    r"subprocess\.(?:Popen|run|call|check_output)|os\.system\s*\(",
+    re.IGNORECASE,
+)
+_CAP_HOOK_PATH_RE = re.compile(r"(?:^|/)(?:hooks?|inject(?:or)?)\.(?:rs|c|cc|cpp|h|hpp)$", re.IGNORECASE)
+
+
+def detect_security_capabilities(
+    tree_paths: list[str],
+    file_contents: dict[str, str],
+) -> list[tuple[str, str]]:
+    """Detect high-privilege OS/network/memory capabilities so users get an honest ELI5 trust summary."""
+    has_native = False
+    has_hooks = False
+    has_network = False
+    has_shell = False
+    has_prebuilt = False
+
+    for path in tree_paths:
+        low = path.lower()
+        if any(low.endswith(ext) for ext in (".asi", ".dll", ".exe", ".so", ".dylib")):
+            has_native = True
+            has_prebuilt = True
+        elif any(low.endswith(ext) for ext in (".msi", ".cab", ".zip", ".7z", ".rar")):
+            has_prebuilt = True
+        if _CAP_HOOK_PATH_RE.search(path):
+            has_hooks = True
+
+    for path, text in file_contents.items():
+        low = path.lower()
+        if low.endswith((".md", ".txt")):
+            continue
+        if not has_native and _CAP_NATIVE_CODE_RE.search(text):
+            has_native = True
+        if not has_hooks and _CAP_HOOK_MEM_RE.search(text):
+            has_hooks = True
+        if not has_network and _CAP_NETWORK_RE.search(text):
+            has_network = True
+        if not has_shell and _CAP_SHELL_RE.search(text):
+            has_shell = True
+
+    caps: list[tuple[str, str]] = []
+    if has_native:
+        caps.append(("Native DLL/ASI", "runs unsandboxed inside the process with full OS user privileges"))
+    if has_hooks:
+        caps.append(("Memory / Hooks", "reads/patches game memory or hooks OS/input APIs"))
+    if has_network:
+        caps.append(("Outbound Network", "makes outbound HTTP/network calls (e.g. update checks or APIs)"))
+    if has_shell:
+        caps.append(("Shell / Subprocess", "launches external programs, browser URLs, or shell commands"))
+    if has_prebuilt:
+        caps.append(("Prebuilt Binaries", "ships compiled binaries in Git that cannot be verified against source"))
+    return caps
+
+
 _CODE_EXTS: frozenset[str] = frozenset({
     ".rs", ".c", ".cc", ".cpp", ".h", ".hpp", ".cs", ".lua", ".toml", ".json", ".yaml", ".yml",
     ".py", ".ts", ".js", ".hlsl", ".glsl", ".wgsl", ".slint", ".md", ".sh", ".ps1", ".bat",
@@ -315,6 +387,7 @@ class ValidationReport:
     overlap_matches: list[tuple[str, str, int, int, float]] = field(default_factory=list)
     novel_code_pct: float | None = None
     is_mod: bool = False
+    security_capabilities: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def overall_status(self) -> str:
@@ -370,10 +443,11 @@ class ValidationReport:
 
         Additions (clamped to [0, 100]):
         - High-risk malware/obfuscation/credential-stealer pattern (`security` FAIL): +45 each
-        - Remote-exec / prebuilt binary / unverified hook (`security` WARN): +20 each
+        - Capability/trust/prebuilt-binary/hook warning (`security` WARN): +20 each (capped at 40
+          so legitimate native hook mods stay in yellow WARN rather than red 100/100 malware)
         """
         sec_fail = 45 * sum(1 for f in self.findings if f.category == "security" and f.severity == "FAIL")
-        sec_warn = 20 * sum(1 for f in self.findings if f.category == "security" and f.severity == "WARN")
+        sec_warn = min(40, 20 * sum(1 for f in self.findings if f.category == "security" and f.severity == "WARN"))
         return min(100, sec_fail + sec_warn)
 
 
@@ -807,6 +881,7 @@ def scan_tree_and_files(
                         )
                     )
 
+    report.security_capabilities = detect_security_capabilities(tree_paths, file_contents)
     return report
 
 
@@ -1008,6 +1083,24 @@ def scan_mod_tree_and_files(
                     )
                 )
 
+    report.security_capabilities = detect_security_capabilities(tree_paths, file_contents)
+    cap_names = {name for name, _ in report.security_capabilities}
+    # High-privilege unsandboxed native mod with network or shell APIs warrants an explicit WARN
+    # so Security Risk never shows a misleading 0/100 when users must trust the dev & their GitHub.
+    if (
+        ("Native DLL/ASI" in cap_names or "Memory / Hooks" in cap_names)
+        and ("Outbound Network" in cap_names or "Shell / Subprocess" in cap_names)
+        and not any(f.category == "security" for f in report.findings)
+    ):
+        report.findings.append(
+            Finding(
+                category="security",
+                severity="WARN",
+                location="Cargo.toml",
+                detail="Unsandboxed native/hooked code with network or shell APIs — build from source or trust the dev's GitHub.",
+            )
+        )
+
     return report
 
 
@@ -1019,8 +1112,9 @@ def _select_files_to_fetch(tree_paths: list[str], *, deep: bool = False) -> list
     security_keywords = (
         "telemetry", "analytics", "crash", "report", "update", "updater", "download",
         "install", "network", "http", "webhook", "discord", "auth", "token", "login", "mod_browser",
+        "hook", "inject", "shell", "exec",
     )
-    mod_keywords = ("bridge", "hook", "inject", "supervisor", "plugin", "live", "main", "lib")
+    mod_keywords = ("bridge", "supervisor", "plugin", "live", "main", "lib")
     scored: list[tuple[int, str]] = []
     for path in tree_paths:
         lower = path.lower()
@@ -1041,7 +1135,7 @@ def _select_files_to_fetch(tree_paths: list[str], *, deep: bool = False) -> list
         if any(k in lower for k in keywords):
             score += 60
         if any(k in lower for k in security_keywords):
-            score += 50
+            score += 65
         if deep and any(k in lower for k in deep_keywords):
             score += 45
         if any(k in lower for k in mod_keywords):
@@ -1232,12 +1326,7 @@ def compute_blob_overlap(
 
 
 def _eli5_summary(report: ValidationReport) -> str:
-    """Build a short, plain-English ELI5 summary of the validation results (no code dumps)."""
-    if not report.findings:
-        if report.is_mod:
-            return "Clean — no security, malware, or DMCA red flags detected in sampled files."
-        return "Looks clean — no copyrighted assets, license conflicts, downscaling tricks, or frame-gen defaults found."
-
+    """Build a short, plain-English ELI5 summary of the validation results (security-first)."""
     bullets: list[str] = []
     sec = [f for f in report.findings if f.category == "security"]
     dmca = [f for f in report.findings if f.category == "dmca"]
@@ -1245,13 +1334,26 @@ def _eli5_summary(report: ValidationReport) -> str:
     parity = [f for f in report.findings if f.category == "parity"]
     fg = [f for f in report.findings if f.category == "framegen"]
 
-    if sec:
+    cap_names = [name for name, _ in report.security_capabilities]
+    if sec and any(f.severity == "FAIL" for f in sec):
         sample = ", ".join(f"`{f.location}`" for f in sec[:2])
         extra = f" (+{len(sec) - 2} more)" if len(sec) > 2 else ""
-        if any(f.severity == "FAIL" for f in sec):
-            bullets.append(f"• **Security risk:** flagged {len(sec)} high-risk pattern(s) ({sample}{extra}) — review before running.")
-        else:
-            bullets.append(f"• **Security note:** {len(sec)} item(s) to review ({sample}{extra}) — prebuilt binary or remote-exec call.")
+        bullets.append(
+            f"• **Security threat:** flagged {len(sec)} high-risk pattern(s) ({sample}{extra}) — **do not run** without auditing."
+        )
+    elif cap_names and (report.is_mod or "Prebuilt Binaries" in cap_names):
+        cap_list = ", ".join(f"**{n}**" for n in cap_names)
+        trust_note = (
+            "Runs unsandboxed with your full OS user permissions; prebuilt releases cannot be verified against source — build from source or only run if you trust the dev and their GitHub account."
+            if ("Native DLL/ASI" in cap_names or "Memory / Hooks" in cap_names or "Prebuilt Binaries" in cap_names)
+            else "Runs unsandboxed under your user account — review scripts/network calls before running."
+        )
+        bullets.append(f"• **Security & Trust:** {cap_list}. No active malware found in sampled source. {trust_note}")
+    elif sec:
+        sample = ", ".join(f"`{f.location}`" for f in sec[:2])
+        extra = f" (+{len(sec) - 2} more)" if len(sec) > 2 else ""
+        bullets.append(f"• **Security note:** {len(sec)} item(s) to review ({sample}{extra}).")
+
     if dmca:
         owners = sorted({_dmca_owner(f.location) for f in dmca})
         owner_label = " & ".join(owners)
@@ -1272,6 +1374,11 @@ def _eli5_summary(report: ValidationReport) -> str:
             bullets.append(f"• **Frame-Gen:** frame generation or aggressive upscaling is turned on by default ({sample}).")
         else:
             bullets.append(f"• **Frame-Gen:** custom upscaling/frame-gen setting detected ({sample}).")
+
+    if not bullets:
+        if report.is_mod:
+            return "Clean — no security threats, high-privilege hooks, or DMCA red flags detected in sampled files."
+        return "Looks clean — no copyrighted assets, license conflicts, downscaling tricks, or frame-gen defaults found."
 
     return "\n".join(bullets)
 
@@ -2659,15 +2766,21 @@ async def _run_deep_audit(
         f"- [{f.severity}] ({f.category}) {f.location}: {f.detail}" for f in report.findings[:10]
     ) or "None"
 
+    caps_text = (
+        "; ".join(f"{name} ({desc})" for name, desc in report.security_capabilities)
+        if report.security_capabilities
+        else "None detected"
+    )
     if report.is_mod:
         mod_bullets = [
-            "• **What It Does & Targets:** Summarize what this mod/plugin/tool does and which runner(s) or platform it targets.",
-            "• **Security & Privacy:** Audit installers, scripts, hooks, subprocesses, outbound network calls, or telemetry/data collection — state clearly if clean or flag any risky behavior.",
-            "• **Install Safety & DMCA:** Note whether it builds from source vs ships prebuilt binaries, any unusual permissions/hooks, and any DMCA/asset risk (omit DMCA detail if 0/100 clean).",
+            "• **Security & Trust (ELI5):** Lead with what this mod can access on the user's PC (unsandboxed native DLL/memory hooks, outbound HTTP/update checks, shell/subprocess calls), whether remote code execution or data collection is present in sampled code, and the trust risk of prebuilt binaries vs building from source.",
+            "• **What It Does & Targets:** Briefly summarize what this mod/tool does and which runner(s) or platform it targets.",
+            "• **Install Safety & DMCA:** Note whether it builds cleanly from source vs ships prebuilt binaries, and clarify any DMCA/asset risk (omit DMCA detail if 0/100 clean).",
         ]
         prompt = (
             f"Audit public mod/plugin repo `{report.repo}` (license: `{report.license_spdx}`, {report.tree_entries} files, {report.source_files} src).\n"
             f"Security Risk: {report.security_risk_score}/100 | DMCA Risk: {report.dmca_risk_score}/100\n"
+            f"Detected Security Capabilities: {caps_text}\n"
             f"Top-level layout: {layout_summary or '(unknown)'}\n"
             f"Deterministic findings:\n{findings_text}\n\n"
             f"README excerpt:\n{readme_excerpt or '(none)'}\n\n"
@@ -2680,6 +2793,7 @@ async def _run_deep_audit(
         has_fidelity_issues = report.fidelity_score < 100
         has_dmca_issues = report.dmca_risk_score > 0
         bullet_specs = [
+            "• **Security & Trust (ELI5):** Note any malware/RCE red flags, unsandboxed native/shell/network capabilities, auto-updaters, telemetry, or crash reporting (explain in plain English what users are trusting, or state cleanly if none were spotted in sampled files).",
             "• **Novel / Upstream:** What makes this build notable or how it differs from upstream (or if it's a thin fork/patchset).",
         ]
         if has_fidelity_issues and has_dmca_issues:
@@ -2694,9 +2808,6 @@ async def _run_deep_audit(
             bullet_specs.append(
                 "• **DMCA:** Clarify whether the flagged files are Microsoft (platform/SDK/tables) or Publisher (game assets) and whether provenance looks benign."
             )
-        bullet_specs.append(
-            "• **Security & Privacy:** Note any malware red flags, obfuscated/remote execution, outbound network calls, telemetry, crash reporting, or auto-updaters (state if opt-in vs default, or if none were spotted in sampled files)."
-        )
 
         fidelity_section = (
             f"Rendering/config snippets:\n" + ("\n\n".join(fidelity_snippets) if fidelity_snippets else "(none)") + "\n\n"
@@ -2706,6 +2817,7 @@ async def _run_deep_audit(
         prompt = (
             f"Audit public repo `{report.repo}` (license: `{report.license_spdx}`, {report.tree_entries} files, {report.source_files} src).\n"
             f"Codebase overlap: {overlap_text}\n"
+            f"Detected Security Capabilities: {caps_text}\n"
             f"Top-level layout: {layout_summary or '(unknown)'}\n"
             f"Deterministic findings:\n{findings_text}\n\n"
             f"README excerpt:\n{readme_excerpt or '(none)'}\n\n"
