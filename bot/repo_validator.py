@@ -2962,7 +2962,7 @@ async def _run_deep_audit(
 
 
 def _deterministic_remediation(report: ValidationReport) -> str:
-    """Build concise, actionable developer remediation steps from deterministic findings & capabilities."""
+    """Build seeded, actionable developer remediation steps for common findings & capabilities."""
     steps: list[str] = []
     sec = [f for f in report.findings if f.category == "security"]
     dmca = [f for f in report.findings if f.category == "dmca"]
@@ -2971,15 +2971,27 @@ def _deterministic_remediation(report: ValidationReport) -> str:
     fg = [f for f in report.findings if f.category == "framegen"]
     cap_names = {n for n, _ in report.security_capabilities}
 
-    if dmca:
-        sample = ", ".join(f"`{f.location}`" for f in dmca[:2])
+    if report.tree_entries > 0 and report.source_files == 0:
         steps.append(
-            f"• **DMCA / Assets:** Remove tracked game/proprietary files ({sample}); generate or load them locally from the user's own install at runtime."
+            "• **Source Code:** Push the full source tree (binary-only/docs repos cannot be verified for safety, fidelity, or shared LOC)."
         )
+    if dmca:
+        hard_dmca = [f for f in dmca if f.severity == "FAIL"]
+        warn_dmca = [f for f in dmca if f.severity == "WARN"]
+        if hard_dmca:
+            sample = ", ".join(f"`{f.location}`" for f in hard_dmca[:2])
+            steps.append(
+                f"• **DMCA / Assets:** Remove tracked game/proprietary files ({sample}); generate/cache thumbnails or load assets locally from the user's own install at runtime."
+            )
+        elif warn_dmca:
+            sample = ", ".join(f"`{f.location}`" for f in warn_dmca[:2])
+            steps.append(
+                f"• **Binary Tables:** Replace opaque `.bin` / decode tables ({sample}) with clean-room source or document deterministic generation so provenance is auditable."
+            )
     if sec or (report.is_mod and cap_names):
         if "Prebuilt Binaries" in cap_names:
             steps.append(
-                "• **Binaries:** Stop committing compiled `.asi`/`.dll`/`.exe` files in Git; publish via reproducible CI with GitHub build-provenance attestations."
+                "• **Precompiled Binaries:** Remove committed `.asi`/`.dll`/`.exe`/`.so` files from Git; keep the repo source-only and publish releases via reproducible CI with GitHub build-provenance attestations (`actions/attest-build-provenance`)."
             )
         if ("Outbound Network" in cap_names or "Shell / Subprocess" in cap_names) and (
             "Native DLL/ASI" in cap_names or "Memory / Hooks" in cap_names
@@ -2997,7 +3009,9 @@ def _deterministic_remediation(report: ValidationReport) -> str:
                 f"• **License:** Align manifest dependencies with `{report.license_spdx}` or relicense to resolve the copyleft conflict (`{lic[0].location}`)."
             )
         else:
-            steps.append("• **License:** Add a standard SPDX `LICENSE` file at the repository root (e.g. `MIT`, `Apache-2.0`, or `GPL-3.0`).")
+            steps.append(
+                "• **License:** Add a standard SPDX `LICENSE` file at the repository root (e.g. `MIT`, `Apache-2.0`, or `GPL-3.0`) so automated checks detect it."
+            )
     if parity:
         steps.append(
             f"• **Fidelity:** Restore console-native defaults (`render_scale = 1.0`, no forced downscaling/skip-draw) in `{parity[0].location}` and make performance tweaks opt-in."
@@ -3011,17 +3025,27 @@ def _deterministic_remediation(report: ValidationReport) -> str:
     return "\n".join(steps)
 
 
+def _needs_ai_remediation(report: ValidationReport) -> bool:
+    """True only when findings warrant tailored AI analysis beyond seeded common remediations."""
+    if any(f.severity == "FAIL" for f in report.findings):
+        return True
+    cap_names = {n for n, _ in report.security_capabilities}
+    if report.is_mod and ("Outbound Network" in cap_names or "Shell / Subprocess" in cap_names):
+        return True
+    return False
+
+
 async def _run_dev_remediation(
     report: ValidationReport,
     file_contents: dict[str, str],
     deepseek: Any,
 ) -> str:
-    """Generate concrete developer remediation guidance (`--dev`), falling back to deterministic advice."""
-    fallback = _deterministic_remediation(report)
+    """Generate concrete developer remediation guidance (`--dev`), using seeded steps for common issues."""
+    seeded = _deterministic_remediation(report)
     if not report.findings and not (report.is_mod and report.security_capabilities):
-        return fallback
-    if deepseek is None or not getattr(deepseek, "enabled", False):
-        return fallback
+        return seeded
+    if (not _needs_ai_remediation(report)) or deepseek is None or not getattr(deepseek, "enabled", False):
+        return seeded
 
     findings_text = "\n".join(
         f"- [{f.severity}] ({f.category}) {f.location}: {f.detail}" for f in report.findings[:12]
@@ -3035,10 +3059,9 @@ async def _run_dev_remediation(
         f"You are advising the developer of `{report.repo}` (mode: {'mod' if report.is_mod else 'runner'}, license: `{report.license_spdx}`).\n"
         f"Detected Security Capabilities: {caps_text}\n"
         f"Findings:\n{findings_text}\n\n"
-        "Give 2 to 4 concrete, actionable remediation bullets (total <= 850 chars, NO code blocks, NO headings) "
-        "explaining exactly how the developer can fix each flagged issue while keeping the project working "
-        "(e.g., generate/cache assets locally instead of committing `.pak`/dumps, drop unnecessary network/shell APIs from native DLLs, "
-        "use source-only Git + attested CI releases, add SPDX LICENSE, or make fidelity/frame-gen toggles opt-in). "
+        f"Seeded baseline remediations (preserve these core points and tailor with repo-specific file paths):\n{seeded}\n\n"
+        "Reply in 2 to 4 concrete, actionable remediation bullets (total <= 850 chars, NO code blocks, NO headings) "
+        "explaining exactly how the developer can fix each flagged issue while keeping the project working. "
         "Cite exact file paths from the findings above."
     )
     try:
@@ -3051,7 +3074,7 @@ async def _run_dev_remediation(
             return out.strip()
     except Exception as exc:
         logger.warning("Dev remediation AI failed for %s: %s", report.repo, exc)
-    return fallback
+    return seeded
 
 
 async def _populate_ai_sections(

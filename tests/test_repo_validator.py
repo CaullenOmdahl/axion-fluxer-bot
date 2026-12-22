@@ -442,12 +442,19 @@ class RepoValidatorTests(unittest.TestCase):
         rep.dev_mode = True
         rep.remediation = _deterministic_remediation(rep)
         self.assertIn("DMCA", rep.remediation)
-        self.assertIn("Binaries", rep.remediation)
+        self.assertIn("Precompiled Binaries", rep.remediation)
         self.assertIn("License", rep.remediation)
         embed = format_validation_embed(rep)
         field_names = [f["name"] for f in embed["fields"]]
         self.assertIn("Remediation Advice (--dev)", field_names)
         self.assertIn("--dev", embed["footer"]["text"])
+
+        # Binary-only repo gets seeded source-code + precompiled-binary guidance without AI
+        bin_only = scan_mod_tree_and_files("example/bin-only", "main", "NONE", ["README.md", "mod.asi"], {})
+        bin_rem = _deterministic_remediation(bin_only)
+        self.assertIn("Source Code", bin_rem)
+        self.assertIn("Precompiled Binaries", bin_rem)
+        self.assertIn("License", bin_rem)
 
 
 if __name__ == "__main__":
