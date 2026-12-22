@@ -20,6 +20,7 @@ Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owne
 
 2. **DMCA Risk (`0/100` → `100/100`):**
    - Starts at `0/100` (100% clean-room zero risk) and scales up to `100/100` (clear violation):
+     - The commercial game named anywhere (file names, code, comments, docs, repository name or description): **automatic `100` (`FAIL`)**. This reads the whole repository, not the sample, and says so when some files could not be read.
      - Tracked proprietary binaries, game archives, captures, keys, or SDK files (`.dll`, `.exe`, `.xvd`, `.xex`, `.rpf`, `.pak`, `.dds`, `.bik`/`.bk2`, `prod.keys`, etc.): **`+35` each (`FAIL`)**.
      - Tracked `bcpack` decode tables alone: **`+15` (`WARN`-only)** — attributed to **Microsoft**.
      - License conflicts (non-copyleft repo referencing `GPL`/`LGPL`/`AGPL` in manifests): **`+25` (`FAIL`)**. Repos are validated against their **own** declared SPDX license.
@@ -28,6 +29,7 @@ Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owne
 
 3. **Line-Verified Shared LOC (`Codebase Overlap`):**
    - Compares actual source code files only (excluding `LICENSE`, `README.md`, images, `.txt`) against **Vodka** (`skuza-oss/vodka`), **Larp** (`larp-more-better/larp-more-better`), and any **advertised upstream fork parent**.
+   - A built-in anchor that is no longer online is compared through saved line hashes (`bot/anchor_snapshot.py`), which hold no source code.
    - Exact Git blob-SHA matches count as `100%` shared; modified files matching normalized paths (handling nested directories and renamed crate prefixes) have their top 12 largest files fetched and **line-diffed** (ignoring blank lines, comments, and bare `{}` syntax).
 
 4. **Security & External-Guild Isolation:**

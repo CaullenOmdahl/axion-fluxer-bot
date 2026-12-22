@@ -26,6 +26,8 @@ from urllib.parse import quote
 
 import httpx
 
+from . import anchor_snapshot, name_scan
+
 logger = logging.getLogger("axion.repo_validator")
 
 # Matches `owner/repo[@branch]` or `https://github.com/owner/repo[/tree/branch]`
@@ -368,6 +370,8 @@ class Finding:
     severity: str  # FAIL | WARN
     location: str
     detail: str
+    # True for a finding that sets the DMCA risk to 100 by itself (the game is named).
+    max_risk: bool = False
 
 
 @dataclass
@@ -392,6 +396,8 @@ class ValidationReport:
     security_capabilities: list[tuple[str, str]] = field(default_factory=list)
     dev_mode: bool = False
     remediation: str = ""
+    # False when some files could not be read for the game-name check.
+    name_scan_complete: bool = True
 
     @property
     def overall_status(self) -> str:
@@ -435,7 +441,10 @@ class ValidationReport:
         - DMCA / proprietary asset / SDK fingerprint (`dmca` FAIL): +35 each
         - DMCA warning (`dmca` WARN): +15 each
         - License conflict / copyleft contamination (`license` FAIL): +25 each
+        - The commercial game is named anywhere in the repository: always 100
         """
+        if any(f.max_risk for f in self.findings):
+            return 100
         dmca_fail = 35 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "FAIL")
         dmca_warn = 15 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "WARN")
         lic_fail = 25 * sum(1 for f in self.findings if f.category == "license" and f.severity == "FAIL")
@@ -1259,31 +1268,29 @@ def _normalize_path(path: str) -> str:
     return _CRATE_PREFIX_RE.sub(r"\1<pkg>-", path.lower())
 
 
+def clean_line_counts(text: str) -> Counter[str]:
+    """Count meaningful source lines, with known fork prefixes normalized."""
+    counts: Counter[str] = Counter()
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or len(s) < 6 or s.startswith(("//", "#", "/*", "*", "*/")):
+            continue
+        counts[_IDENT_PREFIX_RE.sub("<pkg>_", s)] += 1
+    return counts
+
+
+def _shared_line_ratio(target: Counter[str], ref: Counter[str]) -> float:
+    total = sum(target.values())
+    return sum((target & ref).values()) / total if total else 0.0
+
+
 def line_overlap_ratio(target_text: str, ref_text: str) -> float:
     """Return the fraction [0.0, 1.0] of meaningful target source lines shared with `ref_text`.
 
     Ignores blank lines, pure comment lines, and single-brace/punctuation lines so structural
     syntax (`}`, `{`, `);`) never inflates shared LOC; normalizes known fork crate prefixes.
     """
-    def _clean_lines(text: str) -> Counter[str]:
-        counts: Counter[str] = Counter()
-        for raw in text.splitlines():
-            s = raw.strip()
-            if not s or len(s) < 6 or s.startswith(("//", "#", "/*", "*", "*/")):
-                continue
-            s = _IDENT_PREFIX_RE.sub("<pkg>_", s)
-            counts[s] += 1
-        return counts
-
-    t_lines = _clean_lines(target_text)
-    if not t_lines:
-        return 0.0
-    r_lines = _clean_lines(ref_text)
-    if not r_lines:
-        return 0.0
-    shared = sum((t_lines & r_lines).values())
-    total = sum(t_lines.values())
-    return shared / total if total else 0.0
+    return _shared_line_ratio(clean_line_counts(target_text), clean_line_counts(ref_text))
 
 
 def _is_source_file(path: str) -> bool:
@@ -1357,11 +1364,32 @@ def compute_blob_overlap(
     return matches
 
 
+def apply_name_scan(report: ValidationReport, scan: name_scan.NameScan) -> None:
+    """Add the game-name result to a report: one finding however many mentions there are."""
+    report.name_scan_complete = scan.complete
+    if not scan.locations:
+        return
+    sample = ", ".join(scan.locations[:3])
+    more = f" (+{len(scan.locations) - 3} more)" if len(scan.locations) > 3 else ""
+    report.findings.insert(
+        0,
+        Finding(
+            category="dmca",
+            severity="FAIL",
+            location=scan.locations[0],
+            detail=f"Names the commercial game: {sample}{more}.",
+            max_risk=True,
+        ),
+    )
+
+
 def _eli5_summary(report: ValidationReport) -> str:
     """Build a short, plain-English ELI5 summary of the validation results (security-first)."""
     bullets: list[str] = []
     sec = [f for f in report.findings if f.category == "security"]
-    dmca = [f for f in report.findings if f.category == "dmca"]
+    named = [f for f in report.findings if f.max_risk]
+    # Name mentions get their own line: they are not restricted files.
+    dmca = [f for f in report.findings if f.category == "dmca" and not f.max_risk]
     lic = [f for f in report.findings if f.category == "license"]
     parity = [f for f in report.findings if f.category == "parity"]
     fg = [f for f in report.findings if f.category == "framegen"]
@@ -1386,6 +1414,10 @@ def _eli5_summary(report: ValidationReport) -> str:
         extra = f" (+{len(sec) - 2} more)" if len(sec) > 2 else ""
         bullets.append(f"• **Security note:** {len(sec)} item(s) to review ({sample}{extra}).")
 
+    if named:
+        bullets.append(f"• **DMCA risk (automatic 100):** {named[0].detail}")
+    if not report.name_scan_complete:
+        bullets.append("• **Name check incomplete:** some files could not be read, so mentions of the game may be missing.")
     if dmca:
         owners = sorted({_dmca_owner(f.location) for f in dmca})
         owner_label = " & ".join(owners)
@@ -1632,6 +1664,8 @@ class PublicRepoValidator:
         self._ref_cache: dict[tuple[str, str], tuple[float, str, str, str, set[str], dict[str, str]]] = {}
         # Historical snapshot refs cache: (ref_host, ref_slug) -> (fetched_at, [(tag_or_short, ref_oid), ...])
         self._snap_refs_cache: dict[tuple[str, str], tuple[float, list[tuple[str, str]]]] = {}
+        # Saved fingerprints of anchors that are no longer online, by lower-case slug.
+        self._snapshots: dict[str, anchor_snapshot.AnchorSnapshot | None] = {}
 
     async def _list_historical_anchor_refs(
         self, client: httpx.AsyncClient, ref_host: str, ref_slug: str, current_ref: str
@@ -1877,7 +1911,25 @@ class PublicRepoValidator:
             logger.debug("Skipped reference tree %s@%s: %s", ref_spec, ref_override or "HEAD", exc)
             if cached:
                 return (cached[1], cached[2], cached[3], cached[4], cached[5])
+        # The live repository is gone or blocked: compare with our saved fingerprints instead.
+        # Only for the current version; a snapshot has no older releases.
+        if not ref_override:
+            snapshot = self._snapshot(ref_spec)
+            if snapshot is not None:
+                norm_map: dict[str, str] = {}
+                for path in snapshot.paths:
+                    norm_map.setdefault(_normalize_path(path), path)
+                tree = (anchor_snapshot.SNAPSHOT_HOST, ref_spec, snapshot.commit, snapshot.shas, norm_map)
+                self._ref_cache[key] = (now, *tree)
+                return tree
         return None
+
+    def _snapshot(self, slug: str) -> anchor_snapshot.AnchorSnapshot | None:
+        """Load a saved anchor once and keep it for the life of the process."""
+        key = slug.lower()
+        if key not in self._snapshots:
+            self._snapshots[key] = anchor_snapshot.load(slug)
+        return self._snapshots[key]
 
     async def _get_reference_trees(
         self,
@@ -1982,7 +2034,7 @@ class PublicRepoValidator:
             head_exact = sum(1 for _, sha, _ in src_blobs if sha and sha in ref_shas)
             head_path = sum(1 for p, sha, _ in src_blobs if not (sha and sha in ref_shas) and _normalize_path(p) in ref_norm_map)
             display_label = label
-            if (head_exact + head_path) >= 20 and head_exact < 0.80 * (head_exact + head_path):
+            if ref_host != anchor_snapshot.SNAPSHOT_HOST and (head_exact + head_path) >= 20 and head_exact < 0.80 * (head_exact + head_path):
                 ref_spec = (
                     f"{ref_host}/{ref_slug}"
                     if ref_host.startswith("radicle://")
@@ -2034,6 +2086,14 @@ class PublicRepoValidator:
                                 target_host, target_slug, target_branch, t_path, is_target=True
                             )
                         t_txt = target_text_cache[t_path]
+                        if ref_host == anchor_snapshot.SNAPSHOT_HOST:
+                            snapshot = self._snapshot(ref_slug)
+                            if not t_txt or snapshot is None:
+                                return (t_path, 0.0, sz)
+                            hashed: Counter[str] = Counter()
+                            for line, count in clean_line_counts(t_txt).items():
+                                hashed[anchor_snapshot.line_key(line)] += count
+                            return (t_path, _shared_line_ratio(hashed, snapshot.line_counts(r_path)), sz)
                         r_txt = await _fetch_raw(ref_host, ref_slug, ref_branch, r_path)
                     if not t_txt or not r_txt:
                         return (t_path, 0.0, sz)
@@ -2380,6 +2440,24 @@ class PublicRepoValidator:
                     client, host, slug, default_branch, source_blobs, ref_trees
                 )
 
+            ref_part = quote(default_branch, safe="/")
+            scan = await name_scan.scan_repository(
+                client,
+                archive_url=(
+                    f"https://codeload.github.com/{slug}/tar.gz/{ref_part}"
+                    if is_github
+                    else f"https://{host}/{slug}/archive/{ref_part}.tar.gz"
+                ),
+                raw_url=lambda path: (
+                    f"https://raw.githubusercontent.com/{slug}/{ref_part}/{quote(path, safe='/')}"
+                    if is_github
+                    else f"https://{host}/{slug}/raw/branch/{ref_part}/{quote(path, safe='/')}"
+                ),
+                tree_paths=tree_paths,
+                text_exts=_CODE_EXTS | _SOURCE_ONLY_EXTS,
+                extra_names=(slug, str(meta.get("description") or "")),
+            )
+
         if license_spdx == "NONE":
             license_spdx = _infer_license_from_files(file_contents)
         report = (
@@ -2393,6 +2471,7 @@ class PublicRepoValidator:
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
         report.novel_code_pct = novel_code_pct
+        apply_name_scan(report, scan)
         await _populate_ai_sections(report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode)
         return report
 
@@ -2614,6 +2693,15 @@ class PublicRepoValidator:
                     target_raw_url_fn=_gitlab_raw_url,
                 )
 
+            scan = await name_scan.scan_repository(
+                client,
+                archive_url=f"https://{host}/{slug}/-/archive/{quote(default_branch, safe='')}/source.tar.gz",
+                raw_url=_gitlab_raw_url,
+                tree_paths=tree_paths,
+                text_exts=_CODE_EXTS | _SOURCE_ONLY_EXTS,
+                extra_names=(slug, str(meta.get("description") or "")),
+            )
+
         if license_spdx == "NONE":
             license_spdx = _infer_license_from_files(file_contents)
         report = (
@@ -2628,6 +2716,7 @@ class PublicRepoValidator:
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
         report.novel_code_pct = novel_code_pct
+        apply_name_scan(report, scan)
         await _populate_ai_sections(report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode)
         return report
 
@@ -2803,6 +2892,15 @@ class PublicRepoValidator:
                     target_raw_url_fn=_radicle_raw_url,
                 )
 
+            scan = await name_scan.scan_repository(
+                client,
+                archive_url="",
+                raw_url=_radicle_raw_url,
+                tree_paths=tree_paths,
+                text_exts=_CODE_EXTS | _SOURCE_ONLY_EXTS,
+                extra_names=(repo_name, str(proj_data.get("description") or "")),
+            )
+
         license_spdx = _infer_license_from_files(file_contents)
         report = (
             scan_mod_tree_and_files(display_repo, default_branch, license_spdx, tree_paths, file_contents)
@@ -2816,6 +2914,7 @@ class PublicRepoValidator:
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
         report.novel_code_pct = novel_code_pct
+        apply_name_scan(report, scan)
         await _populate_ai_sections(report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode)
         return report
 
@@ -2975,7 +3074,9 @@ def _deterministic_remediation(report: ValidationReport) -> str:
     """Build seeded, actionable developer remediation steps for common findings & capabilities."""
     steps: list[str] = []
     sec = [f for f in report.findings if f.category == "security"]
-    dmca = [f for f in report.findings if f.category == "dmca"]
+    named = [f for f in report.findings if f.max_risk]
+    # Name mentions get their own line: they are not restricted files.
+    dmca = [f for f in report.findings if f.category == "dmca" and not f.max_risk]
     lic = [f for f in report.findings if f.category == "license"]
     parity = [f for f in report.findings if f.category == "parity"]
     fg = [f for f in report.findings if f.category == "framegen"]
@@ -2984,6 +3085,10 @@ def _deterministic_remediation(report: ValidationReport) -> str:
     if report.tree_entries > 0 and report.source_files == 0:
         steps.append(
             "• **Source Code:** Push the full source tree (binary-only/docs repos cannot be verified for safety, fidelity, or shared LOC)."
+        )
+    if named:
+        steps.append(
+            f"• **Game Name:** Remove every mention of the commercial game from file names, code, comments and docs. {named[0].detail}"
         )
     if dmca:
         hard_dmca = [f for f in dmca if f.severity == "FAIL"]

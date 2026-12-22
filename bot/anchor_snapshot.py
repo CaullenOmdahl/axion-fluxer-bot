@@ -1,0 +1,101 @@
+"""Saved fingerprints of comparison repositories that can no longer be fetched.
+
+A snapshot holds, per file, its path, Git blob SHA and one 8-byte hash per meaningful source
+line. That is enough for the same line-by-line overlap figure as live source, and it contains
+none of the project's code. Files live in `bot/anchor_snapshots/`, are ignored by git, and
+reach production through `railway up --no-gitignore` (see `.railwayignore`). Build one with
+`python -m bot.anchor_snapshot <clone> <owner/repo>`.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import logging
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+logger = logging.getLogger("axion.anchor_snapshot")
+
+SNAPSHOT_DIR = Path(__file__).with_name("anchor_snapshots")
+# Marks a reference tree whose text comes from a snapshot instead of a host.
+SNAPSHOT_HOST = "snapshot"
+_VERSION = 1
+
+
+def line_key(line: str) -> str:
+    """Hash of one cleaned source line."""
+    return hashlib.blake2b(line.encode("utf-8", "replace"), digest_size=8).hexdigest()
+
+
+def _file_for(slug: str) -> Path:
+    return SNAPSHOT_DIR / (slug.lower().replace("/", "__") + ".json.gz")
+
+
+class AnchorSnapshot:
+    """One loaded snapshot. Read-only after construction."""
+
+    def __init__(self, data: dict) -> None:
+        if data.get("version") != _VERSION:
+            raise ValueError("unknown anchor snapshot version")
+        self.slug: str = data["slug"]
+        self.commit: str = data["commit"]
+        self._files: dict[str, list] = data["files"]  # path -> [blob sha, joined line hashes]
+
+    @property
+    def shas(self) -> set[str]:
+        return {sha for sha, _ in self._files.values()}
+
+    @property
+    def paths(self) -> list[str]:
+        return list(self._files)
+
+    def line_counts(self, path: str) -> Counter[str]:
+        joined = self._files.get(path, ["", ""])[1]
+        return Counter(joined[i : i + 16] for i in range(0, len(joined), 16))
+
+
+def load(slug: str) -> AnchorSnapshot | None:
+    """Return the snapshot for `owner/repo`, or None when there is none or it is unreadable."""
+    path = _file_for(slug)
+    if not path.is_file():
+        return None
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            return AnchorSnapshot(json.load(handle))
+    except (OSError, ValueError, KeyError) as exc:
+        logger.warning("Anchor snapshot %s is unreadable: %s", path.name, exc)
+        return None
+
+
+def build(clone: str, slug: str) -> Path:
+    """Fingerprint the committed files of a local clone."""
+    from .repo_validator import _is_source_file, clean_line_counts
+
+    git = ["git", "-C", clone]
+    commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    listing = subprocess.check_output([*git, "ls-tree", "-r", "-z", "HEAD"]).decode()
+    files: dict[str, list] = {}
+    for entry in filter(None, listing.split("\0")):
+        meta, path = entry.split("\t", 1)
+        kind, sha = meta.split()[1:3]
+        if kind != "blob":
+            continue
+        keys = ""
+        if _is_source_file(path):
+            text = subprocess.check_output([*git, "cat-file", "blob", sha]).decode("utf-8", "replace")
+            # Same 1 MiB limit as the live comparison, so both give the same figure.
+            keys = "".join(line_key(line) for line in clean_line_counts(text[:1_048_576]).elements())
+        files[path] = [sha, keys]
+    SNAPSHOT_DIR.mkdir(exist_ok=True)
+    target = _file_for(slug)
+    with gzip.open(target, "wt", encoding="utf-8") as handle:
+        json.dump({"version": _VERSION, "slug": slug, "commit": commit, "files": files}, handle, separators=(",", ":"))
+    return target
+
+
+if __name__ == "__main__":
+    print(build(sys.argv[1], sys.argv[2]))
