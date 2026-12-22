@@ -2,6 +2,7 @@ import unittest
 
 from bot.repo_validator import (
     ValidationReport,
+    _deterministic_remediation,
     _is_mod_repo,
     compute_blob_overlap,
     format_help_embed,
@@ -14,6 +15,7 @@ from bot.repo_validator import (
     parse_anchor_args,
     parse_validate_args,
     parse_validate_command,
+    parse_validate_options,
     parse_validate_request,
     scan_mod_tree_and_files,
     scan_tree_and_files,
@@ -418,6 +420,34 @@ class RepoValidatorTests(unittest.TestCase):
         )
         self.assertIn("Mod Scan Disabled", refused["title"])
         self.assertEqual(refused["color"], 0xE67E22)
+
+    def test_dev_flag_parsing_and_remediation_embed(self) -> None:
+        opts = parse_validate_options("!validate --dev owner/repo")
+        self.assertIsNotNone(opts)
+        assert opts is not None
+        self.assertEqual((opts.repo, opts.dev, opts.mode), ("owner/repo", True, "auto"))
+
+        opts2 = parse_validate_options("@Axion !validate owner/repo --runner --dev", "123", require_mention=True)
+        self.assertIsNotNone(opts2)
+        assert opts2 is not None
+        self.assertEqual((opts2.repo, opts2.dev, opts2.mode), ("owner/repo", True, "runner"))
+
+        rep = scan_mod_tree_and_files(
+            "example/fixable-mod",
+            "main",
+            "NONE",
+            ["assets/thumbs.pak", "dist/mod.asi", "Cargo.toml"],
+            {"Cargo.toml": 'crate-type = ["cdylib"]\nfeatures = ["Win32_Networking_WinHttp"]\n'},
+        )
+        rep.dev_mode = True
+        rep.remediation = _deterministic_remediation(rep)
+        self.assertIn("DMCA", rep.remediation)
+        self.assertIn("Binaries", rep.remediation)
+        self.assertIn("License", rep.remediation)
+        embed = format_validation_embed(rep)
+        field_names = [f["name"] for f in embed["fields"]]
+        self.assertIn("Remediation Advice (--dev)", field_names)
+        self.assertIn("--dev", embed["footer"]["text"])
 
 
 if __name__ == "__main__":

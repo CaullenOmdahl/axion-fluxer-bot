@@ -48,7 +48,7 @@ from bot.repo_validator import (
     has_validator_role,
     is_help_command,
     parse_anchor_args,
-    parse_validate_request,
+    parse_validate_options,
 )
 from bot.rules import (
     ACTION_CHECK_AI,
@@ -460,13 +460,13 @@ class AxionBot:
         # INVARIANT (external-guild-isolation): external guilds may ONLY invoke `!validate` / `!anchor`;
         # they never trigger Axion moderation, strikes, `#verify`, `!link`, or Axion admin/memory tools.
         if event_name == "MESSAGE_CREATE":
-            parsed_val = parse_validate_request(
+            parsed_val = parse_validate_options(
                 content,
                 self.fluxer.bot_user_id or "",
                 require_mention=is_external_guild,
             )
             if parsed_val is not None:
-                val_repo, is_deep, val_mode = parsed_val
+                val_repo, is_deep, val_mode, is_dev = parsed_val.repo, parsed_val.deep, parsed_val.mode, parsed_val.dev
                 if not await self._can_validate(guild_id, author_id, data, is_dm):
                     await self.fluxer.send_message(
                         channel_id,
@@ -477,7 +477,7 @@ class AxionBot:
                 if not val_repo:
                     await self.fluxer.send_message(
                         channel_id,
-                        f"<@{author_id}> Usage: `@Axion !validate [--mod|--runner] <repo_or_url>` (supports GitHub, GitLab, Forgejo/Codeberg, or Radicle — e.g. `!validate CaullenOmdahl/Axion`)",
+                        f"<@{author_id}> Usage: `@Axion !validate [--dev] [--mod|--runner] <repo_or_url>` (supports GitHub, GitLab, Forgejo/Codeberg, or Radicle — e.g. `!validate CaullenOmdahl/Axion`)",
                         reply_to_message_id=message_id,
                     )
                     return
@@ -497,6 +497,7 @@ class AxionBot:
                     extra_anchors=self.memory.list_anchors(),
                     mode=val_mode,
                     allow_mod_scans=(is_dm or guild_id not in self.cfg.mod_scans_disabled_guild_ids),
+                    dev_mode=is_dev,
                 )
                 await self.fluxer.send_message(
                     channel_id,

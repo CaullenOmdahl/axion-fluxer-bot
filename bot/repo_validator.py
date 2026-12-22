@@ -388,6 +388,8 @@ class ValidationReport:
     novel_code_pct: float | None = None
     is_mod: bool = False
     security_capabilities: list[tuple[str, str]] = field(default_factory=list)
+    dev_mode: bool = False
+    remediation: str = ""
 
     @property
     def overall_status(self) -> str:
@@ -451,17 +453,23 @@ class ValidationReport:
         return min(100, sec_fail + sec_warn)
 
 
-def parse_validate_request(
+@dataclass(frozen=True)
+class ValidateOptions:
+    """Parsed `!validate` command flags and normalized repository spec."""
+
+    repo: str
+    deep: bool = False
+    mode: str = "auto"  # "auto" | "mod" | "runner"
+    dev: bool = False
+
+
+def parse_validate_options(
     content: str,
     bot_user_id: str = "",
     *,
     require_mention: bool = False,
-) -> tuple[str, bool, str] | None:
-    """Extract `(repo_spec, is_deep, mode)` from `@bot !validate [--mod|--runner] <repo>`.
-
-    `mode` is `"auto"`, `"mod"`, or `"runner"`.
-    Returns `("", is_deep, mode)` when `!validate` was invoked without a valid repo argument.
-    """
+) -> ValidateOptions | None:
+    """Extract `ValidateOptions(repo, deep, mode, dev)` from `@bot !validate [--dev] [--mod|--runner] <repo>`."""
     text = (content or "").strip()
     if not text:
         return None
@@ -482,6 +490,7 @@ def parse_validate_request(
     tokens = [tok.strip().strip("<>`\"'") for tok in (m.group(1) or "").split() if tok.strip()]
     is_deep = False
     mode = "auto"
+    is_dev = False
     repo_token = ""
     for tok in tokens:
         low = tok.lower()
@@ -491,11 +500,13 @@ def parse_validate_request(
             mode = "mod"
         elif low in ("--runner", "-r", "runner"):
             mode = "runner"
+        elif low in ("--dev", "dev"):
+            is_dev = True
         elif not repo_token:
             repo_token = tok
 
     if not repo_token:
-        return ("", is_deep, mode)
+        return ValidateOptions(repo="", deep=is_deep, mode=mode, dev=is_dev)
 
     # Forgiving URL normalization:
     # - Strip query strings (`?tab=...`), fragments (`#readme`), and trailing punctuation.
@@ -523,27 +534,27 @@ def parse_validate_request(
     if rad_app:
         seed, rid, ref = rad_app.group(1).lower(), rad_app.group(2), (rad_app.group(3) or "").strip("/")
         base = f"radicle://{seed}/{rid}"
-        return (f"{base}@{ref}" if ref else base, is_deep, mode)
+        return ValidateOptions(repo=f"{base}@{ref}" if ref else base, deep=is_deep, mode=mode, dev=is_dev)
     rad_seed = _RADICLE_SEED_RE.match(repo_token)
     if rad_seed:
         seed, rid, ref = rad_seed.group(1).lower(), rad_seed.group(2), (rad_seed.group(3) or "").strip("/")
         base = f"radicle://{seed}/{rid}"
-        return (f"{base}@{ref}" if ref else base, is_deep, mode)
+        return ValidateOptions(repo=f"{base}@{ref}" if ref else base, deep=is_deep, mode=mode, dev=is_dev)
     rad_uri = _RADICLE_URI_RE.match(repo_token)
     if rad_uri:
         rid, ref = rad_uri.group(1), (rad_uri.group(2) or "").strip("/")
         base = f"radicle://{_DEFAULT_RADICLE_SEED}/{rid}"
-        return (f"{base}@{ref}" if ref else base, is_deep, mode)
+        return ValidateOptions(repo=f"{base}@{ref}" if ref else base, deep=is_deep, mode=mode, dev=is_dev)
     rad_spec = _RADICLE_SPEC_RE.match(repo_token)
     if rad_spec:
-        return (repo_token, is_deep, mode)
+        return ValidateOptions(repo=repo_token, deep=is_deep, mode=mode, dev=is_dev)
     gh_match = _GH_SLUG_RE.match(repo_token)
     if gh_match:
         slug = gh_match.group(1).rstrip("/")
         branch = (gh_match.group(2) or "").strip("/")
         if slug.endswith(".git"):
             slug = slug[:-4]
-        return (f"{slug}@{branch}" if branch else slug, is_deep, mode)
+        return ValidateOptions(repo=f"{slug}@{branch}" if branch else slug, deep=is_deep, mode=mode, dev=is_dev)
     # GitLab URLs (known GitLab hosts or explicit `/-/tree/` branch syntax; supports subgroups).
     gl_match = _GITLAB_URL_RE.match(repo_token)
     if gl_match and (_is_gitlab_host(gl_match.group(1)) or "/-/tree/" in repo_token):
@@ -553,7 +564,7 @@ def parse_validate_request(
         if slug.endswith(".git"):
             slug = slug[:-4]
         base = f"https://{host}/{slug}"
-        return (f"{base}@{branch}" if branch else base, is_deep, mode)
+        return ValidateOptions(repo=f"{base}@{branch}" if branch else base, deep=is_deep, mode=mode, dev=is_dev)
     custom_match = _CUSTOM_HOST_RE.match(repo_token)
     if custom_match:
         host = custom_match.group(1).lower()
@@ -562,8 +573,19 @@ def parse_validate_request(
         if slug.endswith(".git"):
             slug = slug[:-4]
         base = f"https://{host}/{slug}"
-        return (f"{base}@{branch}" if branch else base, is_deep, mode)
-    return ("", is_deep, mode)
+        return ValidateOptions(repo=f"{base}@{branch}" if branch else base, deep=is_deep, mode=mode, dev=is_dev)
+    return ValidateOptions(repo="", deep=is_deep, mode=mode, dev=is_dev)
+
+
+def parse_validate_request(
+    content: str,
+    bot_user_id: str = "",
+    *,
+    require_mention: bool = False,
+) -> tuple[str, bool, str] | None:
+    """Backward-compatible wrapper returning `(repo_spec, is_deep, mode)` (or `None`)."""
+    opts = parse_validate_options(content, bot_user_id, require_mention=require_mention)
+    return None if opts is None else (opts.repo, opts.deep, opts.mode)
 
 
 def parse_validate_args(
@@ -677,7 +699,7 @@ def format_help_embed(*, is_external_guild: bool = False) -> dict[str, Any]:
         {
             "name": "Repository Validator",
             "value": (
-                f"• `{prefix}!validate <repo>` — audit Hardware Fidelity, DMCA Risk, Line-Verified Shared LOC, and AI Deep Audit (auto-detects mods/plugins where enabled, or pass `--mod` / `--runner`).\n"
+                f"• `{prefix}!validate [--dev] <repo>` — audit Hardware Fidelity, DMCA Risk, Line-Verified Shared LOC, and AI Deep Audit (pass `--dev` for concrete issue remediation advice; auto-detects mods/plugins where enabled).\n"
                 "• **Supported hosts:** GitHub (`owner/repo`, `owner/repo@branch`), GitLab (`https://gitlab.com/...`), "
                 "Forgejo/Gitea (`https://codeberg.org/owner/repo`), and Radicle (`https://radicle.network/nodes/<seed>/rad:<rid>` or `rad:<rid>`).\n"
                 "• **Roles:** Helper, Moderator, Admin, Lead Dev, Veteran Tester, or bot owner."
@@ -1443,10 +1465,17 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
                 "value": report.deep_summary[:1000],
                 "inline": False,
             })
+        if report.dev_mode and report.remediation:
+            fields.append({
+                "name": "Remediation Advice (--dev)",
+                "value": report.remediation[:1000],
+                "inline": False,
+            })
+        dev_tag = " · --dev" if report.dev_mode else ""
         mode_label = (
-            f"Mod Audit (DeepSeek V4.1) · {report.tree_entries} files · {report.files_scanned} sampled"
+            f"Mod Audit (DeepSeek V4.1{dev_tag}) · {report.tree_entries} files · {report.files_scanned} sampled"
             if report.deep
-            else f"Mod Audit (Deterministic v1) · {report.tree_entries} files scanned"
+            else f"Mod Audit (Deterministic v1{dev_tag}) · {report.tree_entries} files scanned"
         )
         return {
             "author": {"name": "Axion Validator · Mod Audit"},
@@ -1526,11 +1555,18 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
             "value": report.deep_summary[:1000],
             "inline": False,
         })
+    if report.dev_mode and report.remediation:
+        fields.append({
+            "name": "Remediation Advice (--dev)",
+            "value": report.remediation[:1000],
+            "inline": False,
+        })
 
+    dev_tag = " · --dev" if report.dev_mode else ""
     mode_label = (
-        f"Deep Audit (DeepSeek V4.1) · {report.tree_entries} files · {report.files_scanned} sampled"
+        f"Deep Audit (DeepSeek V4.1{dev_tag}) · {report.tree_entries} files · {report.files_scanned} sampled"
         if report.deep
-        else f"Deterministic Rubric v1 · {report.tree_entries} files scanned"
+        else f"Deterministic Rubric v1{dev_tag} · {report.tree_entries} files scanned"
     )
     return {
         "author": {"name": "Axion Validator"},
@@ -2033,6 +2069,7 @@ class PublicRepoValidator:
         extra_anchors: list[tuple[str, str]] | None = None,
         mode: str = "auto",
         allow_mod_scans: bool = True,
+        dev_mode: bool = False,
     ) -> ValidationReport:
         """Fetch public metadata/tree/key files and run Axion's validation rules."""
         if channel_id:
@@ -2066,6 +2103,7 @@ class PublicRepoValidator:
                 extra_anchors=extra_anchors,
                 mode=mode,
                 allow_mod_scans=allow_mod_scans,
+                dev_mode=dev_mode,
             )
         rad_uri_m = _RADICLE_URI_RE.match(repo_slug)
         if rad_uri_m:
@@ -2078,6 +2116,7 @@ class PublicRepoValidator:
                 extra_anchors=extra_anchors,
                 mode=mode,
                 allow_mod_scans=allow_mod_scans,
+                dev_mode=dev_mode,
             )
 
         # Parse host, owner/repo (or GitLab group/sub/repo), and optional `@branch`
@@ -2100,6 +2139,7 @@ class PublicRepoValidator:
                 extra_anchors=extra_anchors,
                 mode=mode,
                 allow_mod_scans=allow_mod_scans,
+                dev_mode=dev_mode,
             )
 
         custom_m = _CUSTOM_HOST_RE.match(repo_slug)
@@ -2119,6 +2159,7 @@ class PublicRepoValidator:
                     extra_anchors=extra_anchors,
                     mode=mode,
                     allow_mod_scans=allow_mod_scans,
+                    dev_mode=dev_mode,
                 )
         else:
             gh_m = _GH_SLUG_RE.match(repo_slug)
@@ -2153,6 +2194,7 @@ class PublicRepoValidator:
                     extra_anchors=extra_anchors,
                     mode=mode,
                     allow_mod_scans=allow_mod_scans,
+                    dev_mode=dev_mode,
                 )
                 if not gl_probe.error or "not found" not in gl_probe.error.lower():
                     return gl_probe
@@ -2337,11 +2379,11 @@ class PublicRepoValidator:
         )
         report.host = host
         report.deep = deep
+        report.dev_mode = dev_mode
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
         report.novel_code_pct = novel_code_pct
-        if deep and deepseek is not None and getattr(deepseek, "enabled", False):
-            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
+        await _populate_ai_sections(report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode)
         return report
 
     async def _validate_gitlab(
@@ -2355,6 +2397,7 @@ class PublicRepoValidator:
         extra_anchors: list[tuple[str, str]] | None = None,
         mode: str = "auto",
         allow_mod_scans: bool = True,
+        dev_mode: bool = False,
     ) -> ValidationReport:
         """Validate a public GitLab repository via GitLab REST API v4.
 
@@ -2571,11 +2614,11 @@ class PublicRepoValidator:
         report.host = host
         report.url = repo_url
         report.deep = deep
+        report.dev_mode = dev_mode
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
         report.novel_code_pct = novel_code_pct
-        if deep and deepseek is not None and getattr(deepseek, "enabled", False):
-            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
+        await _populate_ai_sections(report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode)
         return report
 
     async def _validate_radicle(
@@ -2589,6 +2632,7 @@ class PublicRepoValidator:
         extra_anchors: list[tuple[str, str]] | None = None,
         mode: str = "auto",
         allow_mod_scans: bool = True,
+        dev_mode: bool = False,
     ) -> ValidationReport:
         """Validate a public Radicle repository via `radicle-httpd` public JSON & raw endpoints.
 
@@ -2758,11 +2802,11 @@ class PublicRepoValidator:
         report.host = seed_host
         report.url = explorer_url
         report.deep = deep
+        report.dev_mode = dev_mode
         report.source_files = len(source_blobs)
         report.overlap_matches = overlap_matches
         report.novel_code_pct = novel_code_pct
-        if deep and deepseek is not None and getattr(deepseek, "enabled", False):
-            report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
+        await _populate_ai_sections(report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode)
         return report
 
 
@@ -2915,3 +2959,118 @@ async def _run_deep_audit(
     except Exception as exc:
         logger.warning("Deep audit failed for %s: %s", report.repo, exc)
         return "Deep AI audit unavailable right now; deterministic scores above still apply."
+
+
+def _deterministic_remediation(report: ValidationReport) -> str:
+    """Build concise, actionable developer remediation steps from deterministic findings & capabilities."""
+    steps: list[str] = []
+    sec = [f for f in report.findings if f.category == "security"]
+    dmca = [f for f in report.findings if f.category == "dmca"]
+    lic = [f for f in report.findings if f.category == "license"]
+    parity = [f for f in report.findings if f.category == "parity"]
+    fg = [f for f in report.findings if f.category == "framegen"]
+    cap_names = {n for n, _ in report.security_capabilities}
+
+    if dmca:
+        sample = ", ".join(f"`{f.location}`" for f in dmca[:2])
+        steps.append(
+            f"• **DMCA / Assets:** Remove tracked game/proprietary files ({sample}); generate or load them locally from the user's own install at runtime."
+        )
+    if sec or (report.is_mod and cap_names):
+        if "Prebuilt Binaries" in cap_names:
+            steps.append(
+                "• **Binaries:** Stop committing compiled `.asi`/`.dll`/`.exe` files in Git; publish via reproducible CI with GitHub build-provenance attestations."
+            )
+        if ("Outbound Network" in cap_names or "Shell / Subprocess" in cap_names) and (
+            "Native DLL/ASI" in cap_names or "Memory / Hooks" in cap_names
+        ):
+            steps.append(
+                "• **Security Surface:** Drop unnecessary outbound network/update-check or shell-exec APIs from native DLLs (or isolate behind a sandboxed script/plugin API)."
+            )
+        elif any(f.severity == "FAIL" for f in sec):
+            steps.append(
+                f"• **Security:** Remove obfuscated execution or credential/webhook access (`{sec[0].location}`) before distributing."
+            )
+    if lic:
+        if any(f.severity == "FAIL" for f in lic):
+            steps.append(
+                f"• **License:** Align manifest dependencies with `{report.license_spdx}` or relicense to resolve the copyleft conflict (`{lic[0].location}`)."
+            )
+        else:
+            steps.append("• **License:** Add a standard SPDX `LICENSE` file at the repository root (e.g. `MIT`, `Apache-2.0`, or `GPL-3.0`).")
+    if parity:
+        steps.append(
+            f"• **Fidelity:** Restore console-native defaults (`render_scale = 1.0`, no forced downscaling/skip-draw) in `{parity[0].location}` and make performance tweaks opt-in."
+        )
+    if fg:
+        steps.append(
+            f"• **Frame-Gen:** Default frame generation / aggressive upscaling to `Off`/`false` in `{fg[0].location}` so users explicitly opt in."
+        )
+    if not steps:
+        return "No remediation needed — repository passes all deterministic checks."
+    return "\n".join(steps)
+
+
+async def _run_dev_remediation(
+    report: ValidationReport,
+    file_contents: dict[str, str],
+    deepseek: Any,
+) -> str:
+    """Generate concrete developer remediation guidance (`--dev`), falling back to deterministic advice."""
+    fallback = _deterministic_remediation(report)
+    if not report.findings and not (report.is_mod and report.security_capabilities):
+        return fallback
+    if deepseek is None or not getattr(deepseek, "enabled", False):
+        return fallback
+
+    findings_text = "\n".join(
+        f"- [{f.severity}] ({f.category}) {f.location}: {f.detail}" for f in report.findings[:12]
+    ) or "None"
+    caps_text = (
+        "; ".join(f"{n} ({d})" for n, d in report.security_capabilities)
+        if report.security_capabilities
+        else "None"
+    )
+    prompt = (
+        f"You are advising the developer of `{report.repo}` (mode: {'mod' if report.is_mod else 'runner'}, license: `{report.license_spdx}`).\n"
+        f"Detected Security Capabilities: {caps_text}\n"
+        f"Findings:\n{findings_text}\n\n"
+        "Give 2 to 4 concrete, actionable remediation bullets (total <= 850 chars, NO code blocks, NO headings) "
+        "explaining exactly how the developer can fix each flagged issue while keeping the project working "
+        "(e.g., generate/cache assets locally instead of committing `.pak`/dumps, drop unnecessary network/shell APIs from native DLLs, "
+        "use source-only Git + attested CI releases, add SPDX LICENSE, or make fidelity/frame-gen toggles opt-in). "
+        "Cite exact file paths from the findings above."
+    )
+    try:
+        out = await deepseek._chat(
+            "You are a constructive, concise security and engineering advisor helping open-source devs pass audits.",
+            prompt,
+            max_tokens=2048,
+        )
+        if out and out.strip():
+            return out.strip()
+    except Exception as exc:
+        logger.warning("Dev remediation AI failed for %s: %s", report.repo, exc)
+    return fallback
+
+
+async def _populate_ai_sections(
+    report: ValidationReport,
+    file_contents: dict[str, str],
+    deepseek: Any,
+    *,
+    tree_paths: list[str],
+    deep: bool,
+    dev_mode: bool,
+) -> None:
+    """Run Deep Audit and optional `--dev` remediation in parallel so `--dev` adds no extra latency."""
+    can_ai = deepseek is not None and getattr(deepseek, "enabled", False)
+    if deep and can_ai and dev_mode:
+        report.deep_summary, report.remediation = await asyncio.gather(
+            _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths),
+            _run_dev_remediation(report, file_contents, deepseek),
+        )
+    elif deep and can_ai:
+        report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
+    elif dev_mode:
+        report.remediation = await _run_dev_remediation(report, file_contents, deepseek)
