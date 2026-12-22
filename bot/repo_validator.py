@@ -351,7 +351,7 @@ def parse_validate_args(
     # Forgiving URL normalization:
     # - Strip query strings (`?tab=...`), fragments (`#readme`), and trailing punctuation.
     # - Prepend `https://` for schemeless host URLs (`github.com/a/b`, `codeberg.org/a/b`,
-    #   `www.github.com/a/b`, `git.gtahub.st/a/b`, `radicle.network/nodes/...`, etc.).
+    #   `www.github.com/a/b`, `codefloe.com/a/b`, `radicle.network/nodes/...`, etc.).
     # - Normalize `www.github.com` / `www.gitlab.com` and strip common browser subpages
     #   (`/releases/...`, `/issues`, `/pulls`, `/commits/...`, `/blob/...`, `/actions`, `/wiki`).
     repo_token = repo_token.split("#", 1)[0].split("?", 1)[0].rstrip("/.,;)")
@@ -519,7 +519,7 @@ def format_help_embed(*, is_external_guild: bool = False) -> dict[str, Any]:
             "value": (
                 f"• `{prefix}!validate <repo>` — audit Hardware Fidelity, DMCA Risk, Line-Verified Shared LOC, and AI Deep Audit.\n"
                 "• **Supported hosts:** GitHub (`owner/repo`, `owner/repo@branch`), GitLab (`https://gitlab.com/...`), "
-                "Forgejo/Gitea (`https://git.gtahub.st/owner/repo`), and Radicle (`https://radicle.network/nodes/<seed>/rad:<rid>` or `rad:<rid>`).\n"
+                "Forgejo/Gitea (`https://codeberg.org/owner/repo`), and Radicle (`https://radicle.network/nodes/<seed>/rad:<rid>` or `rad:<rid>`).\n"
                 "• **Roles:** Helper, Moderator, Admin, Lead Dev, Veteran Tester, or bot owner."
             ),
             "inline": False,

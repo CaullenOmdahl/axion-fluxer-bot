@@ -152,8 +152,8 @@ class RepoValidatorTests(unittest.TestCase):
 
         # Custom Forgejo/Gitea host URL and explicit branch syntax parse cleanly
         self.assertEqual(
-            parse_validate_args("!validate https://git.gtahub.st/gimzzy/GimzzyLarp", "12345", require_mention=False),
-            ("https://git.gtahub.st/gimzzy/GimzzyLarp", False),
+            parse_validate_args("!validate https://codeberg.org/example/project", "12345", require_mention=False),
+            ("https://codeberg.org/example/project", False),
         )
         self.assertEqual(
             parse_validate_args("!validate linkoovosh/LA-Port@larp", "12345", require_mention=False),
@@ -291,8 +291,8 @@ class RepoValidatorTests(unittest.TestCase):
         )
         # Forgejo and Radicle URLs also work as anchors
         self.assertEqual(
-            parse_anchor_args("!anchor add PengVIn https://git.gtahub.st/joshdude/PengVIn"),
-            ("add", "PengVIn", "https://git.gtahub.st/joshdude/PengVIn"),
+            parse_anchor_args("!anchor add Vesper https://codeberg.org/nari442/vesper"),
+            ("add", "Vesper", "https://codeberg.org/nari442/vesper"),
         )
         self.assertEqual(
             parse_anchor_args("!anchor add PengVIn https://radicle.network/nodes/oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b"),
@@ -322,7 +322,7 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertEqual(parse_validate_command("!validate github.com/CaullenOmdahl/Axion"), "CaullenOmdahl/Axion")
         self.assertEqual(parse_validate_command("!validate www.github.com/CaullenOmdahl/Axion/releases/latest?tab=1"), "CaullenOmdahl/Axion")
         self.assertEqual(parse_validate_command("!validate codeberg.org/nari442/vesper/commits/branch/main#top"), "https://codeberg.org/nari442/vesper")
-        self.assertEqual(parse_validate_command("!validate git.gtahub.st/joshdude/PengVIn/"), "https://git.gtahub.st/joshdude/PengVIn")
+        self.assertEqual(parse_validate_command("!validate codefloe.com/example/project/"), "https://codefloe.com/example/project")
         self.assertEqual(
             parse_validate_command("!validate radicle.network/nodes/oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b"),
             "radicle://oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
