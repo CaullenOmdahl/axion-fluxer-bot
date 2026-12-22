@@ -327,6 +327,13 @@ class AxionBot:
             self.fluxer.bot_user_id or "",
             require_mention=is_external_guild,
         ):
+            if not await self._can_validate(guild_id, author_id, data, is_dm):
+                await self.fluxer.send_message(
+                    channel_id,
+                    f"<@{author_id}> `!help` is restricted to Helper, Moderator, Admin, Lead Dev, Veteran Tester, or the bot owner.",
+                    reply_to_message_id=message_id,
+                )
+                return
             await self.fluxer.send_message(
                 channel_id,
                 "",
