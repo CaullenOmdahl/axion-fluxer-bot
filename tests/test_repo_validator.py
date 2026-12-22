@@ -372,7 +372,7 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertNotIn("Hardware Fidelity", field_names)
         self.assertNotIn("Codebase Overlap", field_names)
 
-        # Native DLL mod with WinHttp + ShellExecuteW + hooks surfaces Security & Trust WARN
+        # Native DLL mod with WinHttp + ShellExecuteW + hooks surfaces 40/100 Security & Trust WARN
         native_mod = scan_mod_tree_and_files(
             "example/native-menu",
             "main",
@@ -384,7 +384,18 @@ class RepoValidatorTests(unittest.TestCase):
             },
         )
         self.assertEqual(native_mod.overall_status, "WARN")
-        self.assertEqual(native_mod.security_risk_score, 20)
+        self.assertEqual(native_mod.security_risk_score, 40)
+
+        # Offline, source-only inline-hook mod (in-process VirtualAlloc trampoline) scores 20/100, not 40/100
+        offline_hook = scan_mod_tree_and_files(
+            "example/offline-cam",
+            "main",
+            "GPL-3.0",
+            ["src/inline_hook.cpp", "src/main.cpp"],
+            {"src/inline_hook.cpp": "void* p = VirtualAlloc(nullptr, 4096, MEM_COMMIT, PAGE_EXECUTE_READWRITE);\nvoid* q = VirtualAlloc(nullptr, 4096, MEM_COMMIT, PAGE_EXECUTE_READWRITE);\n"},
+        )
+        self.assertEqual(offline_hook.security_risk_score, 20)
+        self.assertIn("Native Hooks / Trust", _deterministic_remediation(offline_hook))
         cap_names = {n for n, _ in native_mod.security_capabilities}
         self.assertIn("Native DLL/ASI", cap_names)
         self.assertIn("Memory / Hooks", cap_names)

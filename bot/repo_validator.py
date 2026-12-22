@@ -219,12 +219,14 @@ _CREDENTIAL_STEALER_RE = re.compile(
     r"|\b(?:token_?grabber|steal_?token|keylogger)\b",
     re.IGNORECASE,
 )
-# Suspicious remote binary fetch or process injection patterns (Security WARN, +20).
+# Suspicious remote binary fetch or cross-process injection patterns (Security WARN, +20).
+# Note: in-process `VirtualAlloc` (normal inline-hook trampoline allocation) is intentionally NOT
+# matched here; only cross-process `VirtualAllocEx` / `WriteProcessMemory` / `CreateRemoteThread`.
 _REMOTE_EXEC_RE = re.compile(
     r"urllib\.request\.urlretrieve\s*\("
     r"|requests\.get\([^\n]*(?:\.exe|\.dll|\.so|\.sh|\.ps1)"
     r"|subprocess\.(?:Popen|run|call)\([^\n]*(?:curl|wget|powershell)"
-    r"|VirtualAlloc|WriteProcessMemory|CreateRemoteThread|\bLD_PRELOAD\b",
+    r"|\bVirtualAllocEx\b|\bWriteProcessMemory\b|\bCreateRemoteThread\b|\bLD_PRELOAD\b",
     re.IGNORECASE,
 )
 
@@ -249,7 +251,7 @@ _CAP_SHELL_RE = re.compile(
     r"subprocess\.(?:Popen|run|call|check_output)|os\.system\s*\(",
     re.IGNORECASE,
 )
-_CAP_HOOK_PATH_RE = re.compile(r"(?:^|/)(?:hooks?|inject(?:or)?)\.(?:rs|c|cc|cpp|h|hpp)$", re.IGNORECASE)
+_CAP_HOOK_PATH_RE = re.compile(r"(?:^|/)[^/]*(?:hooks?|inject(?:or)?)\.(?:rs|c|cc|cpp|h|hpp)$", re.IGNORECASE)
 
 
 def detect_security_capabilities(
@@ -1107,21 +1109,29 @@ def scan_mod_tree_and_files(
 
     report.security_capabilities = detect_security_capabilities(tree_paths, file_contents)
     cap_names = {name for name, _ in report.security_capabilities}
-    # High-privilege unsandboxed native mod with network or shell APIs warrants an explicit WARN
-    # so Security Risk never shows a misleading 0/100 when users must trust the dev & their GitHub.
-    if (
-        ("Native DLL/ASI" in cap_names or "Memory / Hooks" in cap_names)
-        and ("Outbound Network" in cap_names or "Shell / Subprocess" in cap_names)
-        and not any(f.category == "security" for f in report.findings)
-    ):
+    # Surface unsandboxed native/hooked mods honestly:
+    # - Offline, source-only native/hook mod -> 1 WARN (20/100) for unsandboxed user-level execution.
+    # - Native/hook mod ALSO using outbound network or shell APIs -> 2 WARNs (40/100).
+    has_native_or_hooks = "Native DLL/ASI" in cap_names or "Memory / Hooks" in cap_names
+    has_net_or_shell = "Outbound Network" in cap_names or "Shell / Subprocess" in cap_names
+    if has_native_or_hooks and not any(f.category == "security" for f in report.findings):
         report.findings.append(
             Finding(
                 category="security",
                 severity="WARN",
-                location="Cargo.toml",
-                detail="Unsandboxed native/hooked code with network or shell APIs — build from source or trust the dev's GitHub.",
+                location="native-mod",
+                detail="Runs unsandboxed as native/hooked code with full OS user privileges — build from source to verify.",
             )
         )
+        if has_net_or_shell:
+            report.findings.append(
+                Finding(
+                    category="security",
+                    severity="WARN",
+                    location="network/shell",
+                    detail="Combines native/hooked code with outbound network or shell APIs — review update/exec paths.",
+                )
+            )
 
     return report
 
@@ -2989,19 +2999,27 @@ def _deterministic_remediation(report: ValidationReport) -> str:
                 f"• **Binary Tables:** Replace opaque `.bin` / decode tables ({sample}) with clean-room source or document deterministic generation so provenance is auditable."
             )
     if sec or (report.is_mod and cap_names):
+        added_sec_step = False
         if "Prebuilt Binaries" in cap_names:
             steps.append(
                 "• **Precompiled Binaries:** Remove committed `.asi`/`.dll`/`.exe`/`.so` files from Git; keep the repo source-only and publish releases via reproducible CI with GitHub build-provenance attestations (`actions/attest-build-provenance`)."
             )
+            added_sec_step = True
         if ("Outbound Network" in cap_names or "Shell / Subprocess" in cap_names) and (
             "Native DLL/ASI" in cap_names or "Memory / Hooks" in cap_names
         ):
             steps.append(
                 "• **Security Surface:** Drop unnecessary outbound network/update-check or shell-exec APIs from native DLLs (or isolate behind a sandboxed script/plugin API)."
             )
+            added_sec_step = True
         elif any(f.severity == "FAIL" for f in sec):
             steps.append(
                 f"• **Security:** Remove obfuscated execution or credential/webhook access (`{sec[0].location}`) before distributing."
+            )
+            added_sec_step = True
+        if not added_sec_step and ("Native DLL/ASI" in cap_names or "Memory / Hooks" in cap_names or sec):
+            steps.append(
+                "• **Native Hooks / Trust:** Inline-hook DLLs/ASIs run unsandboxed with full user privileges; keep Git source-only, publish releases with GitHub build-provenance attestations (`actions/attest-build-provenance`), or use a runner's sandboxed script/plugin API if available."
             )
     if lic:
         if any(f.severity == "FAIL" for f in lic):
