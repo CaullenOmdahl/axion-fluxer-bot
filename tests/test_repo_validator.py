@@ -1,6 +1,7 @@
 import unittest
 
 from bot.repo_validator import (
+    ValidationReport,
     _is_mod_repo,
     compute_blob_overlap,
     format_help_embed,
@@ -402,6 +403,21 @@ class RepoValidatorTests(unittest.TestCase):
         )
         self.assertEqual(bad.overall_status, "FAIL")
         self.assertGreaterEqual(bad.security_risk_score, 90)
+
+        # Mod scan refusal embed renders cleanly when mod scans are disabled
+        refused = format_validation_embed(
+            ValidationReport(
+                repo="example/some-mod",
+                default_branch="main",
+                license_spdx="MIT",
+                files_scanned=0,
+                tree_entries=0,
+                is_mod=True,
+                error="Mod/plugin scans are currently disabled.",
+            )
+        )
+        self.assertIn("Mod Scan Disabled", refused["title"])
+        self.assertEqual(refused["color"], 0xE67E22)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,9 @@ class Config:
     guild_id: str = ""
     mod_log_channel_id: str = ""
 
+    # Guild IDs where the bot is disabled (responds with a refusal when invoked)
+    disabled_guild_ids: frozenset[str] = field(default_factory=frozenset)
+
     # Role IDs that bypass automated link/attachment/AI moderation
     staff_role_ids: frozenset[str] = field(default_factory=frozenset)
     # Subset of staff that may also kick, ban, post as the bot and hand out community roles.
@@ -70,6 +73,7 @@ class Config:
             fluxer_bot_token=token,
             fluxer_api_base=os.environ.get("FLUXER_API_BASE", "https://api.fluxer.app/v1").rstrip("/"),
             guild_id=os.environ.get("FLUXER_GUILD_ID", "").strip(),
+            disabled_guild_ids=_csv_set("DISABLED_GUILD_IDS"),
             mod_log_channel_id=os.environ.get("MOD_LOG_CHANNEL_ID", "").strip(),
             staff_role_ids=_csv_set("STAFF_ROLE_IDS"),
             maintainer_role_ids=_csv_set("MAINTAINER_ROLE_IDS"),

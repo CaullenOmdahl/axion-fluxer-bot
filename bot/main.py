@@ -321,6 +321,22 @@ class AxionBot:
         content = str(data.get("content") or "")
         author_name = str(author.get("username") or author_id)
 
+        # --- Disabled Guilds: refuse any bot command or mention and exit immediately ---
+        if (not is_dm) and guild_id in self.cfg.disabled_guild_ids:
+            if event_name == "MESSAGE_CREATE":
+                bot_id = self.fluxer.bot_user_id or ""
+                invoked = bool(
+                    (bot_id and (f"<@{bot_id}>" in content or f"<@!{bot_id}>" in content))
+                    or re.search(r"(?:^|\s)(?:@axion\b|!(?:validate|anchor|help)\b)", content, re.IGNORECASE)
+                )
+                if invoked:
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Axion Validator is currently disabled in this server.",
+                        reply_to_message_id=message_id,
+                    )
+            return
+
         # --- Help Command (`@Axion !help` in external guilds, `!help` in home guild/DMs) ---
         if event_name == "MESSAGE_CREATE" and is_help_command(
             content,

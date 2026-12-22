@@ -677,7 +677,7 @@ def format_help_embed(*, is_external_guild: bool = False) -> dict[str, Any]:
         {
             "name": "Repository Validator",
             "value": (
-                f"• `{prefix}!validate <repo>` — audit Hardware Fidelity, DMCA Risk, Line-Verified Shared LOC, and AI Deep Audit (auto-detects mods/plugins, or pass `--mod` / `--runner`).\n"
+                f"• `{prefix}!validate <repo>` — audit Hardware Fidelity, DMCA Risk, Line-Verified Shared LOC, and AI Deep Audit for full compatibility runners *(mod/plugin scans are currently disabled)*.\n"
                 "• **Supported hosts:** GitHub (`owner/repo`, `owner/repo@branch`), GitLab (`https://gitlab.com/...`), "
                 "Forgejo/Gitea (`https://codeberg.org/owner/repo`), and Radicle (`https://radicle.network/nodes/<seed>/rad:<rid>` or `rad:<rid>`).\n"
                 "• **Roles:** Helper, Moderator, Admin, Lead Dev, Veteran Tester, or bot owner."
@@ -1389,6 +1389,15 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
 
     now_iso = datetime.now(timezone.utc).isoformat()
     if report.error:
+        if report.is_mod:
+            return {
+                "author": {"name": "Axion Validator"},
+                "title": f"🚫 Mod Scan Disabled — {report.repo}",
+                "description": report.error,
+                "color": 0xE67E22,
+                "timestamp": now_iso,
+                "footer": {"text": "Runner Audits Only"},
+            }
         return {
             "author": {"name": "Axion Validator"},
             "title": f"🔴 Validation Error — {report.repo}",
@@ -2028,6 +2037,18 @@ class PublicRepoValidator:
         if channel_id:
             self._last_run[channel_id] = time.monotonic()
 
+        # Mod/plugin scans are disabled — refuse immediately when explicitly requested with `--mod`.
+        if mode == "mod":
+            return ValidationReport(
+                repo=repo_slug,
+                default_branch="",
+                license_spdx="",
+                files_scanned=0,
+                tree_entries=0,
+                is_mod=True,
+                error="Mod/plugin scans are currently disabled. Axion Validator only audits full compatibility runners.",
+            )
+
         # Radicle HTTP seed node (`radicle://<seed>/rad:<rid>[@<ref>]` or direct URL/RID)
         rad_m = (
             _RADICLE_SPEC_RE.match(repo_slug)
@@ -2251,6 +2272,20 @@ class PublicRepoValidator:
             await asyncio.gather(*(_grab_file(p) for p in _select_files_to_fetch(tree_paths, deep=deep)))
 
             is_mod = (mode == "mod") or (mode == "auto" and _is_mod_repo(tree_paths, file_contents, repo=slug))
+            if is_mod:
+                return ValidationReport(
+                    repo=slug,
+                    default_branch=default_branch,
+                    license_spdx=license_spdx,
+                    files_scanned=len(file_contents),
+                    tree_entries=len(tree_paths),
+                    host=host,
+                    is_mod=True,
+                    error=(
+                        "Mod/plugin scans are currently disabled. Axion Validator only audits full compatibility "
+                        "runners (pass `--runner` to override if this repository is a full runner)."
+                    ),
+                )
             overlap_matches: list[tuple[str, str, int, int, float]] = []
             novel_code_pct: float | None = None
             if not is_mod:
@@ -2476,6 +2511,21 @@ class PublicRepoValidator:
                     logger.debug("Skipped fetching GitLab raw %s: %s", raw_url, exc)
 
             is_mod = (mode == "mod") or (mode == "auto" and _is_mod_repo(tree_paths, file_contents, repo=slug))
+            if is_mod:
+                return ValidationReport(
+                    repo=slug,
+                    default_branch=default_branch,
+                    license_spdx=license_spdx,
+                    files_scanned=len(file_contents),
+                    tree_entries=len(tree_paths),
+                    host=host,
+                    url=repo_url,
+                    is_mod=True,
+                    error=(
+                        "Mod/plugin scans are currently disabled. Axion Validator only audits full compatibility "
+                        "runners (pass `--runner` to override if this repository is a full runner)."
+                    ),
+                )
             overlap_matches: list[tuple[str, str, int, int, float]] = []
             novel_code_pct: float | None = None
             if not is_mod:
@@ -2662,6 +2712,21 @@ class PublicRepoValidator:
                     logger.debug("Skipped fetching Radicle raw %s: %s", raw_url, exc)
 
             is_mod = (mode == "mod") or (mode == "auto" and _is_mod_repo(tree_paths, file_contents, repo=display_repo))
+            if is_mod:
+                return ValidationReport(
+                    repo=display_repo,
+                    default_branch=default_branch,
+                    license_spdx=_infer_license_from_files(file_contents),
+                    files_scanned=len(file_contents),
+                    tree_entries=len(tree_paths),
+                    host=seed_host,
+                    url=explorer_url,
+                    is_mod=True,
+                    error=(
+                        "Mod/plugin scans are currently disabled. Axion Validator only audits full compatibility "
+                        "runners (pass `--runner` to override if this repository is a full runner)."
+                    ),
+                )
             overlap_matches: list[tuple[str, str, int, int, float]] = []
             novel_code_pct: float | None = None
             if not is_mod:
