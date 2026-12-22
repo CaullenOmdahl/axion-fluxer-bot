@@ -1,6 +1,7 @@
 import unittest
 
 from bot.repo_validator import (
+    _is_mod_repo,
     compute_blob_overlap,
     format_help_embed,
     format_validation_embed,
@@ -12,6 +13,8 @@ from bot.repo_validator import (
     parse_anchor_args,
     parse_validate_args,
     parse_validate_command,
+    parse_validate_request,
+    scan_mod_tree_and_files,
     scan_tree_and_files,
 )
 
@@ -327,6 +330,55 @@ class RepoValidatorTests(unittest.TestCase):
             parse_validate_command("!validate radicle.network/nodes/oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b"),
             "radicle://oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
         )
+
+    def test_mod_mode_parsing_detection_scoring_and_embed(self) -> None:
+        # Flag parsing: auto default, explicit --mod / --runner
+        self.assertEqual(parse_validate_request("!validate owner/mod"), ("owner/mod", False, "auto"))
+        self.assertEqual(parse_validate_request("!validate --mod owner/mod"), ("owner/mod", False, "mod"))
+        self.assertEqual(parse_validate_request("!validate owner/runner --runner"), ("owner/runner", False, "runner"))
+
+        # Auto-detection: mod vs full runner
+        self.assertTrue(_is_mod_repo(
+            ["README.md", "distribution/pengvin/install.py", "poc/screen/live.rs"],
+            {"README.md": "# FruitBridge\nA companion bridge tool for runners."},
+        ))
+        self.assertFalse(_is_mod_repo(
+            ["README.md", "crates/axion-gpu/src/lib.rs", "crates/axion-hle/src/lib.rs"],
+            {"README.md": "# Axion\nA D3D12.X to Vulkan compatibility layer."},
+        ))
+
+        # Clean mod: 0/100 security & 0/100 DMCA PASS, no fidelity penalty even if tweaks exist
+        clean = scan_mod_tree_and_files(
+            "example/clean-mod",
+            "main",
+            "MIT",
+            ["README.md", "src/main.rs", "install.py"],
+            {"src/main.rs": "let render_scale = 0.5;\nlet frame_gen = true;\n"},
+        )
+        self.assertTrue(clean.is_mod)
+        self.assertEqual(clean.overall_status, "PASS")
+        self.assertEqual(clean.security_risk_score, 0)
+        self.assertEqual(clean.dmca_risk_score, 0)
+
+        # Embed uses Mod Audit layout (Security Risk, DMCA Risk, no Codebase Overlap)
+        embed = format_validation_embed(clean)
+        self.assertEqual(embed["author"]["name"], "Axion Validator · Mod Audit")
+        field_names = [f["name"] for f in embed["fields"]]
+        self.assertIn("Security Risk", field_names)
+        self.assertIn("DMCA Risk", field_names)
+        self.assertNotIn("Hardware Fidelity", field_names)
+        self.assertNotIn("Codebase Overlap", field_names)
+
+        # Malicious mod: obfuscated exec + stealer -> FAIL
+        bad = scan_mod_tree_and_files(
+            "example/bad-mod",
+            "main",
+            "MIT",
+            ["mod.py", "payload.exe"],
+            {"mod.py": "exec(base64.b64decode(blob))\nurl = 'https://discord.com/api/webhooks/1/2'\n"},
+        )
+        self.assertEqual(bad.overall_status, "FAIL")
+        self.assertGreaterEqual(bad.security_risk_score, 90)
 
 
 if __name__ == "__main__":
