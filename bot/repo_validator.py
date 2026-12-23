@@ -16,18 +16,23 @@ Audits any *public* GitHub repository against Axion's own engineering & legal st
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import json
 import logging
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass, field
-from typing import Any, Callable
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Iterable
 from urllib.parse import quote
 
 import httpx
 
 from . import anchor_snapshot, default_settings, name_scan
+from .deepseek import DeepSeekClient
+from .git_source import GitError, GitRepo, RepoFile, default_branch as remote_default_branch, find_commit, remote_refs
 
 logger = logging.getLogger("axion.repo_validator")
 
@@ -48,8 +53,6 @@ _GITLAB_HOSTS: frozenset[str] = frozenset({
     "salsa.debian.org",
     "framagit.org",
 })
-_GITLAB_MAX_TREE_PAGES = 25
-_FORGEJO_MAX_TREE_PAGES = 10
 
 
 def _is_gitlab_host(host: str) -> bool:
@@ -101,7 +104,6 @@ _RADICLE_SPEC_RE = re.compile(
     r"^radicle://([A-Za-z0-9.-]+(?::\d+)?)/(rad:[A-Za-z0-9]{10,64})(?:@([A-Za-z0-9_./-]+))?$"
 )
 _DEFAULT_RADICLE_SEED = "seed.radicle.xyz"
-_RADICLE_MAX_TREE_DIRS = 1000
 _VALIDATE_CMD_RE = re.compile(
     r"(?:^|\s)!validate(?:\s+(.*))?$",
     re.IGNORECASE,
@@ -322,21 +324,27 @@ _MAX_FILE_BYTES = 16_384
 
 # Known reference repositories for exact Git blob-SHA codebase overlap / lineage comparison.
 # Also dynamically compares against any advertised fork parent (`meta["parent"]["full_name"]`).
-# Cached in-memory for 6 hours so reference lookups cost at most 2 API calls per 6 hours.
+# Their file lists are kept in memory until the repository gets a new commit.
 REFERENCE_REPOS: tuple[tuple[str, str], ...] = (
     ("Vodka", "skuza-oss/vodka"),
     ("Larp", "larp-more-better/larp-more-better"),
 )
-_REF_CACHE_TTL_SECONDS = 6 * 3600.0
-# Full validation reports cached on the volume-backed SQLite store per resolved HEAD so repeat
-# `!validate` calls on an unchanged commit reuse the expensive file/model pass. A new commit
-# loads the latest prior report for the same scope as investigation context plus changed files.
-# Options, custom anchors, and the AI model are part of the key; bump the version when scoring
-# rules or prompts change.
-_RESULT_CACHE_TTL_SECONDS = 6 * 3600.0
-_RESULT_CACHE_BASELINE_TTL_SECONDS = 14 * 24 * 3600.0
+
+# Finished results are kept in the volume-backed SQLite store. A commit never changes, so nothing
+# expires with time: a result is replaced only when one of its inputs changes (see `_SavedRun`).
 _RESULT_CACHE_MAX_ENTRIES = 256
-_RESULT_CACHE_VERSION = "validation-v2"
+
+
+def _digest(*parts: str) -> str:
+    return hashlib.sha256("\0".join(parts).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+# Taken from the code itself, so changing a rule, price or prompt cannot leave old results in use.
+# Two values because reading the launch settings is by far the dearest part: other changes keep it.
+_RULES = _digest(*(Path(__file__).with_name(n).read_text("utf-8") for n in ("repo_validator.py", "name_scan.py", "anchor_snapshot.py", "git_source.py")))
+_SETTINGS_RULES = _digest(
+    Path(__file__).with_name("default_settings.py").read_text("utf-8"), inspect.getsource(DeepSeekClient.investigate)
+)
 
 # Role names (case-insensitive) authorized to invoke `!validate` in any guild.
 ALLOWED_VALIDATOR_ROLE_NAMES: frozenset[str] = frozenset({
@@ -614,6 +622,78 @@ def _validation_report_from_dict(data: dict[str, Any]) -> ValidationReport:
         default_settings=settings_list,
         settings_attempted=bool(data.get("settings_attempted")),
     )
+
+
+def _git_source(spec: str) -> tuple[str, str]:
+    """(git address, short name) of a comparison repository given in any accepted form."""
+    rad = _RADICLE_SPEC_RE.match(spec) or _RADICLE_APP_RE.match(spec) or _RADICLE_SEED_RE.match(spec)
+    if rad:
+        return f"https://{rad.group(1).lower()}/{rad.group(2).removeprefix('rad:')}.git", rad.group(2)
+    custom = _GITLAB_URL_RE.match(spec) or _CUSTOM_HOST_RE.match(spec)
+    host, slug = (custom.group(1).lower(), custom.group(2)) if custom else ("github.com", spec)
+    slug = slug.rstrip("/").removesuffix(".git")
+    return f"https://{host}/{slug}.git", slug
+
+
+@dataclass
+class _Anchor:
+    """One version of a repository that others are compared with."""
+
+    source: GitRepo | anchor_snapshot.AnchorSnapshot
+    slug: str
+    commit: str
+    shas: set[str]
+    paths: dict[str, str]  # normalized path -> path
+
+
+@dataclass
+class _SavedRun:
+    """A stored result and everything it was made from.
+
+    INVARIANT: it is shown again only when every input is unchanged and nothing was left unfinished.
+    Otherwise the check runs again and takes over the AI parts that are still valid.
+    """
+
+    report: ValidationReport
+    source_shas: dict[str, str]  # source path -> Git blob SHA
+    unfinished: list[str]  # parts that failed or could not be settled
+    rules: str
+    settings_rules: str
+    settings_files: str  # digest of the paths the settings reader could see
+    anchors: dict[str, str]  # comparison repository -> commit it was compared at, "" when it was not
+    meta: str  # repository details that can change without a commit; "" when they were not available
+
+
+@dataclass
+class _Run:
+    """One validation in progress."""
+
+    cache_key: str = ""
+    scope_key: str = ""
+    head_sha: str = ""
+    meta: str = ""
+    saved: _SavedRun | None = None
+    anchors: dict[str, str] = field(default_factory=dict)
+    problems: set[str] = field(default_factory=set)
+
+
+def _settings_done(report: ValidationReport) -> bool:
+    """False when reading the launch settings failed or left a possible reduction open."""
+    return not report.settings_attempted or (
+        report.default_settings is not None and not any(s.unsettled for s in report.default_settings)
+    )
+
+
+def _audit_inputs(report: ValidationReport) -> tuple[Any, ...]:
+    """What the written AI summary is based on; the same input needs no new summary."""
+    return (
+        report.findings, report.overlap_matches, report.novel_code_pct, report.security_capabilities,
+        report.license_spdx, report.files_scanned, report.default_settings,
+    )
+
+
+# Start of the text shown when the AI summary failed; such a summary is never reused.
+_AUDIT_FAILED_PREFIX = "Deep AI audit"
 
 
 @dataclass(frozen=True)
@@ -1527,15 +1607,19 @@ async def apply_default_settings(
     previous_report: ValidationReport | None = None,
     previous_head: str = "",
     changed_paths: list[str] | None = None,
+    reuse: list[default_settings.DefaultSetting] | None = None,
 ) -> None:
-    """Score the picture quality a fresh launch starts with. Mods have no fidelity score."""
+    """Score the picture quality a fresh launch starts with. Mods have no fidelity score.
+
+    `reuse` is a finished reading of this same commit, which makes a new one unnecessary.
+    """
     if report.is_mod or report.source_files == 0:
         return
     report.settings_attempted = True
     previous_settings = None
     if previous_report is not None and previous_report.default_settings is not None:
         previous_settings = previous_report.default_settings
-    report.default_settings = await default_settings.read_defaults(
+    report.default_settings = reuse if reuse is not None else await default_settings.read_defaults(
         report.repo,
         scan.files,
         deepseek,
@@ -1890,476 +1974,288 @@ class PublicRepoValidator:
 
     def __init__(self, cache_store: Any = None) -> None:
         self._last_run: dict[str, float] = {}
-        # Per-anchor (spec_lower, ref) cache: (fetched_at, ref_host, ref_slug, ref_branch, shas, norm_path -> orig_path)
-        self._ref_cache: dict[tuple[str, str], tuple[float, str, str, str, set[str], dict[str, str]]] = {}
-        # Historical snapshot refs cache: (ref_host, ref_slug) -> (fetched_at, [(tag_or_short, ref_oid), ...])
-        self._snap_refs_cache: dict[tuple[str, str], tuple[float, list[tuple[str, str]]]] = {}
+        # Comparison repositories by lower-case spec. `_anchor_versions` keeps the current version under
+        # "" and older ones under their tag or commit; all go when the repository gets a new commit.
+        self._anchor_versions: dict[str, dict[str, _Anchor]] = {}
+        self._anchor_older: dict[str, list[str]] = {}
         # Saved fingerprints of anchors that are no longer online, by lower-case slug.
         self._snapshots: dict[str, anchor_snapshot.AnchorSnapshot | None] = {}
         # Volume-backed SQLite cache for full reports and prior-HEAD source blob maps.
         self._cache_store = cache_store
 
-    def _result_cache_scope_tuple(
+    async def _open_run(
         self,
         *,
         host: str,
         repo: str,
         branch: str,
-        deep: bool,
-        deepseek: Any,
-        extra_anchors: list[tuple[str, str]] | None,
-        mode: str,
-        allow_mod_scans: bool,
-        dev_mode: bool,
-    ) -> tuple[Any, ...]:
-        """Build the stable repo/options scope shared by all HEADs of one validation config."""
-        model = str(getattr(deepseek, "_model", "") or "") if deepseek is not None else ""
-        enabled = bool(getattr(deepseek, "enabled", False)) if deepseek is not None else False
-        anchors = tuple(sorted({(str(label).lower(), str(spec).lower()) for label, spec in (extra_anchors or [])}))
-        return (
-            _RESULT_CACHE_VERSION,
-            host.lower(),
-            repo.lower(),
-            branch,
-            bool(deep),
-            str(mode),
-            bool(allow_mod_scans),
-            bool(dev_mode),
-            anchors,
-            (model, enabled),
-        )
-
-    def _result_cache_ids(
-        self,
-        *,
         head_sha: str,
-        host: str,
-        repo: str,
-        branch: str,
+        meta: str,
         deep: bool,
         deepseek: Any,
         extra_anchors: list[tuple[str, str]] | None,
         mode: str,
         allow_mod_scans: bool,
         dev_mode: bool,
-    ) -> tuple[str, str]:
-        """Return `(exact_head_key, repo_scope_key)` for the SQLite cache."""
-        scope = self._result_cache_scope_tuple(
-            host=host,
-            repo=repo,
-            branch=branch,
-            deep=deep,
-            deepseek=deepseek,
-            extra_anchors=extra_anchors,
-            mode=mode,
-            allow_mod_scans=allow_mod_scans,
-            dev_mode=dev_mode,
+        parent: str = "",
+    ) -> tuple[_Run, ValidationReport | None]:
+        """Start a run, with the stored report when it is still right in every respect."""
+        run = _Run(head_sha=head_sha, meta=meta)
+        model = str(getattr(deepseek, "_model", "") or "") if getattr(deepseek, "enabled", False) else ""
+        # Where it was asked and `--dev` are not part of the key, so every channel shares one reading.
+        scope = [host.lower(), repo.lower(), branch, bool(deep), mode, model]
+        run.scope_key = json.dumps(scope, separators=(",", ":"), ensure_ascii=False)
+        run.cache_key = json.dumps([*scope, run.head_sha], separators=(",", ":"), ensure_ascii=False)
+        run.saved = self._load_saved(run.cache_key)
+        run.anchors = await self._anchor_heads(extra_anchors, parent)
+        saved = run.saved
+        if saved is None:
+            return run, None
+        stale = list(saved.unfinished)
+        if saved.rules != _RULES or saved.settings_rules != _SETTINGS_RULES:
+            stale.append("scoring rules changed")
+        if meta and saved.meta != meta:
+            stale.append("repository details changed")
+        if dev_mode and not saved.report.dev_mode:
+            stale.append("developer advice wanted")
+        if saved.report.is_mod and not allow_mod_scans:
+            stale.append("mod scans are off here")  # the check itself then refuses
+        # An anchor that cannot be reached right now ("") is no reason to drop a good comparison.
+        if not saved.report.is_mod and (
+            (meta and set(run.anchors) != set(saved.anchors))
+            or any(head and head != saved.anchors.get(spec) for spec, head in run.anchors.items())
+        ):
+            stale.append("comparison repositories changed")
+        if stale:
+            logger.info("Stored result for %s@%s needs work: %s", repo, run.head_sha[:12], ", ".join(stale))
+            return run, None
+        logger.info("Validation cache hit for %s@%s (%s)", repo, branch, run.head_sha[:12])
+        return run, saved.report if dev_mode else replace(saved.report, dev_mode=False, remediation="")
+
+    async def _finish_run(
+        self,
+        run: _Run,
+        report: ValidationReport,
+        scan: name_scan.NameScan,
+        file_contents: dict[str, str],
+        deepseek: Any,
+        *,
+        host: str,
+        repo: str,
+        tree_paths: list[str],
+        source_blobs: list[tuple[str, str, int]],
+    ) -> ValidationReport:
+        """Add the name scan and the AI parts, reusing what is still valid, then store the result."""
+        apply_name_scan(report, scan)
+        saved = run.saved
+        settings_files = _digest(*sorted(scan.files.files))
+        reuse = None
+        previous: tuple[str, ValidationReport, dict[str, str]] | None = None
+        if saved is not None and saved.report.default_settings is not None:
+            if (
+                _settings_done(saved.report)
+                and saved.settings_rules == _SETTINGS_RULES
+                and saved.settings_files == settings_files
+            ):
+                reuse = saved.report.default_settings
+            previous = (run.head_sha, saved.report, saved.source_shas)
+        else:
+            previous = self._latest_validation_baseline(run.scope_key, run.head_sha)
+        context: dict[str, Any] = {"previous_report": None, "previous_head": "", "changed_paths": None}
+        if previous is not None:
+            context = {
+                "previous_report": previous[1],
+                "previous_head": previous[0],
+                "changed_paths": self._changed_source_paths(source_blobs, previous[2]),
+            }
+        await apply_default_settings(report, scan, deepseek, reuse=reuse, **context)
+
+        same_input = saved is not None and saved.rules == _RULES and _audit_inputs(saved.report) == _audit_inputs(report)
+        await _populate_ai_sections(
+            report, file_contents, deepseek, tree_paths=tree_paths, deep=report.deep, dev_mode=report.dev_mode,
+            reuse=saved.report if saved is not None and same_input else None, **context,
         )
-        scope_key = json.dumps(scope, separators=(",", ":"), ensure_ascii=False)
-        cache_key = json.dumps([*scope, head_sha.lower()], separators=(",", ":"), ensure_ascii=False)
-        return cache_key, scope_key
 
-    @staticmethod
-    def _decode_cached_payload(payload: str) -> tuple[ValidationReport, dict[str, str]] | None:
-        """Decode one cached payload into `(report, source_path -> blob_sha)`."""
-        try:
-            data = json.loads(payload)
-            if not isinstance(data, dict):
-                return None
-            report = _validation_report_from_dict(data.get("report") or {})
-            source_shas: dict[str, str] = {}
-            for item in data.get("source_blobs") or []:
-                if isinstance(item, list) and len(item) >= 2:
-                    source_shas[str(item[0])] = str(item[1])
-            return report, source_shas
-        except Exception as exc:
-            logger.warning("Ignoring corrupt validation cache payload: %s", exc)
-            return None
+        unfinished = set(run.problems)
+        if not scan.complete:
+            unfinished.add("name scan")
+        if not _settings_done(report):
+            unfinished.add("launch settings")
+        if getattr(deepseek, "enabled", False):
+            if report.deep and report.deep_summary.startswith(_AUDIT_FAILED_PREFIX):
+                unfinished.add("AI summary")
+            # The AI advice falls back to the fixed advice when it fails.
+            if report.dev_mode and _needs_ai_remediation(report) and report.remediation == _deterministic_remediation(report):
+                unfinished.add("advice")
+        self._store_run(run, report, source_blobs, settings_files, sorted(unfinished), host=host, repo=repo)
+        return report
 
-    def _cached_validation(self, cache_key: str) -> tuple[ValidationReport, dict[str, str]] | None:
-        """Return a cached report + file map when still fresh; misses on expiry or corrupt rows."""
-        if self._cache_store is None or not hasattr(self._cache_store, "get_validation_cache"):
+    def _load_saved(self, cache_key: str) -> _SavedRun | None:
+        if self._cache_store is None:
             return None
         try:
-            row = self._cache_store.get_validation_cache(cache_key)
+            payload = self._cache_store.get_validation_cache(cache_key)
+            return self._decode_saved(payload) if payload else None
         except Exception as exc:
             logger.warning("Validation cache read failed: %s", exc)
             return None
-        if not row:
-            return None
-        stored_at, payload = row
-        if (time.time() - stored_at) >= _RESULT_CACHE_TTL_SECONDS:
-            return None
-        return self._decode_cached_payload(payload)
+
+    @staticmethod
+    def _decode_saved(payload: str) -> _SavedRun:
+        data = json.loads(payload)
+        return _SavedRun(
+            report=_validation_report_from_dict(data["report"]),
+            source_shas={str(path): str(sha) for path, sha in data["source_blobs"]},
+            unfinished=[str(part) for part in data["unfinished"]],
+            rules=str(data["rules"]),
+            settings_rules=str(data["settings_rules"]),
+            settings_files=str(data["settings_files"]),
+            anchors={str(spec): str(head) for spec, head in data["anchors"].items()},
+            meta=str(data["meta"]),
+        )
 
     def _latest_validation_baseline(
         self, scope_key: str, current_head: str
     ) -> tuple[str, ValidationReport, dict[str, str]] | None:
-        """Return `(prior_head, report, file_map)` for the latest cached prior HEAD in this scope."""
-        if self._cache_store is None or not hasattr(self._cache_store, "get_latest_validation_cache"):
+        """`(commit, report, file map)` of the last result for an earlier commit, as a starting point."""
+        if self._cache_store is None:
             return None
         try:
-            row = self._cache_store.get_latest_validation_cache(
-                scope_key,
-                exclude_head_sha=current_head.lower(),
-                min_stored_at=int(time.time() - _RESULT_CACHE_BASELINE_TTL_SECONDS),
-            )
+            row = self._cache_store.get_latest_validation_cache(scope_key, exclude_head_sha=current_head)
+            if not row:
+                return None
+            saved = self._decode_saved(row[1])
+            return row[0], saved.report, saved.source_shas
         except Exception as exc:
             logger.warning("Validation baseline read failed: %s", exc)
             return None
-        if not row:
-            return None
-        prior_head, _stored_at, payload = row
-        decoded = self._decode_cached_payload(payload)
-        if decoded is None:
-            return None
-        return prior_head, decoded[0], decoded[1]
 
     @staticmethod
     def _changed_source_paths(source_blobs: list[tuple[str, str, int]], previous_shas: dict[str, str]) -> list[str]:
-        """Existing source paths whose Git blob SHA differs from the prior HEAD snapshot."""
+        """Existing source paths whose Git blob SHA differs from the earlier result."""
         return sorted(
             path for path, sha, _size in source_blobs
             if not sha or previous_shas.get(path) != sha
         )
 
-    def _remember_validation(
+    def _store_run(
         self,
-        cache_key: str,
-        scope_key: str,
+        run: _Run,
+        report: ValidationReport,
+        source_blobs: list[tuple[str, str, int]],
+        settings_files: str,
+        unfinished: list[str],
         *,
         host: str,
         repo: str,
-        branch: str,
-        head_sha: str,
-        report: ValidationReport,
-        source_blobs: list[tuple[str, str, int]],
     ) -> None:
-        """Persist one successful report and its source blob map in the bounded SQLite cache."""
-        if report.error or self._cache_store is None or not hasattr(self._cache_store, "put_validation_cache"):
+        """Store the result. An unfinished one is kept too, but only so its finished parts can be reused."""
+        if report.error or self._cache_store is None:
             return
         payload = json.dumps(
             {
                 "report": _validation_report_to_dict(report),
-                "source_blobs": [[str(p), str(s), int(sz)] for p, s, sz in source_blobs],
+                "source_blobs": [[path, sha] for path, sha, _size in source_blobs],
+                "unfinished": unfinished,
+                "rules": _RULES,
+                "settings_rules": _SETTINGS_RULES,
+                "settings_files": settings_files,
+                "anchors": run.anchors,
+                "meta": run.meta,
             },
             separators=(",", ":"),
             ensure_ascii=False,
         )
+        if unfinished:
+            logger.info("Unfinished parts for %s@%s: %s", repo, run.head_sha[:12], ", ".join(unfinished))
         try:
             self._cache_store.put_validation_cache(
-                cache_key=cache_key,
-                scope_key=scope_key,
+                cache_key=run.cache_key,
+                scope_key=run.scope_key,
                 host=host.lower(),
                 repo=repo.lower(),
-                branch=branch,
-                head_sha=head_sha.lower(),
+                branch=report.default_branch,
+                head_sha=run.head_sha,
                 payload=payload,
-                stored_at=int(time.time()),
-                ttl_seconds=_RESULT_CACHE_BASELINE_TTL_SECONDS,
                 max_entries=_RESULT_CACHE_MAX_ENTRIES,
             )
         except Exception as exc:
             logger.warning("Validation cache write failed: %s", exc)
 
-    async def _resolve_head_sha(
-        self,
-        client: httpx.AsyncClient,
-        *,
-        host: str,
-        slug: str,
-        branch: str,
-        is_github: bool,
-        is_gitlab: bool = False,
-    ) -> str:
-        """Resolve the current commit SHA for `branch` on GitHub, GitLab, or Forgejo/Gitea.
+    async def _anchor_heads(
+        self, extra_anchors: list[tuple[str, str]] | None, parent: str = ""
+    ) -> dict[str, str]:
+        """Current commit of every repository this one is compared with; "" when it cannot be reached."""
+        specs = dict.fromkeys([*(spec for _, spec in self._anchor_list(extra_anchors)), *([parent] if parent else [])])
+        heads = await asyncio.gather(*(self._anchor_head(spec) for spec in specs))
+        return dict(zip(specs, heads))
 
-        Returns an empty string when the host cannot resolve the ref; callers then skip caching
-        rather than failing the validation run.
-        """
+    async def _anchor_head(self, spec: str) -> str:
+        """Current commit of a comparison repository, or its saved snapshot, or ""."""
         try:
-            if is_github:
-                resp = await client.get(
-                    f"https://api.github.com/repos/{slug}/commits",
-                    params={"sha": branch, "per_page": "1"},
-                )
-            elif is_gitlab:
-                resp = await client.get(
-                    f"https://{host}/api/v4/projects/{quote(slug, safe='')}/repository/commits",
-                    params={"ref_name": branch, "per_page": "1"},
-                )
-            else:
-                resp = await client.get(
-                    f"https://{host}/api/v1/repos/{slug}/commits",
-                    params={"sha": branch, "limit": "1"},
-                )
-            if resp.status_code != 200:
-                return ""
-            data = resp.json()
-            if isinstance(data, list) and data and isinstance(data[0], dict):
-                return str(data[0].get("sha") or data[0].get("id") or "")
-            if isinstance(data, dict):
-                return str(data.get("sha") or data.get("id") or "")
-        except Exception as exc:
-            logger.debug("HEAD lookup failed for %s/%s@%s: %s", host, slug, branch, exc)
-        return ""
+            head = await find_commit(_git_source(spec)[0])
+            if head:
+                return head
+        except GitError as exc:
+            logger.debug("Commit lookup failed for %s: %s", spec, exc)
+        snapshot = self._snapshot(spec)
+        return f"snapshot:{snapshot.commit}" if snapshot is not None else ""
 
-    async def _list_historical_anchor_refs(
-        self, client: httpx.AsyncClient, ref_host: str, ref_slug: str, current_ref: str
-    ) -> list[tuple[str, str]]:
-        """Return up to 3 older release tags or commit checkpoints for version-drift matching (6h TTL)."""
-        key = (ref_host.lower(), ref_slug.lower())
-        now = time.monotonic()
-        cached = self._snap_refs_cache.get(key)
-        if cached and (now - cached[0]) < _REF_CACHE_TTL_SECONDS:
-            return cached[1]
+    async def _load_anchor(self, spec: str, head: str) -> _Anchor | None:
+        """The version `head` of a comparison repository, downloaded only when it changed."""
+        key = spec.lower()
+        versions = self._anchor_versions.get(key, {})
+        current = versions.get("")
+        if not head or (current and current.commit == head.removeprefix("snapshot:")):
+            return current
+        url, slug = _git_source(spec)
+        if head.startswith("snapshot:"):
+            # The live repository is gone or blocked: compare with our saved fingerprints instead.
+            snapshot = self._snapshot(spec)
+            assert snapshot is not None  # `head` came from it
+            anchor = _Anchor(snapshot, slug, snapshot.commit, snapshot.shas, self._path_map(snapshot.paths))
+        else:
+            repo = GitRepo(url)
+            try:
+                anchor = await self._read_anchor(repo, slug, await repo.fetch(head))
+            except GitError as exc:
+                logger.warning("Comparison repository %s could not be read: %s", spec, exc)
+                repo.close()
+                return current
+        # The replaced copy is not closed here: another check may still read it. It is deleted with its
+        # last user, because `TemporaryDirectory` cleans up when it is garbage collected.
+        self._anchor_versions[key] = {"": anchor}
+        self._anchor_older.pop(key, None)
+        return anchor
 
-        snaps: list[tuple[str, str]] = []
+    @staticmethod
+    def _path_map(paths: Iterable[str]) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for path in paths:
+            found.setdefault(_normalize_path(path), path)
+        return found
+
+    async def _read_anchor(self, repo: GitRepo, slug: str, commit: str) -> _Anchor:
+        files = await repo.files(commit)
+        return _Anchor(repo, slug, commit, {f.sha for f in files}, self._path_map(f.path for f in files))
+
+    async def _older_anchors(self, spec: str, current: _Anchor) -> list[_Anchor]:
+        """Up to 3 earlier versions, for repositories that were copied from one of them."""
+        if not isinstance(current.source, GitRepo):
+            return []  # a snapshot has no older releases
+        key = spec.lower()
+        versions = self._anchor_versions.setdefault(key, {"": current})
+        found: list[_Anchor] = []
         try:
-            if ref_host.startswith("radicle://"):
-                seed = ref_host[len("radicle://"):]
-                r = await client.get(
-                    f"https://{seed}/api/v1/repos/{ref_slug}/commits",
-                    params={"perPage": "30"},
-                    headers={"Accept": "application/json"},
-                )
-                if r.status_code == 200 and isinstance(r.json(), list):
-                    commits = [c for c in r.json() if isinstance(c, dict) and c.get("id") and c["id"] != current_ref]
-                    # Prefer commits whose summary looks like a version/release (`0.x`, `v0.x`, `release`)
-                    rel_re = re.compile(r"\b(?:v?\d+\.\d+(?:\.\d+)?|release)\b", re.IGNORECASE)
-                    rel_picks = [
-                        (f"@{c['id'][:7]}", str(c["id"]))
-                        for c in commits
-                        if rel_re.search(str(c.get("summary") or ""))
-                    ]
-                    if rel_picks:
-                        snaps = rel_picks[:3]
-                    else:
-                        for idx in (4, 12, 24):
-                            if idx < len(commits):
-                                cid = str(commits[idx]["id"])
-                                snaps.append((f"@{cid[:7]}", cid))
-            elif ref_host == "github.com":
-                gh_h = {"Accept": "application/vnd.github+json", "User-Agent": "axion-fluxer-bot-validator/1.0"}
-                tr = await client.get(f"https://api.github.com/repos/{ref_slug}/tags", params={"per_page": "8"}, headers=gh_h)
-                if tr.status_code == 200 and isinstance(tr.json(), list) and tr.json():
-                    for t in tr.json()[:4]:
-                        name = str(t.get("name") or "")
-                        if name and name != current_ref:
-                            snaps.append((name, name))
-                    snaps = snaps[:3]
-                else:
-                    cr = await client.get(f"https://api.github.com/repos/{ref_slug}/commits", params={"per_page": "40"}, headers=gh_h)
-                    if cr.status_code == 200 and isinstance(cr.json(), list):
-                        commits = cr.json()
-                        for idx in (10, 22, 35):
-                            if idx < len(commits) and isinstance(commits[idx], dict) and commits[idx].get("sha"):
-                                sha = str(commits[idx]["sha"])
-                                snaps.append((f"@{sha[:7]}", sha))
-            elif _is_gitlab_host(ref_host):
-                enc = quote(ref_slug, safe="")
-                tr = await client.get(f"https://{ref_host}/api/v4/projects/{enc}/repository/tags", params={"per_page": "6"}, headers={"Accept": "application/json"})
-                if tr.status_code == 200 and isinstance(tr.json(), list) and tr.json():
-                    for t in tr.json()[:3]:
-                        name = str(t.get("name") or "")
-                        if name and name != current_ref:
-                            snaps.append((name, name))
-            else:
-                # Forgejo / Gitea
-                tr = await client.get(f"https://{ref_host}/api/v1/repos/{ref_slug}/tags", params={"limit": "6"}, headers={"Accept": "application/json"})
-                if tr.status_code == 200 and isinstance(tr.json(), list) and tr.json():
-                    for t in tr.json()[:3]:
-                        name = str(t.get("name") or "")
-                        if name and name != current_ref:
-                            snaps.append((name, name))
-        except Exception as exc:
-            logger.debug("Snapshot ref lookup failed for %s/%s: %s", ref_host, ref_slug, exc)
-
-        self._snap_refs_cache[key] = (now, snaps)
-        return snaps
-
-    async def _fetch_single_anchor_tree(
-        self, client: httpx.AsyncClient, ref_spec: str, *, ref_override: str = ""
-    ) -> tuple[str, str, str, set[str], dict[str, str]] | None:
-        """Fetch `(ref_host, ref_slug, ref_branch, shas, norm_map)` for GitHub, Forgejo, GitLab, or Radicle."""
-        # 1. Radicle (`radicle://<seed>/rad:<rid>`)
-        rad_m = _RADICLE_SPEC_RE.match(ref_spec) or _RADICLE_APP_RE.match(ref_spec) or _RADICLE_SEED_RE.match(ref_spec)
-        if rad_m:
-            seed = rad_m.group(1).lower()
-            rid = rad_m.group(2)
-            head_oid = ref_override
-            if not head_oid:
-                meta_r = await client.get(f"https://{seed}/api/v1/repos/{rid}", headers={"Accept": "application/json"})
-                if meta_r.status_code != 200:
-                    return None
-                meta = meta_r.json()
-                proj = (meta.get("payloads") or {}).get("xyz.radicle.project") or {}
-                head_oid = str((proj.get("meta") or {}).get("head") or "")
-            if not head_oid:
-                return None
-            shas: set[str] = set()
-            norm_map: dict[str, str] = {}
-            sem = asyncio.Semaphore(24)
-            queue: list[str] = [""]
-            visited = 0
-            skip_dirs = frozenset({".git", "node_modules", "target", ".venv", "venv"})
-
-            def _prio(p: str) -> tuple[int, int, str]:
-                lo = p.lower()
-                if lo in ("crates", "apps", "src", "mods") or lo.startswith(("crates/", "apps/", "src/", "mods/")):
-                    return (0, lo.count("/"), lo)
-                return (1, lo.count("/"), lo)
-
-            async def _dir(d: str) -> list[dict[str, Any]]:
-                u = f"https://{seed}/api/v1/repos/{rid}/tree/{head_oid}/{d}" if d else f"https://{seed}/api/v1/repos/{rid}/tree/{head_oid}/"
-                async with sem:
-                    try:
-                        r = await client.get(u, headers={"Accept": "application/json"})
-                        if r.status_code == 200:
-                            e = r.json().get("entries")
-                            return e if isinstance(e, list) else []
-                    except Exception:
-                        pass
-                return []
-
-            while queue and visited < _RADICLE_MAX_TREE_DIRS:
-                queue.sort(key=_prio)
-                batch = queue[: min(24, _RADICLE_MAX_TREE_DIRS - visited)]
-                queue = queue[len(batch):]
-                visited += len(batch)
-                for entries in await asyncio.gather(*(_dir(d) for d in batch)):
-                    for item in entries:
-                        if not isinstance(item, dict) or not item.get("path"):
-                            continue
-                        p = str(item["path"])
-                        if item.get("kind") == "tree":
-                            if p.rsplit("/", 1)[-1].lower() not in skip_dirs:
-                                queue.append(p)
-                        elif item.get("kind") == "blob":
-                            if item.get("oid"):
-                                shas.add(str(item["oid"]))
-                            norm_map.setdefault(_normalize_path(p), p)
-            return (f"radicle://{seed}", rid, head_oid, shas, norm_map) if (shas or norm_map) else None
-
-        # 2. GitLab (`https://gitlab.com/...`)
-        gl_m = _GITLAB_URL_RE.match(ref_spec)
-        if gl_m and (_is_gitlab_host(gl_m.group(1)) or gl_m.group(2).count("/") >= 2):
-            host = gl_m.group(1).lower()
-            slug = gl_m.group(2).rstrip("/")
-            enc = quote(slug, safe="")
-            branch = ref_override
-            if not branch:
-                mr = await client.get(f"https://{host}/api/v4/projects/{enc}", headers={"Accept": "application/json"})
-                if mr.status_code != 200:
-                    return None
-                branch = str(mr.json().get("default_branch") or "main")
-            shas, norm_map = set(), {}
-            for page in range(1, 8):
-                tr = await client.get(
-                    f"https://{host}/api/v4/projects/{enc}/repository/tree",
-                    params={"ref": branch, "recursive": "true", "per_page": "100", "page": str(page)},
-                    headers={"Accept": "application/json"},
-                )
-                if tr.status_code != 200:
-                    break
-                items = tr.json()
-                if not isinstance(items, list) or not items:
-                    break
-                for item in items:
-                    if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
-                        p = str(item["path"])
-                        if item.get("id"):
-                            shas.add(str(item["id"]))
-                        norm_map.setdefault(_normalize_path(p), p)
-                if len(items) < 100:
-                    break
-            return (host, slug, branch, shas, norm_map) if (shas or norm_map) else None
-
-        # 3. Forgejo / Gitea (`https://<host>/<owner>/<repo>`)
-        custom_m = _CUSTOM_HOST_RE.match(ref_spec)
-        if custom_m and custom_m.group(1).lower() != "github.com":
-            host = custom_m.group(1).lower()
-            slug = custom_m.group(2).rstrip("/")
-            branch = ref_override
-            if not branch:
-                mr = await client.get(f"https://{host}/api/v1/repos/{slug}", headers={"Accept": "application/json"})
-                if mr.status_code != 200:
-                    return None
-                branch = str(mr.json().get("default_branch") or "main")
-            shas, norm_map = set(), {}
-            for page in range(1, _FORGEJO_MAX_TREE_PAGES + 1):
-                params: dict[str, str] = {"recursive": "1"}
-                if page > 1:
-                    params["page"] = str(page)
-                tr = await client.get(
-                    f"https://{host}/api/v1/repos/{slug}/git/trees/{branch}",
-                    params=params,
-                    headers={"Accept": "application/json"},
-                )
-                if tr.status_code != 200:
-                    break
-                data = tr.json()
-                items = data.get("tree") or []
-                if not items:
-                    break
-                for item in items:
-                    if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
-                        p = str(item["path"])
-                        if item.get("sha"):
-                            shas.add(str(item["sha"]))
-                        norm_map.setdefault(_normalize_path(p), p)
-                if not data.get("truncated"):
-                    break
-            return (host, slug, branch, shas, norm_map) if (shas or norm_map) else None
-
-        # 4. GitHub (`owner/repo`)
-        target_ref = ref_override or "HEAD"
-        resp = await client.get(
-            f"https://api.github.com/repos/{ref_spec}/git/trees/{target_ref}",
-            params={"recursive": "1"},
-            headers={"Accept": "application/vnd.github+json", "User-Agent": "axion-fluxer-bot-validator/1.0"},
-        )
-        if resp.status_code != 200:
-            return None
-        shas, norm_map = set(), {}
-        for item in (resp.json().get("tree") or []):
-            if isinstance(item, dict) and item.get("type") == "blob":
-                if item.get("sha"):
-                    shas.add(str(item["sha"]))
-                if item.get("path"):
-                    orig = str(item["path"])
-                    norm_map.setdefault(_normalize_path(orig), orig)
-        return ("github.com", ref_spec, target_ref, shas, norm_map) if (shas or norm_map) else None
-
-    async def _get_cached_anchor_tree(
-        self, client: httpx.AsyncClient, ref_spec: str, *, ref_override: str = ""
-    ) -> tuple[str, str, str, set[str], dict[str, str]] | None:
-        key = (ref_spec.lower(), ref_override)
-        now = time.monotonic()
-        cached = self._ref_cache.get(key)
-        if cached and (now - cached[0]) < _REF_CACHE_TTL_SECONDS:
-            return (cached[1], cached[2], cached[3], cached[4], cached[5])
-        try:
-            fetched = await self._fetch_single_anchor_tree(client, ref_spec, ref_override=ref_override)
-            if fetched is not None:
-                self._ref_cache[key] = (now, *fetched)
-                return fetched
-        except Exception as exc:
-            logger.debug("Skipped reference tree %s@%s: %s", ref_spec, ref_override or "HEAD", exc)
-            if cached:
-                return (cached[1], cached[2], cached[3], cached[4], cached[5])
-        # The live repository is gone or blocked: compare with our saved fingerprints instead.
-        # Only for the current version; a snapshot has no older releases.
-        if not ref_override:
-            snapshot = self._snapshot(ref_spec)
-            if snapshot is not None:
-                norm_map: dict[str, str] = {}
-                for path in snapshot.paths:
-                    norm_map.setdefault(_normalize_path(path), path)
-                tree = (anchor_snapshot.SNAPSHOT_HOST, ref_spec, snapshot.commit, snapshot.shas, norm_map)
-                self._ref_cache[key] = (now, *tree)
-                return tree
-        return None
+            if key not in self._anchor_older:
+                self._anchor_older[key] = await current.source.older_versions(current.commit)
+            for ref in self._anchor_older[key]:
+                if ref not in versions:
+                    versions[ref] = await self._read_anchor(current.source, current.slug, await current.source.fetch(ref))
+                found.append(versions[ref])
+        except GitError as exc:
+            logger.warning("Older versions of %s could not be read: %s", spec, exc)
+        return found
 
     def _snapshot(self, slug: str) -> anchor_snapshot.AnchorSnapshot | None:
         """Load a saved anchor once and keep it for the life of the process."""
@@ -2368,37 +2264,41 @@ class PublicRepoValidator:
             self._snapshots[key] = anchor_snapshot.load(slug)
         return self._snapshots[key]
 
-    async def _get_reference_trees(
-        self,
-        client: httpx.AsyncClient,
-        extra_anchors: list[tuple[str, str]] | None = None,
-    ) -> dict[str, tuple[str, str, str, set[str], dict[str, str]]]:
-        """Fetch and cache Git blob SHAs + normalized-path maps for built-in + custom anchor repos (6h TTL)."""
-        anchors: list[tuple[str, str]] = list(REFERENCE_REPOS)
-        seen_labels = {lbl.lower() for lbl, _ in anchors}
-        for label, slug in (extra_anchors or []):
-            if label.lower() not in seen_labels:
-                anchors.append((label, slug))
-                seen_labels.add(label.lower())
+    @staticmethod
+    def _anchor_list(extra_anchors: list[tuple[str, str]] | None) -> list[tuple[str, str]]:
+        """Built-in and custom comparison repositories, one per label."""
+        anchors: dict[str, tuple[str, str]] = {}
+        for label, spec in [*REFERENCE_REPOS, *(extra_anchors or [])]:
+            anchors.setdefault(label.lower(), (label, spec))
+        return list(anchors.values())
 
-        result: dict[str, tuple[str, str, str, set[str], dict[str, str]]] = {}
-        for label, ref_spec in anchors:
-            fetched = await self._get_cached_anchor_tree(client, ref_spec)
-            if fetched is not None:
-                result[label] = fetched
+    async def _load_anchors(
+        self, run: _Run, extra_anchors: list[tuple[str, str]] | None, parent_spec: str
+    ) -> dict[str, tuple[str, _Anchor]]:
+        """`label -> (spec, current version)` of everything this repository is compared with."""
+        wanted = self._anchor_list(extra_anchors)
+        if parent_spec and parent_spec.lower() not in {spec.lower() for _, spec in wanted}:
+            wanted.append((f"Upstream ({_git_source(parent_spec)[1]})", parent_spec))
+        result: dict[str, tuple[str, _Anchor]] = {}
+        for label, spec in wanted:
+            head = run.anchors.get(spec, "")
+            anchor = await self._load_anchor(spec, head)
+            if anchor is not None:
+                result[label] = (spec, anchor)
+            # Record only what was really compared, so a missed anchor is caught up next time.
+            if anchor is None or anchor.commit != head.removeprefix("snapshot:"):
+                run.anchors[spec] = ""
         return result
 
     async def _compute_line_verified_overlap(
         self,
-        client: httpx.AsyncClient,
-        target_host: str,
+        target: GitRepo,
         target_slug: str,
-        target_branch: str,
         source_blobs: list[tuple[str, str, int]],
-        ref_trees: dict[str, tuple[str, str, str, set[str], dict[str, str]]],
+        anchors: dict[str, tuple[str, _Anchor]],
         *,
         min_pct: float = 5.0,
-        target_raw_url_fn: Callable[[str], str] | None = None,
+        problems: set[str] | None = None,
     ) -> tuple[list[tuple[str, str, int, int, float]], float | None]:
         """Compute per-anchor line-verified shared LOC% and deduplicated novel code %.
 
@@ -2415,27 +2315,16 @@ class PublicRepoValidator:
         total_files = len(src_blobs)
         total_bytes = sum(sz for _, _, sz in src_blobs)
         target_lower = target_slug.lower()
-        target_is_gh = target_host == "github.com"
 
-        async def _fetch_raw(host: str, slug: str, branch: str, path: str, *, is_target: bool = False) -> str:
-            if is_target and target_raw_url_fn is not None:
-                url = target_raw_url_fn(path)
-            elif host.startswith("radicle://"):
-                seed = host[len("radicle://"):]
-                url = f"https://{seed}/raw/{slug}/{branch}/{path}"
-            elif host == "github.com":
-                url = f"https://raw.githubusercontent.com/{slug}/{branch}/{path}"
-            elif _is_gitlab_host(host):
-                url = f"https://{host}/api/v4/projects/{quote(slug, safe='')}/repository/files/{quote(path, safe='')}/raw?ref={quote(branch, safe='')}"
-            else:
-                url = f"https://{host}/{slug}/raw/branch/{branch}/{path}"
+        async def _text(repo: GitRepo, name: str) -> str:
             try:
-                r = await client.get(url)
-                if r.status_code == 200:
-                    return r.text[:1_048_576]
-            except Exception:
-                pass
-            return ""
+                return await repo.text(name, 1_048_576)
+            except GitError as exc:
+                logger.warning("Comparison could not read %s: %s", name, exc)
+                # An unread file counts as not shared, so the figure must not be kept as final.
+                if problems is not None:
+                    problems.add("code comparison")
+                return ""
 
         # Generic basenames that should NOT be used for moved-file basename fallback
         generic_names = frozenset({
@@ -2457,37 +2346,24 @@ class PublicRepoValidator:
 
         # Cache fetched target files across multiple reference comparisons
         target_text_cache: dict[str, str] = {}
+        target_shas = {path: sha for path, sha, _ in src_blobs}
         # Deduplicated per-file max shared ratio across all anchors (for Est. Novel Code %)
         best_file_shared: dict[str, float] = {}
         matches: list[tuple[str, str, int, int, float]] = []
 
-        for label, (ref_host, ref_slug, ref_branch, ref_shas, ref_norm_map) in ref_trees.items():
-            if ref_slug.lower() == target_lower:
+        for label, (spec, anchor) in anchors.items():
+            if anchor.slug.lower() == target_lower:
                 continue
 
             # Version-drift check: if target has substantial path overlap with this anchor but
-            # <80% exact SHA matches against HEAD, check up to 3 cached older snapshots and lock
-            # onto whichever snapshot has the highest exact Git blob-SHA match count.
-            head_exact = sum(1 for _, sha, _ in src_blobs if sha and sha in ref_shas)
-            head_path = sum(1 for p, sha, _ in src_blobs if not (sha and sha in ref_shas) and _normalize_path(p) in ref_norm_map)
-            display_label = label
-            if ref_host != anchor_snapshot.SNAPSHOT_HOST and (head_exact + head_path) >= 20 and head_exact < 0.80 * (head_exact + head_path):
-                ref_spec = (
-                    f"{ref_host}/{ref_slug}"
-                    if ref_host.startswith("radicle://")
-                    else (ref_slug if ref_host == "github.com" else f"https://{ref_host}/{ref_slug}")
-                )
-                hist_refs = await self._list_historical_anchor_refs(client, ref_host, ref_slug, ref_branch)
-                best_exact = head_exact
-                for snap_tag, snap_oid in hist_refs:
-                    cand = await self._get_cached_anchor_tree(client, ref_spec, ref_override=snap_oid)
-                    if cand is None:
-                        continue
-                    c_exact = sum(1 for _, sha, _ in src_blobs if sha and sha in cand[3])
-                    if c_exact > best_exact:
-                        best_exact = c_exact
-                        ref_host, ref_slug, ref_branch, ref_shas, ref_norm_map = cand
-                        display_label = f"{label} ({snap_tag})"
+            # <80% exact SHA matches against its current version, look at up to 3 older versions and
+            # use whichever has the most exact Git blob-SHA matches.
+            head_exact = sum(1 for _, sha, _ in src_blobs if sha in anchor.shas)
+            head_path = sum(1 for p, sha, _ in src_blobs if sha not in anchor.shas and _normalize_path(p) in anchor.paths)
+            if (head_exact + head_path) >= 20 and head_exact < 0.80 * (head_exact + head_path):
+                candidates = [anchor, *await self._older_anchors(spec, anchor)]
+                anchor = max(candidates, key=lambda a: sum(1 for _, sha, _ in src_blobs if sha in a.shas))
+            ref_slug, ref_shas, ref_norm_map = anchor.slug, anchor.shas, anchor.paths
 
             uniq_base = _unique_basenames(ref_norm_map)
             exact_bytes = 0
@@ -2495,7 +2371,7 @@ class PublicRepoValidator:
             modified: list[tuple[str, str, int]] = []  # (target_path, ref_path, size)
 
             for path, sha, sz in src_blobs:
-                if sha and sha in ref_shas:
+                if sha in ref_shas:
                     exact_bytes += sz
                     exact_files += 1
                     best_file_shared[path] = 1.0
@@ -2516,22 +2392,19 @@ class PublicRepoValidator:
             if sampled:
                 diff_sem = asyncio.Semaphore(12)
 
-                async def _pair_ratio(t_path: str, r_path: str, sz: int) -> tuple[str, float, int]:
-                    async with diff_sem:
+                async def _pair_ratio(
+                    t_path: str, r_path: str, sz: int, anchor: _Anchor = anchor, gate: asyncio.Semaphore = diff_sem
+                ) -> tuple[str, float, int]:
+                    async with gate:
                         if t_path not in target_text_cache:
-                            target_text_cache[t_path] = await _fetch_raw(
-                                target_host, target_slug, target_branch, t_path, is_target=True
-                            )
+                            target_text_cache[t_path] = await _text(target, target_shas[t_path])
                         t_txt = target_text_cache[t_path]
-                        if ref_host == anchor_snapshot.SNAPSHOT_HOST:
-                            snapshot = self._snapshot(ref_slug)
-                            if not t_txt or snapshot is None:
-                                return (t_path, 0.0, sz)
+                        if isinstance(anchor.source, anchor_snapshot.AnchorSnapshot):
                             hashed: Counter[str] = Counter()
                             for line, count in clean_line_counts(t_txt).items():
                                 hashed[anchor_snapshot.line_key(line)] += count
-                            return (t_path, _shared_line_ratio(hashed, snapshot.line_counts(r_path)), sz)
-                        r_txt = await _fetch_raw(ref_host, ref_slug, ref_branch, r_path)
+                            return (t_path, _shared_line_ratio(hashed, anchor.source.line_counts(r_path)), sz)
+                        r_txt = await _text(anchor.source, f"{anchor.commit}:{r_path}")
                     if not t_txt or not r_txt:
                         return (t_path, 0.0, sz)
                     return (t_path, line_overlap_ratio(t_txt, r_txt), sz)
@@ -2687,11 +2560,6 @@ class PublicRepoValidator:
             if is_github
             else f"https://{host}/api/v1/repos/{slug}"
         )
-        cache_key: str | None = None
-        scope_key: str | None = None
-        head_sha = ""
-        baseline: tuple[str, ValidationReport, dict[str, str]] | None = None
-        changed_paths: list[str] = []
         async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
             meta_resp = await client.get(api_repo_url)
             # Transparent fallback for self-hosted GitLab instances on arbitrary domains
@@ -2716,11 +2584,13 @@ class PublicRepoValidator:
                     host=host,
                     error="Repository not found or is private (only public repositories can be validated).",
                 )
-            if meta_resp.status_code == 403:
-                return ValidationReport(
-                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
-                    host=host,
-                    error=f"{host} public API rate limit reached; try again shortly.",
+            # The API limits requests; git does not. Only the description and fork parent are then missing.
+            if meta_resp.status_code in (403, 429):
+                return await self._check_repository(
+                    host=host, repo=slug, git_url=f"https://{host}/{slug}.git", branch=requested_branch,
+                    branch_requested=bool(requested_branch), license_spdx="NONE", description="", parent_spec="",
+                    details_known=False, deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
+                    allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
                 )
             if meta_resp.status_code >= 400:
                 return ValidationReport(
@@ -2737,7 +2607,6 @@ class PublicRepoValidator:
                     error="Private repositories are never audited.",
                 )
 
-            default_branch = requested_branch or str(meta.get("default_branch") or "main")
             lic = meta.get("license")
             if isinstance(lic, dict):
                 license_spdx = str(lic.get("spdx_id") or lic.get("key") or "NONE")
@@ -2745,247 +2614,138 @@ class PublicRepoValidator:
                 license_spdx = lic.strip()
             else:
                 license_spdx = "NONE"
+            parent = meta.get("parent") if isinstance(meta.get("parent"), dict) else {}
+            parent_slug = str(parent.get("full_name") or "").strip()
 
-            head_sha = await self._resolve_head_sha(
-                client, host=host, slug=slug, branch=default_branch, is_github=is_github
-            )
-            if head_sha:
-                cache_key, scope_key = self._result_cache_ids(
-                    host=host,
-                    repo=slug,
-                    branch=default_branch,
-                    head_sha=head_sha,
-                    deep=deep,
-                    deepseek=deepseek,
-                    extra_anchors=extra_anchors,
-                    mode=mode,
-                    allow_mod_scans=allow_mod_scans,
-                    dev_mode=dev_mode,
-                )
-                cached = self._cached_validation(cache_key)
-                if cached is not None:
-                    logger.info("Validation cache hit for %s@%s (%s)", slug, default_branch, head_sha[:12])
-                    return cached[0]
-
-            async def _fetch_tree(branch_name: str) -> tuple[list[str], set[str], list[tuple[str, str, int]]]:
-                t_url = (
-                    f"https://api.github.com/repos/{slug}/git/trees/{branch_name}"
-                    if is_github
-                    else f"https://{host}/api/v1/repos/{slug}/git/trees/{branch_name}"
-                )
-                t_paths: list[str] = []
-                t_shas: set[str] = set()
-                t_src: list[tuple[str, str, int]] = []
-                max_pages = 1 if is_github else _FORGEJO_MAX_TREE_PAGES
-                for page in range(1, max_pages + 1):
-                    params: dict[str, str] = {"recursive": "1"}
-                    if not is_github and page > 1:
-                        params["page"] = str(page)
-                    t_resp = await client.get(t_url, params=params)
-                    if t_resp.status_code != 200:
-                        break
-                    data = t_resp.json()
-                    items = data.get("tree") or []
-                    if not items:
-                        break
-                    for item in items:
-                        if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
-                            p = str(item["path"])
-                            s = str(item.get("sha") or "")
-                            sz = int(item.get("size") or 0)
-                            t_paths.append(p)
-                            if s:
-                                t_shas.add(s)
-                            if _is_source_file(p):
-                                t_src.append((p, s, sz))
-                    if is_github or not data.get("truncated"):
-                        break
-                return t_paths, t_shas, t_src
-
-            tree_paths, tree_shas, source_blobs = await _fetch_tree(default_branch)
-
-            # Auto-fallback: if the default branch is just a landing page (0 source files)
-            # and no explicit branch was requested, check other branches for the real source code.
-            if not source_blobs and not requested_branch:
-                branches_url = (
-                    f"https://api.github.com/repos/{slug}/branches"
-                    if is_github
-                    else f"https://{host}/api/v1/repos/{slug}/branches"
-                )
-                try:
-                    bresp = await client.get(branches_url, params={"per_page": "10"})
-                    if bresp.status_code == 200 and isinstance(bresp.json(), list):
-                        alt_names = [
-                            str(b["name"])
-                            for b in bresp.json()
-                            if isinstance(b, dict) and b.get("name") and str(b["name"]) != default_branch
-                        ]
-                        best_branch = default_branch
-                        best_tuple = (tree_paths, tree_shas, source_blobs)
-                        for bname in alt_names[:5]:
-                            cand = await _fetch_tree(bname)
-                            if len(cand[2]) > len(best_tuple[2]):
-                                best_branch = bname
-                                best_tuple = cand
-                        if best_branch != default_branch:
-                            default_branch = best_branch
-                            tree_paths, tree_shas, source_blobs = best_tuple
-                            head_sha = await self._resolve_head_sha(
-                                client, host=host, slug=slug, branch=default_branch, is_github=is_github
-                            )
-                            if head_sha:
-                                cache_key, scope_key = self._result_cache_ids(
-                                    host=host,
-                                    repo=slug,
-                                    branch=default_branch,
-                                    head_sha=head_sha,
-                                    deep=deep,
-                                    deepseek=deepseek,
-                                    extra_anchors=extra_anchors,
-                                    mode=mode,
-                                    allow_mod_scans=allow_mod_scans,
-                                    dev_mode=dev_mode,
-                                )
-                                cached = self._cached_validation(cache_key)
-                                if cached is not None:
-                                    logger.info("Validation cache hit for %s@%s (%s)", slug, default_branch, head_sha[:12])
-                                    return cached[0]
-                            else:
-                                cache_key = None
-                                scope_key = None
-                except Exception as exc:
-                    logger.debug("Branch fallback check failed for %s: %s", slug, exc)
-
-            if cache_key is not None and scope_key is not None and head_sha:
-                baseline = self._latest_validation_baseline(scope_key, head_sha)
-                if baseline is not None:
-                    changed_paths = self._changed_source_paths(source_blobs, baseline[2])
-                    logger.info(
-                        "Using prior validation for %s@%s as baseline for %s (%d changed source paths)",
-                        slug, baseline[0][:12], head_sha[:12], len(changed_paths),
-                    )
-
-            file_contents: dict[str, str] = {}
-            fetch_sem = asyncio.Semaphore(8)
-
-            async def _grab_file(path: str) -> None:
-                raw_url = (
-                    f"https://raw.githubusercontent.com/{slug}/{default_branch}/{path}"
-                    if is_github
-                    else f"https://{host}/{slug}/raw/branch/{default_branch}/{path}"
-                )
-                async with fetch_sem:
-                    try:
-                        fresp = await client.get(raw_url)
-                        if fresp.status_code == 200:
-                            file_contents[path] = fresp.text[:_MAX_FILE_BYTES]
-                    except Exception as exc:
-                        logger.debug("Skipped fetching %s: %s", raw_url, exc)
-
-            await asyncio.gather(*(_grab_file(p) for p in _select_files_to_fetch(tree_paths, deep=deep)))
-
-            is_mod = (mode == "mod") or (mode == "auto" and _is_mod_repo(tree_paths, file_contents, repo=slug))
-            if is_mod and not allow_mod_scans:
-                return ValidationReport(
-                    repo=slug,
-                    default_branch=default_branch,
-                    license_spdx=license_spdx,
-                    files_scanned=len(file_contents),
-                    tree_entries=len(tree_paths),
-                    host=host,
-                    is_mod=True,
-                    error=(
-                        "Mod/plugin scans are disabled in this server. Axion Validator only audits full compatibility "
-                        "runners here (pass `--runner` to override if this repository is a full runner)."
-                    ),
-                )
-            overlap_matches: list[tuple[str, str, int, int, float]] = []
-            novel_code_pct: float | None = None
-            if not is_mod:
-                ref_trees = dict(await self._get_reference_trees(client, extra_anchors=extra_anchors))
-
-                # If this repo is an advertised fork, also compare against its upstream parent tree.
-                parent_info = meta.get("parent") if isinstance(meta.get("parent"), dict) else None
-                parent_slug = str(parent_info.get("full_name") or "").strip() if parent_info else ""
-                if parent_slug and parent_slug.lower() not in {s.lower() for _, s, _, _, _ in ref_trees.values()}:
-                    parent_branch = str(parent_info.get("default_branch") or "HEAD")
-                    parent_tree_url = (
-                        f"https://api.github.com/repos/{parent_slug}/git/trees/{parent_branch}"
-                        if is_github
-                        else f"https://{host}/api/v1/repos/{parent_slug}/git/trees/{parent_branch}"
-                    )
-                    try:
-                        presp = await client.get(parent_tree_url, params={"recursive": "1"})
-                        if presp.status_code == 200:
-                            pshas: set[str] = set()
-                            pnorm: dict[str, str] = {}
-                            for item in (presp.json().get("tree") or []):
-                                if isinstance(item, dict) and item.get("type") == "blob":
-                                    if item.get("sha"):
-                                        pshas.add(str(item["sha"]))
-                                    if item.get("path"):
-                                        orig = str(item["path"])
-                                        pnorm.setdefault(_normalize_path(orig), orig)
-                            if pshas or pnorm:
-                                ref_trees[f"Upstream ({parent_slug})"] = (host, parent_slug, parent_branch, pshas, pnorm)
-                    except Exception as exc:
-                        logger.debug("Skipped parent tree %s: %s", parent_slug, exc)
-
-                overlap_matches, novel_code_pct = await self._compute_line_verified_overlap(
-                    client, host, slug, default_branch, source_blobs, ref_trees
-                )
-
-            ref_part = quote(default_branch, safe="/")
-            scan = await name_scan.scan_repository(
-                client,
-                archive_url=(
-                    f"https://codeload.github.com/{slug}/tar.gz/{ref_part}"
-                    if is_github
-                    else f"https://{host}/{slug}/archive/{ref_part}.tar.gz"
-                ),
-                raw_url=lambda path: (
-                    f"https://raw.githubusercontent.com/{slug}/{ref_part}/{quote(path, safe='/')}"
-                    if is_github
-                    else f"https://{host}/{slug}/raw/branch/{ref_part}/{quote(path, safe='/')}"
-                ),
-                tree_paths=tree_paths,
-                text_exts=_CODE_EXTS | _SOURCE_ONLY_EXTS,
-                extra_names=(slug, str(meta.get("description") or "")),
-            )
-
-        if license_spdx == "NONE":
-            license_spdx = _infer_license_from_files(file_contents)
-        report = (
-            scan_mod_tree_and_files(slug, default_branch, license_spdx, tree_paths, file_contents)
-            if is_mod
-            else scan_tree_and_files(slug, default_branch, license_spdx, tree_paths, file_contents)
+        return await self._check_repository(
+            host=host, repo=slug, git_url=f"https://{host}/{slug}.git",
+            branch=requested_branch or str(meta.get("default_branch") or "main"), branch_requested=bool(requested_branch),
+            license_spdx=license_spdx, description=str(meta.get("description") or ""),
+            parent_spec=(parent_slug if is_github else f"https://{host}/{parent_slug}") if parent_slug else "",
+            deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
+            allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
         )
+
+    async def _check_repository(
+        self,
+        *,
+        host: str,
+        repo: str,
+        git_url: str,
+        branch: str,
+        branch_requested: bool,
+        license_spdx: str,
+        description: str,
+        parent_spec: str,
+        deep: bool,
+        deepseek: Any,
+        extra_anchors: list[tuple[str, str]] | None,
+        mode: str,
+        allow_mod_scans: bool,
+        dev_mode: bool,
+        display: str = "",
+        url: str = "",
+        details_known: bool = True,
+    ) -> ValidationReport:
+        """Download one public repository and check it. The same for every host.
+
+        INVARIANT: only public repositories are checked. Callers refuse private ones, and git is given
+        no credentials, so a download that works proves it as well. `details_known` is False when the
+        host's API did not answer.
+        """
+        display = display or repo
+        details = json.dumps([license_spdx, display, description, parent_spec]) if details_known else ""
+
+        def _failed(message: str, **details: Any) -> ValidationReport:
+            return ValidationReport(**{
+                "repo": display, "default_branch": branch, "license_spdx": license_spdx, "files_scanned": 0,
+                "tree_entries": 0, "host": host, "url": url, "error": message, **details,
+            })
+
+        async def _open(branch_name: str, commit: str) -> tuple[_Run, ValidationReport | None]:
+            return await self._open_run(
+                host=host, repo=repo, branch=branch_name, head_sha=commit,
+                meta=details, parent=parent_spec,
+                deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
+                allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
+            )
+
+        def _sources(files: list[RepoFile]) -> list[tuple[str, str, int]]:
+            return [(f.path, f.sha, f.size) for f in files if _is_source_file(f.path)]
+
+        copy: GitRepo | None = None
+        try:
+            branch = branch or await remote_default_branch(git_url)
+            head = await find_commit(git_url, branch)
+            if not head:
+                return _failed(f"Branch, tag or full commit `{branch}` was not found, or the repository is empty.")
+            run, stored = await _open(branch, head)
+            if stored is not None:
+                return stored
+            copy = GitRepo(git_url)
+            files = await copy.files(await copy.fetch(head))
+            source_blobs = _sources(files)
+
+            # A default branch without source code is often just a landing page: look for the real one.
+            if not source_blobs and not branch_requested:
+                names = [name.removeprefix("refs/heads/") for name in await remote_refs(git_url, "refs/heads/*")]
+                best = branch
+                for name in [n for n in names if n != branch][:5]:
+                    other = await copy.files(await copy.fetch(f"refs/heads/{name}"))
+                    if len(_sources(other)) > len(source_blobs):
+                        best, files, source_blobs = name, other, _sources(other)
+                if best != branch:
+                    branch = best
+                    # Read again, so that the files belong to the commit the result is stored under.
+                    head = await copy.fetch(f"refs/heads/{branch}")
+                    files = await copy.files(head)
+                    source_blobs = _sources(files)
+                    run, stored = await _open(branch, head)
+                    if stored is not None:
+                        return stored
+
+            if not details_known:
+                run.problems.add("repository details")
+            tree_paths = [f.path for f in files]
+            shas = {f.path: f.sha for f in files}
+            file_contents = {
+                path: await copy.text(shas[path], _MAX_FILE_BYTES)
+                for path in _select_files_to_fetch(tree_paths, deep=deep)
+            }
+            if license_spdx == "NONE":
+                license_spdx = _infer_license_from_files(file_contents)
+
+            is_mod = (mode == "mod") or (mode == "auto" and _is_mod_repo(tree_paths, file_contents, repo=display))
+            if is_mod and not allow_mod_scans:
+                return _failed(
+                    "Mod/plugin scans are disabled in this server. Axion Validator only audits full compatibility "
+                    "runners here (pass `--runner` to override if this repository is a full runner).",
+                    files_scanned=len(file_contents), tree_entries=len(tree_paths), is_mod=True,
+                )
+            check = scan_mod_tree_and_files if is_mod else scan_tree_and_files
+            report = check(display, branch, license_spdx, tree_paths, file_contents)
+            if not is_mod:
+                anchors = await self._load_anchors(run, extra_anchors, parent_spec)
+                report.overlap_matches, report.novel_code_pct = await self._compute_line_verified_overlap(
+                    copy, repo, source_blobs, anchors, problems=run.problems
+                )
+            scan = await name_scan.scan_repository(copy, files, extra_names=(display, description))
+        except GitError as exc:
+            logger.warning("Reading %s failed: %s", git_url, exc)
+            return _failed(f"The repository could not be downloaded from {host}; try again later.")
+        finally:
+            if copy is not None:
+                copy.close()
+
         report.host = host
+        report.url = url
         report.deep = deep
         report.dev_mode = dev_mode
         report.source_files = len(source_blobs)
-        report.overlap_matches = overlap_matches
-        report.novel_code_pct = novel_code_pct
-        apply_name_scan(report, scan)
-        prior_report = baseline[1] if baseline is not None else None
-        prior_head = baseline[0] if baseline is not None else ""
-        prior_changed = changed_paths if baseline is not None else None
-        await apply_default_settings(
-            report, scan, deepseek,
-            previous_report=prior_report,
-            previous_head=prior_head,
-            changed_paths=prior_changed,
+        return await self._finish_run(
+            run, report, scan, file_contents, deepseek,
+            host=host, repo=repo, tree_paths=tree_paths, source_blobs=source_blobs,
         )
-        await _populate_ai_sections(
-            report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode,
-            previous_report=prior_report, previous_head=prior_head, changed_paths=prior_changed,
-        )
-        if cache_key is not None and scope_key is not None and head_sha:
-            self._remember_validation(
-                cache_key, scope_key, host=host, repo=slug, branch=default_branch,
-                head_sha=head_sha, report=report, source_blobs=source_blobs,
-            )
-        return report
 
     async def _validate_gitlab(
         self,
@@ -3011,11 +2771,6 @@ class PublicRepoValidator:
             "Accept": "application/json",
             "User-Agent": "axion-fluxer-bot-validator/1.0",
         }
-        cache_key: str | None = None
-        scope_key: str | None = None
-        head_sha = ""
-        baseline: tuple[str, ValidationReport, dict[str, str]] | None = None
-        changed_paths: list[str] = []
         async with httpx.AsyncClient(timeout=15.0, headers=headers, follow_redirects=True) as client:
             meta_resp = await client.get(
                 f"https://{host}/api/v4/projects/{encoded_slug}",
@@ -3027,11 +2782,13 @@ class PublicRepoValidator:
                     host=host, url=repo_url,
                     error="Repository not found or is private (only public repositories can be validated).",
                 )
+            # The API limits requests; git does not. Only the description and fork parent are then missing.
             if meta_resp.status_code in (403, 429):
-                return ValidationReport(
-                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
-                    host=host, url=repo_url,
-                    error=f"{host} public API rate limit reached; try again shortly.",
+                return await self._check_repository(
+                    host=host, repo=slug, git_url=f"https://{host}/{slug}.git", url=repo_url, branch=requested_branch,
+                    branch_requested=bool(requested_branch), license_spdx="NONE", description="", parent_spec="",
+                    details_known=False, deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
+                    allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
                 )
             if meta_resp.status_code >= 400:
                 return ValidationReport(
@@ -3061,251 +2818,17 @@ class PublicRepoValidator:
                     error="Private repositories are never audited.",
                 )
 
-            default_branch = requested_branch or str(meta.get("default_branch") or "main")
-            license_spdx = _normalize_gitlab_license(meta.get("license"))
+            forked = meta.get("forked_from_project") if isinstance(meta.get("forked_from_project"), dict) else {}
+            parent_slug = str(forked.get("path_with_namespace") or "").strip()
 
-            head_sha = await self._resolve_head_sha(
-                client, host=host, slug=slug, branch=default_branch, is_github=False, is_gitlab=True
-            )
-            if head_sha:
-                cache_key, scope_key = self._result_cache_ids(
-                    host=host,
-                    repo=slug,
-                    branch=default_branch,
-                    head_sha=head_sha,
-                    deep=deep,
-                    deepseek=deepseek,
-                    extra_anchors=extra_anchors,
-                    mode=mode,
-                    allow_mod_scans=allow_mod_scans,
-                    dev_mode=dev_mode,
-                )
-                cached = self._cached_validation(cache_key)
-                if cached is not None:
-                    logger.info("Validation cache hit for %s@%s (%s)", slug, default_branch, head_sha[:12])
-                    return cached[0]
-
-            async def _fetch_gl_tree(
-                proj_slug: str, branch_name: str
-            ) -> tuple[list[str], set[str], list[tuple[str, str, int]]]:
-                enc = quote(proj_slug, safe="")
-                t_url = f"https://{host}/api/v4/projects/{enc}/repository/tree"
-                t_paths: list[str] = []
-                t_shas: set[str] = set()
-                t_src: list[tuple[str, str, int]] = []
-
-                def _consume(items: Any) -> None:
-                    if not isinstance(items, list):
-                        return
-                    for item in items:
-                        if isinstance(item, dict) and item.get("type") == "blob" and item.get("path"):
-                            p = str(item["path"])
-                            s = str(item.get("id") or "")
-                            t_paths.append(p)
-                            if s:
-                                t_shas.add(s)
-                            if _is_source_file(p):
-                                # GitLab tree API omits byte size; weight uniformly by file.
-                                t_src.append((p, s, 1))
-
-                first = await client.get(
-                    t_url,
-                    params={"ref": branch_name, "recursive": "true", "per_page": "100", "page": "1"},
-                )
-                if first.status_code != 200:
-                    return t_paths, t_shas, t_src
-                _consume(first.json())
-
-                try:
-                    total_pages = int(first.headers.get("x-total-pages") or "1")
-                except ValueError:
-                    total_pages = 1
-                total_pages = min(total_pages, _GITLAB_MAX_TREE_PAGES)
-                if total_pages > 1:
-                    sem = asyncio.Semaphore(8)
-
-                    async def _fetch_page(page_num: int) -> Any:
-                        async with sem:
-                            try:
-                                r = await client.get(
-                                    t_url,
-                                    params={
-                                        "ref": branch_name,
-                                        "recursive": "true",
-                                        "per_page": "100",
-                                        "page": str(page_num),
-                                    },
-                                )
-                                return r.json() if r.status_code == 200 else []
-                            except Exception:
-                                return []
-
-                    rest_pages = await asyncio.gather(*(_fetch_page(p) for p in range(2, total_pages + 1)))
-                    for page_items in rest_pages:
-                        _consume(page_items)
-                return t_paths, t_shas, t_src
-
-            tree_paths, tree_shas, source_blobs = await _fetch_gl_tree(slug, default_branch)
-
-            # Auto-fallback: if the default branch has 0 source files and no explicit branch was
-            # requested, inspect other branches to locate the real source branch.
-            if not source_blobs and not requested_branch:
-                try:
-                    bresp = await client.get(
-                        f"https://{host}/api/v4/projects/{encoded_slug}/repository/branches",
-                        params={"per_page": "10"},
-                    )
-                    if bresp.status_code == 200 and isinstance(bresp.json(), list):
-                        alt_names = [
-                            str(b["name"])
-                            for b in bresp.json()
-                            if isinstance(b, dict) and b.get("name") and str(b["name"]) != default_branch
-                        ]
-                        best_branch = default_branch
-                        best_tuple = (tree_paths, tree_shas, source_blobs)
-                        for bname in alt_names[:5]:
-                            cand = await _fetch_gl_tree(slug, bname)
-                            if len(cand[2]) > len(best_tuple[2]):
-                                best_branch = bname
-                                best_tuple = cand
-                        if best_branch != default_branch:
-                            default_branch = best_branch
-                            tree_paths, tree_shas, source_blobs = best_tuple
-                            head_sha = await self._resolve_head_sha(
-                                client, host=host, slug=slug, branch=default_branch, is_github=False, is_gitlab=True
-                            )
-                            if head_sha:
-                                cache_key, scope_key = self._result_cache_ids(
-                                    host=host,
-                                    repo=slug,
-                                    branch=default_branch,
-                                    head_sha=head_sha,
-                                    deep=deep,
-                                    deepseek=deepseek,
-                                    extra_anchors=extra_anchors,
-                                    mode=mode,
-                                    allow_mod_scans=allow_mod_scans,
-                                    dev_mode=dev_mode,
-                                )
-                                cached = self._cached_validation(cache_key)
-                                if cached is not None:
-                                    logger.info("Validation cache hit for %s@%s (%s)", slug, default_branch, head_sha[:12])
-                                    return cached[0]
-                            else:
-                                cache_key = None
-                                scope_key = None
-                except Exception as exc:
-                    logger.debug("GitLab branch fallback check failed for %s: %s", slug, exc)
-
-            if cache_key is not None and scope_key is not None and head_sha:
-                baseline = self._latest_validation_baseline(scope_key, head_sha)
-                if baseline is not None:
-                    changed_paths = self._changed_source_paths(source_blobs, baseline[2])
-                    logger.info(
-                        "Using prior validation for %s@%s as baseline for %s (%d changed source paths)",
-                        slug, baseline[0][:12], head_sha[:12], len(changed_paths),
-                    )
-
-            def _gitlab_raw_url(path: str) -> str:
-                return f"https://{host}/{slug}/-/raw/{default_branch}/{quote(path, safe='/')}"
-
-            file_contents: dict[str, str] = {}
-            for path in _select_files_to_fetch(tree_paths, deep=deep):
-                raw_url = _gitlab_raw_url(path)
-                try:
-                    fresp = await client.get(raw_url)
-                    if fresp.status_code == 200:
-                        file_contents[path] = fresp.text[:_MAX_FILE_BYTES]
-                except Exception as exc:
-                    logger.debug("Skipped fetching GitLab raw %s: %s", raw_url, exc)
-
-            is_mod = (mode == "mod") or (mode == "auto" and _is_mod_repo(tree_paths, file_contents, repo=slug))
-            if is_mod and not allow_mod_scans:
-                return ValidationReport(
-                    repo=slug,
-                    default_branch=default_branch,
-                    license_spdx=license_spdx,
-                    files_scanned=len(file_contents),
-                    tree_entries=len(tree_paths),
-                    host=host,
-                    url=repo_url,
-                    is_mod=True,
-                    error=(
-                        "Mod/plugin scans are disabled in this server. Axion Validator only audits full compatibility "
-                        "runners here (pass `--runner` to override if this repository is a full runner)."
-                    ),
-                )
-            overlap_matches: list[tuple[str, str, int, int, float]] = []
-            novel_code_pct: float | None = None
-            if not is_mod:
-                ref_trees = dict(await self._get_reference_trees(client, extra_anchors=extra_anchors))
-
-                # If this GitLab project is a fork, also compare against its upstream parent tree.
-                forked = meta.get("forked_from_project") if isinstance(meta.get("forked_from_project"), dict) else None
-                parent_slug = str(forked.get("path_with_namespace") or "").strip() if forked else ""
-                if parent_slug and parent_slug.lower() not in {s.lower() for _, s, _, _, _ in ref_trees.values()}:
-                    parent_branch = str(forked.get("default_branch") or "main")
-                    try:
-                        p_paths, p_shas, _ = await _fetch_gl_tree(parent_slug, parent_branch)
-                        p_norm = {_normalize_path(p): p for p in p_paths}
-                        if p_shas or p_norm:
-                            ref_trees[f"Upstream ({parent_slug})"] = (host, parent_slug, parent_branch, p_shas, p_norm)
-                    except Exception as exc:
-                        logger.debug("Skipped GitLab parent tree %s: %s", parent_slug, exc)
-
-                overlap_matches, novel_code_pct = await self._compute_line_verified_overlap(
-                    client,
-                    host,
-                    slug,
-                    default_branch,
-                    source_blobs,
-                    ref_trees,
-                    target_raw_url_fn=_gitlab_raw_url,
-                )
-
-            scan = await name_scan.scan_repository(
-                client,
-                archive_url=f"https://{host}/{slug}/-/archive/{quote(default_branch, safe='')}/source.tar.gz",
-                raw_url=_gitlab_raw_url,
-                tree_paths=tree_paths,
-                text_exts=_CODE_EXTS | _SOURCE_ONLY_EXTS,
-                extra_names=(slug, str(meta.get("description") or "")),
-            )
-
-        if license_spdx == "NONE":
-            license_spdx = _infer_license_from_files(file_contents)
-        report = (
-            scan_mod_tree_and_files(slug, default_branch, license_spdx, tree_paths, file_contents)
-            if is_mod
-            else scan_tree_and_files(slug, default_branch, license_spdx, tree_paths, file_contents)
+        return await self._check_repository(
+            host=host, repo=slug, url=repo_url, git_url=f"{repo_url}.git",
+            branch=requested_branch or str(meta.get("default_branch") or "main"), branch_requested=bool(requested_branch),
+            license_spdx=_normalize_gitlab_license(meta.get("license")), description=str(meta.get("description") or ""),
+            parent_spec=f"https://{host}/{parent_slug}" if parent_slug else "",
+            deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
+            allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
         )
-        report.host = host
-        report.url = repo_url
-        report.deep = deep
-        report.dev_mode = dev_mode
-        report.source_files = len(source_blobs)
-        report.overlap_matches = overlap_matches
-        report.novel_code_pct = novel_code_pct
-        apply_name_scan(report, scan)
-        prior_report = baseline[1] if baseline is not None else None
-        prior_head = baseline[0] if baseline is not None else ""
-        prior_changed = changed_paths if baseline is not None else None
-        await apply_default_settings(
-            report, scan, deepseek,
-            previous_report=prior_report,
-            previous_head=prior_head,
-            changed_paths=prior_changed,
-        )
-        await _populate_ai_sections(
-            report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode,
-            previous_report=prior_report, previous_head=prior_head, changed_paths=prior_changed,
-        )
-        if cache_key is not None and scope_key is not None and head_sha:
-            self._remember_validation(
-                cache_key, scope_key, host=host, repo=slug, branch=default_branch,
-                head_sha=head_sha, report=report, source_blobs=source_blobs,
-            )
-        return report
 
     async def _validate_radicle(
         self,
@@ -3320,22 +2843,12 @@ class PublicRepoValidator:
         allow_mod_scans: bool = True,
         dev_mode: bool = False,
     ) -> ValidationReport:
-        """Validate a public Radicle repository via `radicle-httpd` public JSON & raw endpoints.
-
-        Uses:
-        - `GET https://{seed_host}/api/v1/repos/{rid}` for project metadata & HEAD OID
-        - `GET https://{seed_host}/api/v1/repos/{rid}/tree/{oid}/{dir}` (BFS, capped at 60 dirs)
-        - `GET https://{seed_host}/raw/{rid}/{oid}/{path}` for sampled source files & line diffing
-        """
+        """Validate a public Radicle repository: details from the seed's JSON API, files through git."""
         explorer_url = f"https://app.radicle.xyz/nodes/{seed_host}/{rid}"
         headers = {
             "Accept": "application/json",
             "User-Agent": "axion-fluxer-bot-validator/1.0",
         }
-        cache_key: str | None = None
-        scope_key: str | None = None
-        baseline: tuple[str, ValidationReport, dict[str, str]] | None = None
-        changed_paths: list[str] = []
         async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
             meta_resp = await client.get(f"https://{seed_host}/api/v1/repos/{rid}")
             if meta_resp.status_code == 404:
@@ -3363,194 +2876,17 @@ class PublicRepoValidator:
             payloads = meta.get("payloads") if isinstance(meta.get("payloads"), dict) else {}
             proj = payloads.get("xyz.radicle.project") if isinstance(payloads.get("xyz.radicle.project"), dict) else {}
             proj_data = proj.get("data") if isinstance(proj.get("data"), dict) else {}
-            proj_meta = proj.get("meta") if isinstance(proj.get("meta"), dict) else {}
 
             repo_name = str(proj_data.get("name") or rid).strip() or rid
             display_repo = f"{repo_name} ({rid})" if repo_name != rid else rid
-            default_branch = requested_ref or str(proj_data.get("defaultBranch") or "main")
 
-            # Resolve commit OID for tree/raw endpoints (supports branch name or 40-char commit SHA)
-            head_oid = str(proj_meta.get("head") or "")
-            if requested_ref:
-                refs_map = (meta.get("refs") or {}).get("refs") or {}
-                if isinstance(refs_map, dict) and f"refs/heads/{requested_ref}" in refs_map:
-                    head_oid = str(refs_map[f"refs/heads/{requested_ref}"])
-                elif re.fullmatch(r"[0-9a-fA-F]{7,40}", requested_ref):
-                    head_oid = requested_ref
-
-            if not head_oid:
-                return ValidationReport(
-                    repo=display_repo, default_branch=default_branch, license_spdx="NONE",
-                    files_scanned=0, tree_entries=0, host=seed_host, url=explorer_url,
-                    error=f"Could not resolve HEAD commit on Radicle seed `{seed_host}`.",
-                )
-
-            cache_key, scope_key = self._result_cache_ids(
-                host=seed_host,
-                repo=rid,
-                branch=default_branch,
-                head_sha=head_oid,
-                deep=deep,
-                deepseek=deepseek,
-                extra_anchors=extra_anchors,
-                mode=mode,
-                allow_mod_scans=allow_mod_scans,
-                dev_mode=dev_mode,
-            )
-            cached = self._cached_validation(cache_key)
-            if cached is not None:
-                logger.info("Validation cache hit for %s@%s (%s)", rid, default_branch, head_oid[:12])
-                return cached[0]
-
-            # Walk the Radicle git tree breadth-first (bounded concurrency & directory cap).
-            # Prioritize `crates/` and `apps/` so core Rust source trees are always walked first
-            # before auxiliary dirs (`assets/`, `docs/`, `nix/`, `mods/`, etc.).
-            tree_paths: list[str] = []
-            source_blobs: list[tuple[str, str, int]] = []
-            sem = asyncio.Semaphore(24)
-            queue: list[str] = [""]
-            visited_dirs = 0
-            skip_dirs = frozenset({".git", "node_modules", "target", ".venv", "venv"})
-
-            def _dir_priority(path: str) -> tuple[int, int, str]:
-                low = path.lower()
-                if low in ("crates", "apps", "src", "mods") or low.startswith(("crates/", "apps/", "src/", "mods/")):
-                    return (0, low.count("/"), low)
-                return (1, low.count("/"), low)
-
-            async def _fetch_dir(dir_path: str) -> list[dict[str, Any]]:
-                url = (
-                    f"https://{seed_host}/api/v1/repos/{rid}/tree/{head_oid}/{dir_path}"
-                    if dir_path
-                    else f"https://{seed_host}/api/v1/repos/{rid}/tree/{head_oid}/"
-                )
-                async with sem:
-                    try:
-                        r = await client.get(url)
-                        if r.status_code == 200:
-                            entries = r.json().get("entries")
-                            return entries if isinstance(entries, list) else []
-                    except Exception as exc:
-                        logger.debug("Radicle tree dir %s failed: %s", dir_path, exc)
-                return []
-
-            while queue and visited_dirs < _RADICLE_MAX_TREE_DIRS:
-                queue.sort(key=_dir_priority)
-                batch = queue[: min(24, _RADICLE_MAX_TREE_DIRS - visited_dirs)]
-                queue = queue[len(batch):]
-                visited_dirs += len(batch)
-                results = await asyncio.gather(*(_fetch_dir(d) for d in batch))
-                for entries in results:
-                    for item in entries:
-                        if not isinstance(item, dict) or not item.get("path"):
-                            continue
-                        p = str(item["path"])
-                        kind = str(item.get("kind") or "")
-                        if kind == "tree":
-                            leaf = p.rsplit("/", 1)[-1].lower()
-                            if leaf not in skip_dirs:
-                                queue.append(p)
-                        elif kind == "blob":
-                            oid = str(item.get("oid") or "")
-                            tree_paths.append(p)
-                            if _is_source_file(p):
-                                # radicle-httpd tree entries omit byte size; weight uniformly by file.
-                                source_blobs.append((p, oid, 1))
-
-            if cache_key is not None and scope_key is not None:
-                baseline = self._latest_validation_baseline(scope_key, head_oid)
-                if baseline is not None:
-                    changed_paths = self._changed_source_paths(source_blobs, baseline[2])
-                    logger.info(
-                        "Using prior validation for %s@%s as baseline for %s (%d changed source paths)",
-                        rid, baseline[0][:12], head_oid[:12], len(changed_paths),
-                    )
-
-            def _radicle_raw_url(path: str) -> str:
-                return f"https://{seed_host}/raw/{rid}/{head_oid}/{path}"
-
-            file_contents: dict[str, str] = {}
-            for path in _select_files_to_fetch(tree_paths, deep=deep):
-                raw_url = _radicle_raw_url(path)
-                try:
-                    fresp = await client.get(raw_url)
-                    if fresp.status_code == 200:
-                        file_contents[path] = fresp.text[:_MAX_FILE_BYTES]
-                except Exception as exc:
-                    logger.debug("Skipped fetching Radicle raw %s: %s", raw_url, exc)
-
-            is_mod = (mode == "mod") or (mode == "auto" and _is_mod_repo(tree_paths, file_contents, repo=display_repo))
-            if is_mod and not allow_mod_scans:
-                return ValidationReport(
-                    repo=display_repo,
-                    default_branch=default_branch,
-                    license_spdx=_infer_license_from_files(file_contents),
-                    files_scanned=len(file_contents),
-                    tree_entries=len(tree_paths),
-                    host=seed_host,
-                    url=explorer_url,
-                    is_mod=True,
-                    error=(
-                        "Mod/plugin scans are disabled in this server. Axion Validator only audits full compatibility "
-                        "runners here (pass `--runner` to override if this repository is a full runner)."
-                    ),
-                )
-            overlap_matches: list[tuple[str, str, int, int, float]] = []
-            novel_code_pct: float | None = None
-            if not is_mod:
-                ref_trees = dict(await self._get_reference_trees(client, extra_anchors=extra_anchors))
-                overlap_matches, novel_code_pct = await self._compute_line_verified_overlap(
-                    client,
-                    seed_host,
-                    rid,
-                    default_branch,
-                    source_blobs,
-                    ref_trees,
-                    target_raw_url_fn=_radicle_raw_url,
-                )
-
-            scan = await name_scan.scan_repository(
-                client,
-                archive_url="",
-                raw_url=_radicle_raw_url,
-                tree_paths=tree_paths,
-                text_exts=_CODE_EXTS | _SOURCE_ONLY_EXTS,
-                extra_names=(repo_name, str(proj_data.get("description") or "")),
-            )
-
-        license_spdx = _infer_license_from_files(file_contents)
-        report = (
-            scan_mod_tree_and_files(display_repo, default_branch, license_spdx, tree_paths, file_contents)
-            if is_mod
-            else scan_tree_and_files(display_repo, default_branch, license_spdx, tree_paths, file_contents)
+        return await self._check_repository(
+            host=seed_host, repo=rid, display=display_repo, url=explorer_url, git_url=_git_source(f"radicle://{seed_host}/{rid}")[0],
+            branch=requested_ref or str(proj_data.get("defaultBranch") or "main"), branch_requested=bool(requested_ref),
+            license_spdx="NONE", description=str(proj_data.get("description") or ""), parent_spec="",
+            deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
+            allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
         )
-        report.host = seed_host
-        report.url = explorer_url
-        report.deep = deep
-        report.dev_mode = dev_mode
-        report.source_files = len(source_blobs)
-        report.overlap_matches = overlap_matches
-        report.novel_code_pct = novel_code_pct
-        apply_name_scan(report, scan)
-        prior_report = baseline[1] if baseline is not None else None
-        prior_head = baseline[0] if baseline is not None else ""
-        prior_changed = changed_paths if baseline is not None else None
-        await apply_default_settings(
-            report, scan, deepseek,
-            previous_report=prior_report,
-            previous_head=prior_head,
-            changed_paths=prior_changed,
-        )
-        await _populate_ai_sections(
-            report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode,
-            previous_report=prior_report, previous_head=prior_head, changed_paths=prior_changed,
-        )
-        if cache_key is not None and scope_key is not None:
-            self._remember_validation(
-                cache_key, scope_key, host=seed_host, repo=rid, branch=default_branch,
-                head_sha=head_oid, report=report, source_blobs=source_blobs,
-            )
-        return report
 
 
 async def _run_deep_audit(
@@ -3867,24 +3203,33 @@ async def _populate_ai_sections(
     previous_report: ValidationReport | None = None,
     previous_head: str = "",
     changed_paths: list[str] | None = None,
+    reuse: ValidationReport | None = None,
 ) -> None:
-    """Run Deep Audit and optional `--dev` remediation in parallel so `--dev` adds no extra latency."""
+    """Run Deep Audit and optional `--dev` remediation in parallel so `--dev` adds no extra latency.
+
+    `reuse` is an earlier report built from the same input; its finished texts are taken over.
+    """
     previous_summary = previous_report.deep_summary if previous_report is not None else ""
-    if previous_summary.startswith("Deep AI audit"):
+    if previous_summary.startswith(_AUDIT_FAILED_PREFIX):
         previous_summary = ""
     can_ai = deepseek is not None and getattr(deepseek, "enabled", False)
-    if deep and can_ai and dev_mode:
-        report.deep_summary, report.remediation = await asyncio.gather(
-            _run_deep_audit(
-                report, file_contents, deepseek, tree_paths=tree_paths,
-                previous_summary=previous_summary, previous_head=previous_head, changed_paths=changed_paths,
-            ),
-            _run_dev_remediation(report, file_contents, deepseek),
-        )
-    elif deep and can_ai:
+
+    async def _summary() -> None:
+        if reuse is not None and reuse.deep_summary and not reuse.deep_summary.startswith(_AUDIT_FAILED_PREFIX):
+            report.deep_summary = reuse.deep_summary
+            return
         report.deep_summary = await _run_deep_audit(
             report, file_contents, deepseek, tree_paths=tree_paths,
             previous_summary=previous_summary, previous_head=previous_head, changed_paths=changed_paths,
         )
-    elif dev_mode:
+
+    async def _advice() -> None:
+        if reuse is not None and reuse.remediation not in ("", _deterministic_remediation(report)):
+            report.remediation = reuse.remediation
+            return
         report.remediation = await _run_dev_remediation(report, file_contents, deepseek)
+
+    jobs = [_summary()] if deep and can_ai else []
+    if dev_mode:
+        jobs.append(_advice())
+    await asyncio.gather(*jobs)

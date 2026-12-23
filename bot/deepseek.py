@@ -278,7 +278,8 @@ class DeepSeekClient:
                             f"{self._base_url}/chat/completions",
                             headers={"Authorization": f"Bearer {self._api_key}"},
                             json=payload,
-                            timeout=90.0,
+                            # The whole answer arrives at once, and a long line of thought takes minutes.
+                            timeout=240.0,
                         )
                         if resp.status_code != 429 and resp.status_code < 500:
                             break

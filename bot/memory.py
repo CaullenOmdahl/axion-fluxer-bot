@@ -318,29 +318,35 @@ class MemoryStore:
 
     # --- Validator Result Cache ---
 
-    def get_validation_cache(self, cache_key: str) -> tuple[int, str] | None:
-        """Return `(stored_at, payload)` for one exact cache key."""
-        row = self._conn.execute(
-            "SELECT stored_at, payload FROM validation_cache WHERE cache_key = ?",
-            (cache_key,),
-        ).fetchone()
-        return (int(row[0]), str(row[1])) if row else None
+    # Rows never expire: the validator decides from their content whether they still apply.
+    # `stored_at` is the time of last use, so the size limit drops results nobody asks for.
 
-    def get_latest_validation_cache(
-        self, scope_key: str, *, exclude_head_sha: str, min_stored_at: int
-    ) -> tuple[str, int, str] | None:
-        """Return the freshest prior-head `(head_sha, stored_at, payload)` for a repo/options scope."""
+    def get_validation_cache(self, cache_key: str) -> str | None:
+        """Return the payload for one exact cache key and mark it as used."""
+        row = self._conn.execute(
+            "SELECT payload FROM validation_cache WHERE cache_key = ?", (cache_key,)
+        ).fetchone()
+        if not row:
+            return None
+        self._conn.execute(
+            "UPDATE validation_cache SET stored_at = ? WHERE cache_key = ?", (int(time.time()), cache_key)
+        )
+        self._conn.commit()
+        return str(row[0])
+
+    def get_latest_validation_cache(self, scope_key: str, *, exclude_head_sha: str) -> tuple[str, str] | None:
+        """Return the last used `(head_sha, payload)` for another commit of the same repo and options."""
         row = self._conn.execute(
             """
-            SELECT head_sha, stored_at, payload
+            SELECT head_sha, payload
             FROM validation_cache
-            WHERE scope_key = ? AND head_sha <> ? AND stored_at >= ?
-            ORDER BY stored_at DESC
+            WHERE scope_key = ? AND head_sha <> ?
+            ORDER BY stored_at DESC, rowid DESC
             LIMIT 1
             """,
-            (scope_key, exclude_head_sha.lower(), min_stored_at),
+            (scope_key, exclude_head_sha.lower()),
         ).fetchone()
-        return (str(row[0]), int(row[1]), str(row[2])) if row else None
+        return (str(row[0]), str(row[1])) if row else None
 
     def put_validation_cache(
         self,
@@ -352,37 +358,27 @@ class MemoryStore:
         branch: str,
         head_sha: str,
         payload: str,
-        stored_at: int,
-        ttl_seconds: float,
         max_entries: int,
     ) -> None:
-        """Upsert a validation result and prune expired/excess rows."""
+        """Store a validation result and drop the least recently used ones above the limit."""
         self._conn.execute(
             """
             INSERT INTO validation_cache
                 (cache_key, scope_key, host, repo, branch, head_sha, payload, stored_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(cache_key) DO UPDATE SET
-                scope_key = excluded.scope_key,
-                host = excluded.host,
-                repo = excluded.repo,
                 branch = excluded.branch,
-                head_sha = excluded.head_sha,
                 payload = excluded.payload,
                 stored_at = excluded.stored_at
             """,
-            (cache_key, scope_key, host, repo, branch, head_sha, payload, stored_at),
-        )
-        self._conn.execute(
-            "DELETE FROM validation_cache WHERE stored_at < ?",
-            (int(stored_at - ttl_seconds),),
+            (cache_key, scope_key, host, repo, branch, head_sha, payload, int(time.time())),
         )
         self._conn.execute(
             """
             DELETE FROM validation_cache
             WHERE cache_key NOT IN (
                 SELECT cache_key FROM validation_cache
-                ORDER BY stored_at DESC
+                ORDER BY stored_at DESC, rowid DESC
                 LIMIT ?
             )
             """,

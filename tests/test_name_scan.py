@@ -1,15 +1,11 @@
 """Game-name check and saved-anchor comparison. The name is assembled so it is not in this file."""
 
-import io
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import httpx
-
-from bot import anchor_snapshot, name_scan
+from bot import anchor_snapshot, git_source, name_scan
 from bot.repo_validator import (
     PublicRepoValidator,
     ValidationReport,
@@ -18,18 +14,9 @@ from bot.repo_validator import (
     format_validation_embed,
     line_overlap_ratio,
 )
+from tests.local_hosts import LocalHosts
 
 NAME = "G" + "TA"
-
-
-def archive(files: dict[str, bytes]) -> bytes:
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w:gz") as tar:
-        for path, data in files.items():
-            info = tarfile.TarInfo("repo-main/" + path)
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return out.getvalue()
 
 
 class NameTests(unittest.TestCase):
@@ -59,59 +46,95 @@ class NameTests(unittest.TestCase):
 
 
 class RepositoryScanTests(unittest.IsolatedAsyncioTestCase):
-    async def scan(self, handler, paths):
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            return await name_scan.scan_repository(
-                client, archive_url="https://h/a.tar.gz", raw_url=lambda p: f"https://h/raw/{p}",
-                tree_paths=paths, text_exts={".rs"})
+    def setUp(self) -> None:
+        self.hosts = LocalHosts(self)
 
-    async def test_archive_reads_every_text_file(self) -> None:
-        data = archive({"deep/a.rs": f"ok\n// {NAME} VI\n".encode(), "x.bin": NAME.encode() + b"x " * 9000 + b"\0",
-                        "Cargo.lock": NAME.encode()})
-        scan = await self.scan(lambda r: httpx.Response(200, content=data), ["deep/a.rs"])
-        self.assertEqual((scan.locations, scan.complete), (["deep/a.rs:2"], True))
+    async def scan(self, files):
+        commit = self.hosts.commit("h/o/r", files)
+        repo = git_source.GitRepo("https://h/o/r.git")
+        self.addCleanup(repo.close)
+        listing = await repo.files(await repo.fetch(commit))
+        return repo, listing, await name_scan.scan_repository(repo, listing)
 
-    async def test_falls_back_to_single_files(self) -> None:
-        def handler(request):
-            if request.url.path == "/raw/a.rs":
-                return httpx.Response(200, text=NAME)
-            return httpx.Response(404)
-        scan = await self.scan(handler, ["a.rs"])
-        self.assertEqual((scan.locations, scan.complete), (["a.rs:1"], True))
-        self.assertFalse((await self.scan(handler, ["a.rs", "gone.rs"])).complete)
-        self.assertFalse((await self.scan(handler, [])).complete)
+    async def test_reads_every_text_file(self) -> None:
+        _, listing, scan = await self.scan({
+            "deep/a.rs": f"ok\n// {NAME} VI\n", "x.bin": NAME.encode() + b"x " * 9000 + b"\0", "Cargo.lock": NAME,
+            "empty": "", "b c/ü.txt": "fine", f"{NAME}.txt": "fine",
+        })
+        self.assertTrue(scan.complete)
+        self.assertEqual(scan.locations, ["deep/a.rs:2", f"{NAME}.txt"])
+        self.assertEqual(scan.files.text("b c/ü.txt"), "fine")
+        self.assertEqual({f.path: f.size for f in listing}["deep/a.rs"], len(f"ok\n// {NAME} VI\n"))
 
-    async def test_broken_archive_is_not_called_clean(self) -> None:
-        scan = await self.scan(lambda r: httpx.Response(200, content=b"nope") if r.url.path.endswith("gz")
-                               else httpx.Response(404), ["a.rs"])
-        self.assertFalse(scan.complete)
+    async def test_unread_files_are_not_called_clean(self) -> None:
+        repo, listing, _ = await self.scan({"a.rs": "fine", "b.rs": "fine"})
+        with mock.patch.object(name_scan, "MAX_TEXT_BYTES", 3):
+            self.assertFalse((await name_scan.scan_repository(repo, listing)).complete)
+        gone = git_source.RepoFile("c.rs", "0" * 40, 1)
+        self.assertFalse((await name_scan.scan_repository(repo, [*listing, gone])).complete)
+
+    async def test_commits_are_found_by_branch_tag_and_id(self) -> None:
+        first = self.hosts.commit("h/o/r", {"a.rs": "1"})
+        self.hosts.git("h/o/r", "tag", "-a", "v1", "-m", "v1")
+        second = self.hosts.commit("h/o/r", {"a.rs": "2"})
+        url = "https://h/o/r.git"
+        for ref, commit in (("", second), ("main", second), ("v1", first), (first, first), ("nope", "")):
+            self.assertEqual(await git_source.find_commit(url, ref), commit)
+        repo = git_source.GitRepo(url)
+        self.addCleanup(repo.close)
+        self.assertEqual(await repo.fetch(second), second)
+        self.assertEqual(await repo.older_versions(second), ["refs/tags/v1"])
+        with self.assertRaises(git_source.GitError):
+            await git_source.find_commit("https://h/o/gone.git")
+
+    async def test_too_large_or_slow_downloads_stop(self) -> None:
+        self.hosts.commit("h/o/r", {"a.rs": "1"})
+        with self.assertRaisesRegex(git_source.GitError, "longer than"):
+            await git_source._git("-c", "alias.wait=!sleep 30", "wait", seconds=0)
 
 
 class SnapshotTests(unittest.IsolatedAsyncioTestCase):
     async def test_blocked_anchor_gives_the_live_figure(self) -> None:
-        import subprocess
+        hosts = LocalHosts(self)
         ref = "let alpha = compute(1);\nlet beta = compute(2);\nlet beta = compute(2);\nlarp_call(alpha);\n"
         target = "let alpha = compute(1);\nlet beta = compute(2);\nlet other = 12345;\nvodka_call(alpha);\n"
-        with tempfile.TemporaryDirectory() as tmp:
-            clone = Path(tmp, "clone"); clone.mkdir()
-            (clone / "a.rs").write_text(ref)
-            for args in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "x"]):
-                subprocess.run(["git", "-C", str(clone), *args], check=True)
-            with mock.patch.object(anchor_snapshot, "SNAPSHOT_DIR", Path(tmp, "snaps")):
-                anchor_snapshot.build(str(clone), "Own/Er")
-                validator = PublicRepoValidator()
+        hosts.commit("github.com/own/er", {"a.rs": ref})
+        repo = git_source.GitRepo("https://github.com/x/y.git")
+        self.addCleanup(repo.close)
+        files = await repo.files(await repo.fetch(hosts.commit("github.com/x/y", {"a.rs": target})))
+        blobs = [(f.path, f.sha, f.size) for f in files]
 
-                def handler(request):
-                    if request.url.host == "api.github.com":
-                        return httpx.Response(451)
-                    return httpx.Response(200, text=target)
-                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-                    tree = await validator._get_cached_anchor_tree(client, "own/er")
-                    self.assertEqual(tree[0], anchor_snapshot.SNAPSHOT_HOST)
-                    matches, _ = await validator._compute_line_verified_overlap(
-                        client, "github.com", "x/y", "main", [("a.rs", "0", 100)], {"V": tree})
-        self.assertAlmostEqual(matches[0][4], 100 * line_overlap_ratio(target, ref))
-        self.assertAlmostEqual(matches[0][4], 75.0)
+        async def figure() -> tuple[object, float]:
+            validator = PublicRepoValidator()
+            anchor = await validator._load_anchor("own/er", await validator._anchor_head("own/er"))
+            matches, _ = await validator._compute_line_verified_overlap(repo, "x/y", blobs, {"V": ("own/er", anchor)})
+            return anchor.source, matches[0][4]
+
+        source, live = await figure()
+        self.assertIsInstance(source, git_source.GitRepo)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(anchor_snapshot, "SNAPSHOT_DIR", Path(tmp)):
+            clone = hosts.root / "github.com/own/er.git"
+            anchor_snapshot.build(str(clone), "Own/Er")
+            clone.rename(clone.with_name("gone"))
+            source, saved = await figure()
+        self.assertIsInstance(source, anchor_snapshot.AnchorSnapshot)
+        self.assertAlmostEqual(live, saved)
+        self.assertAlmostEqual(live, 100 * line_overlap_ratio(target, ref))
+        self.assertAlmostEqual(live, 75.0)
+
+    async def test_copy_of_an_older_version_is_recognised(self) -> None:
+        hosts = LocalHosts(self)
+        old = {f"f{n}.rs": f"let value_{n} = {n};\n" for n in range(25)}
+        hosts.commit("github.com/own/er", old, "release 1.0")
+        hosts.commit("github.com/own/er", {path: text.replace("value", "changed") for path, text in old.items()})
+        repo = git_source.GitRepo("https://github.com/x/y.git")
+        self.addCleanup(repo.close)
+        files = await repo.files(await repo.fetch(hosts.commit("github.com/x/y", old)))
+        validator = PublicRepoValidator()
+        anchor = await validator._load_anchor("own/er", await validator._anchor_head("own/er"))
+        matches, novel = await validator._compute_line_verified_overlap(
+            repo, "x/y", [(f.path, f.sha, f.size) for f in files], {"V": ("own/er", anchor)})
+        self.assertEqual((matches[0][4], novel), (100.0, 0.0))
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owne
      - Ray tracing off **`-15`**, frame generation on **`-25`**.
    - Hardcoded cheats in sampled files (`skip_draw = true`, `force_low_res = true`, `fps_multiplier >= 2`): **`-20` each** (cap `-60`).
    - When the settings cannot be read or none are found, the score is **`N/A`**, never a false `100/100`. A possible reduction that the second check cannot confirm is also shown as **`N/A`** rather than scored.
+   - Results never expire with time, because a commit never changes. A stored result is used until the repository gets a new commit, its details change, a comparison repository changes, or the scoring rules or prompts change. Parts that failed or could not be settled are tried again on the next request; finished parts are kept.
    - Repositories with `0` source code files report **`N/A (No source code)`** and **`WARN`** (never a false `100/100 PASS`).
    - If the default branch is a landing page with `0` source files, the validator automatically inspects other branches to find and audit the real source branch.
 

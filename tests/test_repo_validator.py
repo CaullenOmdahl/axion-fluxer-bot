@@ -5,6 +5,8 @@ from unittest import mock
 
 import httpx
 
+from bot import name_scan, repo_validator
+from bot.default_settings import DefaultSetting
 from bot.memory import MemoryStore
 from bot.repo_validator import (
     PublicRepoValidator,
@@ -27,6 +29,7 @@ from bot.repo_validator import (
     scan_mod_tree_and_files,
     scan_tree_and_files,
 )
+from tests.local_hosts import LocalHosts
 
 
 class RepoValidatorTests(unittest.TestCase):
@@ -475,100 +478,154 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertIn("License", bin_rem)
 
 
-class ValidationCacheTests(unittest.IsolatedAsyncioTestCase):
-    async def test_result_cache_follows_current_head(self) -> None:
-        first_head = "a" * 40
-        second_head = "b" * 40
-        head = {"sha": first_head}
-        calls = {"tree": 0, "raw": 0}
+class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
+    """A stored result depends on its inputs, never on its age, and failed parts are retried."""
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            host, path = request.url.host, request.url.path
-            if host == "api.github.com" and path == "/repos/example/cache-repo":
-                return httpx.Response(200, json={
-                    "default_branch": "main",
-                    "private": False,
-                    "license": {"spdx_id": "MIT"},
-                })
-            if host == "api.github.com" and path == "/repos/example/cache-repo/commits":
-                return httpx.Response(200, json=[{"sha": head["sha"]}])
-            if host == "api.github.com" and "/git/trees/" in path:
-                calls["tree"] += 1
-                tree = [{
-                    "path": "src/main.rs",
-                    "type": "blob",
-                    "sha": "blob-1" if head["sha"] == first_head else "blob-1-changed",
-                    "size": 24,
-                }]
-                if head["sha"] != first_head:
-                    tree.append({"path": "src/other.rs", "type": "blob", "sha": "blob-2", "size": 12})
-                return httpx.Response(200, json={"tree": tree})
-            if host == "raw.githubusercontent.com":
-                calls["raw"] += 1
-                return httpx.Response(200, text="pub const render_scale: f32 = 1.0;\n")
-            return httpx.Response(404)
+    APP = "github.com/example/app"
+    ANCHOR = "github.com/larp-more-better/larp-more-better"
 
+    def setUp(self) -> None:
+        self.hosts = LocalHosts(self)
+        self.first = self.hosts.commit(self.APP, {"src/main.rs": "fn main() { let first = 1; }\n"})
+        self.hosts.commit(self.ANCHOR, {"src/anchor.rs": "fn anchor() {}\n"})
+        self.details = {"default_branch": "main", "license": {"spdx_id": "MIT"}}
+        self.status = 200
+        self.reads = 0  # AI readings of the launch settings
+        self.summaries = 0
+        self.context: dict = {}
+        self.readings: list = [[self._setting()]]
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.store = MemoryStore(os.path.join(folder.name, "memory.db"))
+        self.addCleanup(self.store.close)
         real_client = httpx.AsyncClient
 
-        def client_factory(*args, **kwargs):
-            return real_client(
-                transport=httpx.MockTransport(handler),
-                timeout=kwargs.get("timeout", 15.0),
-                headers=kwargs.get("headers") or {},
-                follow_redirects=bool(kwargs.get("follow_redirects")),
-            )
+        async def read_defaults(*_args, **context):
+            self.reads += 1
+            self.context = context
+            return self.readings[min(self.reads, len(self.readings)) - 1]
 
-        with tempfile.TemporaryDirectory() as tmp:
-            db_path = os.path.join(tmp, "memory.db")
-            store = MemoryStore(db_path)
-            reopened: MemoryStore | None = None
-            try:
-                validator = PublicRepoValidator(cache_store=store)
-                settings_stage = mock.AsyncMock()
-                ai_stage = mock.AsyncMock()
-                with (
-                    mock.patch("bot.repo_validator.httpx.AsyncClient", side_effect=client_factory),
-                    mock.patch.object(PublicRepoValidator, "_get_reference_trees", new=mock.AsyncMock(return_value={})),
-                    mock.patch("bot.repo_validator.apply_default_settings", new=settings_stage),
-                    mock.patch("bot.repo_validator._populate_ai_sections", new=ai_stage),
-                ):
-                    first = await validator.validate("example/cache-repo")
-                    first_calls = dict(calls)
-                    second = await validator.validate("example/cache-repo")
-                    self.assertEqual(second, first)
-                    self.assertEqual(calls, first_calls)
-                    self.assertEqual(settings_stage.await_count, 1)
-                    self.assertEqual(ai_stage.await_count, 1)
+        async def chat(*_args, **_kwargs):
+            self.summaries += 1
+            return "A summary."
 
-                    # A reopened store/validator simulates a bot restart on the same volume DB.
-                    reopened = MemoryStore(db_path)
-                    restarted = PublicRepoValidator(cache_store=reopened)
-                    third = await restarted.validate("example/cache-repo")
-                    self.assertEqual(third, first)
-                    self.assertEqual(calls, first_calls)
-                    self.assertEqual(settings_stage.await_count, 1)
-                    self.assertEqual(ai_stage.await_count, 1)
+        self.ai = mock.Mock(enabled=True, _model="m", _chat=chat)
+        transport = httpx.MockTransport(lambda request: httpx.Response(self.status, json=self.details))
+        for patch in (
+            mock.patch("bot.repo_validator.httpx.AsyncClient", side_effect=lambda **kw: real_client(transport=transport)),
+            mock.patch("bot.default_settings.read_defaults", new=read_defaults),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
 
-                    head["sha"] = second_head
-                    fourth = await validator.validate("example/cache-repo")
-                    self.assertIsNot(fourth, first)
-                    self.assertGreater(calls["tree"], first_calls["tree"])
-                    self.assertEqual(settings_stage.await_count, 2)
-                    self.assertEqual(ai_stage.await_count, 2)
+    @staticmethod
+    def _setting(**changes) -> DefaultSetting:
+        return DefaultSetting(**{
+            "kind": "render_scale", "name": "scale", "shown": "0.67", "effect": "console level or better",
+            "points": 0, "location": "src/main.rs:1", **changes,
+        })
 
-                    # The new HEAD run gets the prior report + changed source paths as context.
-                    kwargs = settings_stage.await_args.kwargs
-                    self.assertIsNotNone(kwargs["previous_report"])
-                    self.assertEqual(kwargs["previous_head"], first_head)
-                    self.assertEqual(kwargs["changed_paths"], ["src/main.rs", "src/other.rs"])
-                    ai_kwargs = ai_stage.await_args.kwargs
-                    self.assertIsNotNone(ai_kwargs["previous_report"])
-                    self.assertEqual(ai_kwargs["previous_head"], first_head)
-                    self.assertEqual(ai_kwargs["changed_paths"], ["src/main.rs", "src/other.rs"])
-            finally:
-                store.close()
-                if reopened is not None:
-                    reopened.close()
+    async def _run(self, **options) -> ValidationReport:
+        # A new validator each time: only the store survives, as after a restart.
+        report = await PublicRepoValidator(cache_store=self.store).validate("example/app", deep=True, deepseek=self.ai, **options)
+        self.assertFalse(report.error)
+        return report
+
+    async def test_finished_result_never_expires(self) -> None:
+        first = await self._run()
+        self.store._conn.execute("UPDATE validation_cache SET stored_at = 1")
+        self.assertEqual(await self._run(), first)
+        self.assertEqual((self.reads, self.summaries), (1, 1))
+
+    async def test_failed_reading_is_retried_but_finished_parts_are_kept(self) -> None:
+        unsettled = self._setting(unsettled=True, judged=False)
+        self.readings = [None, [unsettled], [self._setting()]]
+        self.assertTrue((await self._run()).fidelity_unverified)
+        self.assertTrue((await self._run()).fidelity_unverified)
+        self.assertFalse((await self._run()).fidelity_unverified)
+        await self._run()
+        self.assertEqual(self.reads, 3)
+
+    async def test_partly_read_repository_is_checked_again(self) -> None:
+        with mock.patch.object(name_scan, "MAX_TEXT_BYTES", 3):
+            self.assertFalse((await self._run()).name_scan_complete)
+        self.assertTrue((await self._run()).name_scan_complete)
+        self.assertEqual((self.reads, self.summaries), (2, 1))  # settings read without the files are not kept
+
+    async def test_new_commit_starts_from_the_last_result(self) -> None:
+        first = await self._run()
+        self.hosts.commit(self.APP, {"src/main.rs": "fn main() { let second = 2; }\n", "src/other.rs": "fn other() {}\n"})
+        second = await self._run()
+        self.assertEqual((first.source_files, second.source_files), (1, 2))
+        self.assertEqual(self.context["previous_head"], self.first)
+        self.assertEqual(self.context["changed_paths"], ["src/main.rs", "src/other.rs"])
+        self.assertEqual(self.context["previous"], first.default_settings)
+        # Going back to the first commit needs no new check.
+        self.hosts.git(self.APP, "reset", "-q", "--hard", self.first)
+        self.assertEqual(await self._run(), first)
+        self.assertEqual(self.reads, 2)
+
+    async def test_repository_that_cannot_be_downloaded_is_an_error(self) -> None:
+        self.details["default_branch"] = "gone"
+        report = await PublicRepoValidator(cache_store=self.store).validate("example/app")
+        self.assertIn("not found", report.error)
+        report = await PublicRepoValidator(cache_store=self.store).validate("example/gone")
+        self.assertIn("could not be downloaded", report.error)
+
+    async def test_blocked_api_does_not_stop_the_check(self) -> None:
+        self.status = 429
+        report = await self._run()
+        self.assertEqual((report.default_branch, report.source_files), ("main", 1))
+        self.status = 200
+        self.assertEqual((await self._run()).license_spdx, "MIT")
+        self.status = 429  # and now the complete result is good enough
+        self.assertEqual((await self._run()).license_spdx, "MIT")
+        self.assertEqual(self.reads, 1)
+
+    async def test_source_on_another_branch_is_found(self) -> None:
+        self.hosts.git(self.APP, "branch", "code")
+        self.hosts.commit(self.APP, {"README.md": "hello"})
+        report = await self._run()
+        self.assertEqual((report.default_branch, report.source_files), ("code", 1))
+
+    async def test_changed_anchor_or_rules_keep_the_settings_reading(self) -> None:
+        await self._run()
+        self.hosts.commit(self.ANCHOR, {"src/anchor.rs": "fn changed() {}\n"})
+        with mock.patch.object(PublicRepoValidator, "_compute_line_verified_overlap", new=mock.AsyncMock(return_value=([], 50.0))) as overlap:
+            self.assertEqual((await self._run()).novel_code_pct, 50.0)
+            await self._run()
+            self.assertEqual(overlap.await_count, 1)
+        self.assertEqual((self.reads, self.summaries), (1, 2))  # the summary quotes the overlap
+        with mock.patch.object(repo_validator, "_RULES", "other"):
+            await self._run()
+        self.assertEqual(self.reads, 1)
+        with mock.patch.object(repo_validator, "_SETTINGS_RULES", "other"):
+            await self._run()
+        self.assertEqual(self.reads, 2)
+
+    async def test_every_channel_and_dev_share_one_reading(self) -> None:
+        first = await self._run()
+        self.assertTrue((await self._run(dev_mode=True)).remediation)
+        self.assertEqual(await self._run(allow_mod_scans=False), first)
+        self.assertEqual((self.reads, self.summaries), (1, 1))
+
+    async def test_unreachable_anchor_does_not_drop_a_good_result(self) -> None:
+        first = await self._run()
+        with mock.patch.object(PublicRepoValidator, "_anchor_head", new=mock.AsyncMock(return_value="")):
+            self.assertEqual(await self._run(), first)
+        self.assertEqual(self.summaries, 1)
+
+    def test_size_limit_drops_the_least_recently_used(self) -> None:
+        def put(key: str) -> None:
+            self.store.put_validation_cache(
+                cache_key=key, scope_key="s", host="h", repo="r", branch="b", head_sha=key, payload=key, max_entries=2)
+
+        with mock.patch("bot.memory.time.time", side_effect=[1, 2, 3, 4]):
+            put("a")
+            put("b")
+            self.assertEqual(self.store.get_validation_cache("a"), "a")
+            put("c")
+        self.assertEqual([r[0] for r in self.store._conn.execute("SELECT cache_key FROM validation_cache ORDER BY 1")], ["a", "c"])
 
 
 if __name__ == "__main__":

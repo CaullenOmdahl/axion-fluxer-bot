@@ -1,0 +1,182 @@
+"""Read public repositories through git: one shallow download of one exact commit.
+
+Why git and not the hosts' web APIs: it works the same on GitHub, GitLab, Forgejo and Radicle, costs
+a few requests instead of hundreds, and is not subject to their API limits.
+
+INVARIANT: repositories are untrusted. They are fetched into a bare repository and only read with
+`ls-tree` and `cat-file`; nothing is checked out, no hook, filter or submodule can run, and no
+credentials or user settings are visible to git.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Iterator
+
+logger = logging.getLogger("axion.git_source")
+
+MAX_REPO_BYTES = 1024 * 1024 * 1024  # on disk, compressed
+FETCH_SECONDS = 180.0
+QUERY_SECONDS = 30.0
+FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_RELEASE_RE = re.compile(r"\b(?:v?\d+\.\d+(?:\.\d+)?|release)\b", re.IGNORECASE)
+_GIT = (
+    "git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+    "-c", "http.userAgent=axion-fluxer-bot-validator/1.0", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30",
+)
+
+
+class GitError(Exception):
+    """A git command failed, timed out or went over a limit."""
+
+
+@dataclass(frozen=True)
+class RepoFile:
+    path: str
+    sha: str
+    size: int
+
+
+def _env() -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https",
+    }
+
+
+def _size_of(folder: Path) -> int:
+    total = 0
+    for path in folder.rglob("*"):
+        try:
+            total += path.lstat().st_size
+        except OSError:  # git renames its temporary files while we look
+            continue
+    return total
+
+
+async def _git(*args: str, folder: Path | None = None, seconds: float = QUERY_SECONDS) -> bytes:
+    where = ("--git-dir", str(folder)) if folder else ()
+    process = await asyncio.create_subprocess_exec(
+        *_GIT, *where, *args, env=_env(), start_new_session=True,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    output = asyncio.ensure_future(process.communicate())
+    deadline = time.monotonic() + seconds
+    try:
+        while not (await asyncio.wait({output}, timeout=1.0))[0]:
+            if time.monotonic() > deadline:
+                raise GitError(f"git {args[0]} took longer than {seconds:g} s")
+            if args[0] == "fetch" and folder and await asyncio.to_thread(_size_of, folder) > MAX_REPO_BYTES:
+                raise GitError("the repository is too large")
+        out, err = output.result()
+    finally:
+        if process.returncode is None:
+            os.killpg(process.pid, signal.SIGKILL)  # also the helper that does the download
+            await asyncio.gather(output, return_exceptions=True)
+    if process.returncode:
+        lines = err.decode("utf-8", "replace").strip().splitlines()
+        raise GitError(f"git {args[0]}: {lines[-1][:200] if lines else process.returncode}")
+    return out
+
+
+async def remote_refs(url: str, *patterns: str) -> dict[str, str]:
+    """`ref name -> commit` for exact names or patterns, in the host's order (`git ls-remote`)."""
+    out = await _git("ls-remote", "--", url, *patterns)
+    rows = (line.split("\t", 1) for line in out.decode("utf-8", "replace").splitlines() if "\t" in line)
+    return {name: sha for sha, name in rows}
+
+
+async def find_commit(url: str, ref: str = "") -> str:
+    """Commit of a branch, tag or full commit id; of the default branch without `ref`; "" when unknown."""
+    if FULL_SHA_RE.fullmatch(ref):
+        return ref
+    names = [f"refs/heads/{ref}", f"refs/tags/{ref}^{{}}", f"refs/tags/{ref}"] if ref else ["HEAD"]
+    refs = await remote_refs(url, *names)
+    return next((refs[name] for name in names if name in refs), "")
+
+
+async def default_branch(url: str) -> str:
+    """Name of the branch the host shows first."""
+    out = (await _git("ls-remote", "--symref", "--", url, "HEAD")).decode("utf-8", "replace")
+    found = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", out, re.MULTILINE)
+    return found.group(1) if found else ""
+
+
+class GitRepo:
+    """A temporary bare copy of one remote repository. `close()` deletes it."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self._temp = tempfile.TemporaryDirectory(prefix="axion-git-", ignore_cleanup_errors=True)
+        self._folder = Path(self._temp.name)
+        # FETCH_HEAD is shared, so only one fetch at a time.
+        self._lock = asyncio.Lock()
+
+    def close(self) -> None:
+        self._temp.cleanup()
+
+    async def fetch(self, ref: str, *, depth: int = 1) -> str:
+        """Download one commit, tag or branch with all its files and return its commit id."""
+        async with self._lock:
+            if not (self._folder / "HEAD").exists():
+                await _git("init", "--quiet", "--bare", str(self._folder))
+            await _git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", f"--depth={depth}", "--", self.url, ref,
+                       folder=self._folder, seconds=FETCH_SECONDS)
+            return (await _git("rev-parse", "FETCH_HEAD^{commit}", folder=self._folder)).decode().strip()
+
+    async def files(self, commit: str) -> list[RepoFile]:
+        """Every file of a commit. Submodules are other repositories and are left out."""
+        out = await _git("ls-tree", "-r", "-z", "-l", commit, folder=self._folder)
+        found: list[RepoFile] = []
+        for row in filter(None, out.decode("utf-8", "replace").split("\0")):
+            meta, path = row.split("\t", 1)
+            _mode, kind, sha, size = meta.split()
+            if kind == "blob":
+                found.append(RepoFile(path, sha, int(size)))
+        return found
+
+    async def text(self, name: str, limit: int) -> str:
+        """Start of one file, by blob id or `commit:path`."""
+        out = await _git("cat-file", "blob", name, folder=self._folder)
+        return out[:limit].decode("utf-8", "replace")
+
+    def read_many(self, files: Iterable[RepoFile]) -> Iterator[tuple[RepoFile, bytes]]:
+        """Contents of many files through one git process. Blocking: call it from a worker thread."""
+        with subprocess.Popen(
+            [*_GIT, "--git-dir", str(self._folder), "cat-file", "--batch"], env=_env(),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as process:
+            assert process.stdin and process.stdout
+            for file in files:
+                process.stdin.write(file.sha.encode() + b"\n")
+                process.stdin.flush()
+                header = process.stdout.readline().split()  # `<sha> blob <size>`
+                if len(header) != 3:
+                    raise GitError(f"could not read {file.path}")
+                size = int(header[2])
+                data = process.stdout.read(size + 1)[:-1]  # git adds one line break
+                if len(data) != size:
+                    raise GitError(f"could not read all of {file.path}")
+                yield file, data
+            process.stdin.close()
+
+    async def older_versions(self, commit: str) -> list[str]:
+        """Up to 3 earlier versions: newest release tags, else release commits, else spaced commits."""
+        tags = (await _git("ls-remote", "--tags", "--refs", "--sort=-v:refname", "--", self.url)).decode("utf-8", "replace")
+        names = [line.split("\t", 1)[1] for line in tags.splitlines() if "\t" in line]
+        if names:
+            return names[:3]
+        await self.fetch(commit, depth=40)
+        log = (await _git("log", "--first-parent", "--format=%H %s", commit, folder=self._folder)).decode("utf-8", "replace")
+        earlier = [line.split(" ", 1) for line in log.splitlines()][1:]
+        releases = [row[0] for row in earlier if len(row) == 2 and _RELEASE_RE.search(row[1])]
+        return releases[:3] or [earlier[i][0] for i in (9, 21, 34) if i < len(earlier)]
