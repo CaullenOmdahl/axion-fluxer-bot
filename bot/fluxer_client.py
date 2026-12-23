@@ -19,8 +19,8 @@ import websockets
 
 logger = logging.getLogger("axion.fluxer")
 
-# Fluxer refuses messages over 2000 characters; the margin leaves room for code-fence repair.
-MAX_MESSAGE_CHARS = 1950
+# Bots may send 4000 characters per message (docs.fluxer.com); the margin leaves room for code-fence repair.
+MAX_MESSAGE_CHARS = 3900
 
 
 def split_message(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
@@ -258,6 +258,20 @@ class FluxerClient:
     async def get_member(self, guild_id: str, user_id: str) -> dict[str, Any] | None:
         """Current member record (roles included), or None when not in the server."""
         return await self.read(f"/guilds/{guild_id}/members/{user_id}")
+
+    async def start_thread(self, channel_id: str, message_id: str, name: str) -> str:
+        """Open a thread on one message and return its ID, or "" where that is not possible.
+
+        A thread is a channel of its own, so `send_message` works with the returned ID.
+        """
+        resp = await self._request(
+            "POST", f"/channels/{channel_id}/messages/{message_id}/threads", json={"name": name[:100]}
+        )
+        if resp.status_code in (200, 201):
+            return str(resp.json().get("id") or "")
+        # Expected in DMs, inside threads and in servers that do not let the bot open threads.
+        logger.info("start_thread(%s) not possible: HTTP %s %s", message_id, resp.status_code, resp.text[:200])
+        return ""
 
     async def get_owner_id(self, guild_id: str) -> str:
         guild = await self.read(f"/guilds/{guild_id}")

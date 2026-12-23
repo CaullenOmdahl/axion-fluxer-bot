@@ -33,6 +33,7 @@ import httpx
 
 from . import anchor_snapshot, default_settings, name_scan
 from .deepseek import DeepSeekClient
+from .fluxer_client import split_message
 from .git_source import GitError, GitRepo, RepoFile, default_branch as remote_default_branch, find_commit, private_access, remote_refs
 
 logger = logging.getLogger("axion.repo_validator")
@@ -1758,8 +1759,99 @@ def _eli5_summary(report: ValidationReport) -> str:
 _FIDELITY_SCOPE = "*Default settings on a 12 GB card*"
 
 
+# Fluxer allows 1024 characters in one section of a card and 4096 in a card's own text.
+_SECTION_CHARS = 1000
+_CARD_TEXT_CHARS = 4000
+# Fluxer refuses a message whose cards hold more than 6000 characters together (seen live, 2026-12-23;
+# not in its documentation). The margin covers characters it may count differently, such as emoji.
+_CARD_TOTAL_CHARS = 5500
+_MAX_SECTIONS = 25
+_MAX_LISTED_FINDINGS = 150
+
+
+def _sections(name: str, text: str) -> list[dict[str, Any]]:
+    """`text` as one card section, or as several when it is too long for one. Nothing is cut off."""
+    return [
+        {"name": name if i == 0 else f"{name} (continued)", "value": part, "inline": False}
+        for i, part in enumerate(split_message(text, _SECTION_CHARS))
+    ]
+
+
+def _overlap_text(report: ValidationReport) -> str:
+    """The shared-code comparison, or "" when nothing was compared."""
+    if report.tree_entries > 0 and report.source_files == 0:
+        return "Unverifiable (`0` source code files — binary-only / docs repo)."
+    note = "\n*Note: compares vs HEAD + last 3 releases; older forks may share more code.*"
+    novel = f"Est. Novel Code: **`~{report.novel_code_pct:.0f}%`**" if report.novel_code_pct is not None else ""
+    if report.overlap_matches:
+        shared_text = " · ".join(
+            f"**{label}** `{pct:.0f}%` shared LOC ({shared}/{total} src files)"
+            for label, _slug, shared, total, pct in report.overlap_matches[:3]
+        )
+        return shared_text + (f"\n{novel} *(deduplicated vs anchors)*" if novel else "") + note
+    if report.tree_entries > 0:
+        return (
+            "Original / `<5%` shared source LOC vs configured anchors or advertised upstream"
+            f"{f' · {novel}' if novel else ''}.{note}"
+        )
+    return ""
+
+
+def fits_one_card(card: dict[str, Any]) -> bool:
+    """Whether Fluxer accepts `card`. A refused card is not shown at all, so check before sending."""
+    fields = card.get("fields") or []
+    texts = [card.get("title"), card.get("description"), (card.get("author") or {}).get("name"), (card.get("footer") or {}).get("text")]
+    total = sum(len(t or "") for t in texts) + sum(len(f["name"]) + len(f["value"]) for f in fields)
+    return total <= _CARD_TOTAL_CHARS and len(fields) <= _MAX_SECTIONS
+
+
+def format_validation_short(report: ValidationReport, *, threaded: bool = True) -> dict[str, Any]:
+    """The card for a channel: scores, verdict and the main points. The rest goes elsewhere.
+
+    `threaded` says where: into its thread, or into the messages after it.
+    """
+    card = format_validation_embed(report)
+    if report.error:
+        return card
+    points = _eli5_summary(report).split("\n")
+    more = len(points) - 2
+    # Most serious first (see `_eli5_summary`), so the two shown are the ones that matter most.
+    summary = "\n".join(points[:2]) + (f"\n*+{more} more in the full report*" if more > 0 else "")
+    fields = [f for f in card["fields"] if f["inline"]] + _sections("Summary", summary)
+    if report.default_settings:
+        fields += _sections("Main Launch Settings", _settings_lines(report, 3))
+    fields.append({"name": "Full Report", "value": "In the thread on this message." if threaded else "In the messages below.", "inline": False})
+    return {**card, "fields": fields}
+
+
+def format_validation_details(report: ValidationReport) -> list[dict[str, Any]]:
+    """Everything known about a result, as cards for the thread: one per topic, more when it is long.
+
+    INVARIANT: cards, not plain text, because names in a checked repository must not be able to
+    notify people, and mentions inside a card do not.
+    """
+    ordered = sorted(report.findings, key=lambda f: (0 if f.severity == "FAIL" else 1, f.category, f.location))
+    findings = [f"- `[{f.severity}]` `{f.location}` — {f.detail}" for f in ordered[:_MAX_LISTED_FINDINGS]]
+    if len(ordered) > _MAX_LISTED_FINDINGS:
+        findings.append(f"- *…and {len(ordered) - _MAX_LISTED_FINDINGS} more finding(s).*")
+    topics = [
+        ("Summary", _eli5_summary(report)),
+        ("All Findings", "\n".join(findings)),
+        ("Launch Quality Settings", _settings_lines(report, 100) if report.default_settings and not report.is_mod else ""),
+        ("Codebase Overlap", "" if report.is_mod else _overlap_text(report)),
+        ("Deep Audit (AI)", report.deep_summary if report.deep else ""),
+        ("Remediation Advice (--dev)", report.remediation if report.dev_mode else ""),
+    ]
+    color = format_validation_embed(report)["color"]
+    return [
+        {"title": name if i == 0 else f"{name} (continued)", "description": part, "color": color}
+        for name, text in topics if text
+        for i, part in enumerate(split_message(text, _CARD_TEXT_CHARS))
+    ]
+
+
 def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
-    """Build a polished, color-coded Fluxer rich embed with an ELI5 summary."""
+    """The whole result in one card, for places without threads such as direct messages."""
     from datetime import datetime, timezone
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -1806,24 +1898,12 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
                 "value": f"**{badge}**\nLicense: `{report.license_spdx}`",
                 "inline": True,
             },
-            {
-                "name": "ELI5 Summary",
-                "value": _eli5_summary(report),
-                "inline": False,
-            },
+            *_sections("ELI5 Summary", _eli5_summary(report)),
         ]
         if report.deep and report.deep_summary:
-            fields.append({
-                "name": "Deep Audit (AI)",
-                "value": report.deep_summary[:1000],
-                "inline": False,
-            })
+            fields += _sections("Deep Audit (AI)", report.deep_summary)
         if report.dev_mode and report.remediation:
-            fields.append({
-                "name": "Remediation Advice (--dev)",
-                "value": report.remediation[:1000],
-                "inline": False,
-            })
+            fields += _sections("Remediation Advice (--dev)", report.remediation)
         dev_tag = " · --dev" if report.dev_mode else ""
         mode_label = (
             f"Mod Audit (DeepSeek V4.1{dev_tag}) · {report.tree_entries} files · {report.files_scanned} sampled"
@@ -1863,66 +1943,20 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
             "value": f"**{badge}**\nLicense: `{report.license_spdx}`",
             "inline": True,
         },
-        {
-            "name": "ELI5 Summary",
-            "value": _eli5_summary(report),
-            "inline": False,
-        },
+        *_sections("ELI5 Summary", _eli5_summary(report)),
     ]
 
     if report.default_settings:
-        fields.append({
-            "name": "Launch Quality Settings",
-            "value": _settings_lines(report)[:1000],
-            "inline": False,
-        })
+        fields += _sections("Launch Quality Settings", _settings_lines(report))
 
-    if no_source:
-        fields.append({
-            "name": "Codebase Overlap",
-            "value": "Unverifiable (`0` source code files — binary-only / docs repo).",
-            "inline": False,
-        })
-    elif report.overlap_matches:
-        overlap_str = " · ".join(
-            f"**{label}** `{pct:.0f}%` shared LOC ({shared}/{total} src files)"
-            for label, _slug, shared, total, pct in report.overlap_matches[:3]
-        )
-        if report.novel_code_pct is not None:
-            overlap_str += f"\nEst. Novel Code: **`~{report.novel_code_pct:.0f}%`** *(deduplicated vs anchors)*"
-        overlap_str += "\n*Note: compares vs HEAD + last 3 releases; older forks may share more code.*"
-        fields.append({
-            "name": "Codebase Overlap",
-            "value": overlap_str,
-            "inline": False,
-        })
-    elif report.tree_entries > 0:
-        novel_note = (
-            f" · Est. Novel Code: **`~{report.novel_code_pct:.0f}%`**"
-            if report.novel_code_pct is not None
-            else ""
-        )
-        fields.append({
-            "name": "Codebase Overlap",
-            "value": (
-                f"Original / `<5%` shared source LOC vs configured anchors or advertised upstream{novel_note}.\n"
-                "*Note: compares vs HEAD + last 3 releases; older forks may share more code.*"
-            ),
-            "inline": False,
-        })
+    overlap = _overlap_text(report)
+    if overlap:
+        fields += _sections("Codebase Overlap", overlap)
 
     if report.deep and report.deep_summary:
-        fields.append({
-            "name": "Deep Audit (AI)",
-            "value": report.deep_summary[:1000],
-            "inline": False,
-        })
+        fields += _sections("Deep Audit (AI)", report.deep_summary)
     if report.dev_mode and report.remediation:
-        fields.append({
-            "name": "Remediation Advice (--dev)",
-            "value": report.remediation[:1000],
-            "inline": False,
-        })
+        fields += _sections("Remediation Advice (--dev)", report.remediation)
 
     dev_tag = " · --dev" if report.dev_mode else ""
     mode_label = (

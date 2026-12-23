@@ -3,13 +3,15 @@
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from bot.access import Tier
 from bot.agent_tools import TOOL_DEFINITIONS, TOOL_TIERS, ToolContext, tools_for
 from bot.admin_tools import SPECS, AdminTools
 from bot.config import Config
-from bot.fluxer_client import split_message
+from bot.fluxer_client import MAX_MESSAGE_CHARS, split_message
 from bot.main import DM_REFUSAL, AxionBot
+from bot.repo_validator import Finding, ValidationReport
 
 GUILD, GENERAL, STAFF_ROOM, DM = "1", "20", "21", "90"
 OWNER, MAINT, MOD, CONTRIB, MEMBER, NOBODY, BOT = "100", "101", "102", "103", "104", "105", "199"
@@ -156,6 +158,66 @@ class BotCase(unittest.IsolatedAsyncioTestCase):
     async def ctx(self, uid, channel=GENERAL):
         tier = await self.bot._tier(GUILD, uid)
         return ToolContext(GUILD, channel, "9", uid, "x", tier)
+
+
+class TestValidateReply(BotCase):
+    """A short card with the full report in a thread; one complete card where threads do not work."""
+
+    AUDIT = "word " * 500 + "THE END"
+
+    async def run_case(self, channel=GENERAL, *, thread="77", refuse_after=None, **changes):
+        report = ValidationReport(**{
+            "repo": "o/r", "default_branch": "main", "license_spdx": "MIT", "files_scanned": 1, "tree_entries": 1,
+            "source_files": 1, "deep": True, "deep_summary": self.AUDIT, **changes,
+        })
+        self.cards, self.posts = [], []
+
+        async def send(cid, content="", *, embeds=None, **_kw):
+            self.posts.append((cid, content, (embeds or [None])[0]))
+            in_thread = sum(c == thread for c, *_ in self.posts)
+            return None if refuse_after is not None and in_thread > refuse_after else {"id": str(900 + len(self.posts))}
+
+        async def replace(_cid, _mid, card):
+            self.cards.append(card)
+            return True
+
+        self.fx.send_message, self.fx.replace_with_card = send, replace
+        self.fx.start_thread = mock.AsyncMock(return_value=thread)
+        self.bot.validator.validate = mock.AsyncMock(return_value=report)
+        await self.say(OWNER, "!validate o/r", channel)
+        return self.cards[-1]
+
+    async def test_channel_gets_a_short_card_and_the_thread_everything(self):
+        findings = [Finding("license", "WARN", f"file{i}", f"detail {i}") for i in range(60)]
+        card = await self.run_case(findings=findings)
+        self.assertIn("Full Report", str(card))
+        self.assertNotIn("word word", str(card))
+        thread = [embed for cid, _text, embed in self.posts if cid == "77"]
+        self.assertTrue(all(len(e["description"]) <= 4096 for e in thread))
+        text = "".join(e["description"] for e in thread)
+        self.assertIn("THE END", text)
+        self.assertIn("detail 59", text)
+
+    async def test_without_a_thread_the_card_is_complete(self):
+        for options in ({"thread": ""}, {"channel": DM}, {"refuse_after": 1}):
+            card = await self.run_case(**options)
+            self.assertIn("THE END", card["fields"][-1]["value"], options)
+            self.assertNotIn("Full Report", str(card))
+            self.assertTrue(all(len(f["value"]) <= 1024 for f in card["fields"]))
+        await self.run_case(DM)
+        self.fx.start_thread.assert_not_called()
+
+    async def test_too_long_for_one_card_continues_below_it(self):
+        # Fluxer refuses a card over 6000 characters, and then nothing at all would be shown.
+        card = await self.run_case(DM, deep_summary="word " * 1500 + "THE END")
+        self.assertIn("messages below", str(card))
+        below = [embed["description"] for _cid, _text, embed in self.posts if embed]
+        self.assertTrue(all(len(text) <= 4096 for text in below))
+        self.assertIn("THE END", below[-1])
+
+    async def test_error_needs_no_thread(self):
+        self.assertIn("gone", str(await self.run_case(error="gone")))
+        self.fx.start_thread.assert_not_called()
 
 
 class TestTiers(BotCase):
@@ -377,13 +439,13 @@ class TestSplit(unittest.TestCase):
     def test_long_text_is_split_without_loss(self):
         text = "\n".join(f"line {i} " + "word " * 20 for i in range(200))
         parts = split_message(text)
-        self.assertTrue(all(len(p) <= 1950 for p in parts))
+        self.assertTrue(all(len(p) <= MAX_MESSAGE_CHARS for p in parts))
         self.assertEqual(" ".join(parts).split(), text.split())
         self.assertEqual("".join(split_message("x" * 5000)), "x" * 5000)
 
     def test_code_blocks_stay_closed(self):
         parts = split_message("```\n" + "let a = 1;\n" * 600 + "```\nend")
-        self.assertTrue(all(p.count("```") % 2 == 0 and len(p) <= 1950 for p in parts))
+        self.assertTrue(all(p.count("```") % 2 == 0 and len(p) <= MAX_MESSAGE_CHARS for p in parts))
 
 
 if __name__ == "__main__":

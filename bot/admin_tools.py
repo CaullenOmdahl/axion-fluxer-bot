@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable
 
 from bot.access import Tier, resolve_tier
 from bot.config import Config
-from bot.fluxer_client import FluxerClient
+from bot.fluxer_client import MAX_MESSAGE_CHARS, FluxerClient
 from bot.memory import MemoryStore
 from bot.strikes import StrikeStore
 
@@ -107,7 +107,7 @@ SPECS: dict[str, Spec] = {
     "ban_member": Spec(Tier.MAINTAINER, True, "Ban a member, permanently unless hours is given.", {"user": _USER, "reason": _REASON, "hours": _i("Ban length in hours; leave out for permanent"), "delete_message_hours": _i("Also delete their messages from the last N hours, up to 168")}, ("user",)),
     "unban_member": Spec(Tier.MAINTAINER, True, "Lift a ban.", {"user": _s("Username or numeric ID of the banned account")}, ("user",)),
     # --- Posts ---
-    "post_message": Spec(Tier.MAINTAINER, True, "Post a message as the bot in a server channel, such as announcements. In a forum this creates a post, and the title is required.", {"channel": _CHANNEL, "text": _s("Exact text to post, up to 6000 characters (3500 with a title)"), "title": _s("Give a title to post it as an embed card (optional)")}, ("channel", "text")),
+    "post_message": Spec(Tier.MAINTAINER, True, "Post a message as the bot in a server channel, such as announcements. In a forum this creates a post, and the title is required.", {"channel": _CHANNEL, "text": _s("Exact text to post, up to 6000 characters (4000 with a title, 3900 in a forum)"), "title": _s("Give a title to post it as an embed card (optional)")}, ("channel", "text")),
     "edit_message": Spec(Tier.MAINTAINER, True, "Replace the text of a message the bot posted earlier. Read the channel first to get its ID and current text.", {"channel": _CHANNEL, "message_id": _s("Message ID"), "text": _s("Complete new text")}, ("channel", "message_id", "text")),
     # --- Server setup ---
     "create_channel": Spec(Tier.OWNER, False, "Create a channel or category. A channel gets the same access rules as its category and goes last in it; place it with edit_channel.", {"name": _s("Name"), "kind": _pick(*CHANNEL_TYPES), "category": _s("Category to put it in; required unless kind is category"), "topic": _s("Topic (optional)"), "staff_only": {"type": "boolean", "description": "True to hide it from everyone except staff"}, "read_only": {"type": "boolean", "description": "True so members can read but not post, as for an FAQ or announcements"}}, ("name", "kind")),
@@ -389,7 +389,7 @@ class AdminTools:
         title = str(args.get("title") or "").strip()[:250]
         if forum and not title:
             raise Refused("A forum post needs a title.")
-        top = 1900 if forum else 3500 if title else 6000
+        top = MAX_MESSAGE_CHARS if forum else 4000 if title else 6000
         if not text or len(text) > top:
             raise Refused(f"The message must be 1 to {top} characters.")
         # INVARIANT: the private GPU repository is never named in the server.
@@ -420,12 +420,12 @@ class AdminTools:
         if names_private_repo(text):
             raise Refused("That text names the private GPU repository. Say “GPU layer” instead.")
         body: dict[str, Any] = {"content": text, "allowed_mentions": {"parse": ["users"]}}
-        top = 1900
+        top = MAX_MESSAGE_CHARS
         if old.get("embeds") and not old.get("content"):
             # A card keeps its title and colour; only its text is replaced.
             card = old["embeds"][0]
             body = {"embeds": [{**{k: card[k] for k in ("title", "color", "fields") if card.get(k)}, "description": text}]}
-            top = 3500
+            top = 4000
         if not text or len(text) > top:
             raise Refused(f"The message must be 1 to {top} characters.")
         return Action(f"Change my message in #{chan['name']} to:\n\n{text}", lambda: self.fluxer.write("PATCH", f"/channels/{chan['id']}/messages/{mid}", body, f"By {ctx.author_name}"))

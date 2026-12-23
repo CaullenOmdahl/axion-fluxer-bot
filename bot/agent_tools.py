@@ -549,7 +549,7 @@ class ToolExecutor:
                 color = EMBED_COLORS.get(str(args.get("color", "amber")), 0xF59E0B)
                 embed: dict[str, Any] = {
                     "title": str(args.get("title", ""))[:250],
-                    "description": str(args.get("description", ""))[:3500],
+                    "description": str(args.get("description", ""))[:4000],
                     "color": color,
                 }
                 if args.get("fields"):
@@ -642,7 +642,7 @@ class ToolExecutor:
                     # content, so their title and text are shown instead.
                     cards = " ".join(f"[card: {e.get('title')}] {e.get('description') or ''}" for e in m.get("embeds") or [])
                     body = f"{m.get('content') or ''} {cards}".strip()
-                    lines.append(f"[{uname}] (id={m.get('id')}): {body[:2000 if limit <= 10 else 300]}")
+                    lines.append(f"[{uname}] (id={m.get('id')}): {body[:4000 if limit <= 10 else 300]}")
                 return "\n".join(lines) or "No recent messages."
 
             if name == "pin_message":

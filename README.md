@@ -39,7 +39,11 @@ Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owne
    - A built-in anchor that is no longer online is compared through saved line hashes (`bot/anchor_snapshot.py`), which hold no source code.
    - Exact Git blob-SHA matches count as `100%` shared; modified files matching normalized paths (handling nested directories and renamed crate prefixes) have their top 12 largest files fetched and **line-diffed** (ignoring blank lines, comments, and bare `{}` syntax).
 
-4. **Security & External-Guild Isolation:**
+4. **Where results appear:**
+   - In a channel, a short card shows the scores, verdict and main points. A thread on it holds the full report: every topic at full length and up to 150 findings, with the number left out stated.
+   - Where threads are not possible (direct messages, inside a thread, missing permission), one card shows the complete text instead, or the report follows in the messages below it when it is too long for one card.
+
+5. **Security & External-Guild Isolation:**
    - **Public-only:** repositories are read without credentials and private repos are rejected. One exception: the project's own repositories, listed in `VALIDATE_OWN_REPOS`, can be checked by anyone who may use `!validate` even while they are private, so that people can vet code they cannot read. Results are shown unedited. The bot's token is sent only to GitHub and is never used for another repository.
    - **External Fluxer servers:** only `@Axion !validate <repo>` is enabled (restricted to `Helper`, `Moderator`, `Admin`, `Lead Dev`, `Veteran Tester`, or the bot owner). Zero auto-moderation, strikes, or admin tools run in external servers.
 

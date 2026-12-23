@@ -400,7 +400,7 @@ class DeepSeekClient:
                 mod_note="DeepSeek API key not configured; skipped AI check",
             )
 
-        wrapped = f"Channel: #{channel_name}\nMessage:\n\"\"\"\n{message_text[:2000]}\n\"\"\""
+        wrapped = f"Channel: #{channel_name}\nMessage:\n\"\"\"\n{message_text[:4000]}\n\"\"\""
         try:
             raw = await self._chat(MODERATION_SYSTEM_PROMPT, wrapped, json_mode=True, max_tokens=600)
             parsed = json.loads(raw)
@@ -454,7 +454,8 @@ class DeepSeekClient:
 
         # The limit covers the model's hidden reasoning as well as the visible answer, so a
         # low one cuts replies off mid-sentence. Others get less room because it costs money.
-        max_tokens, max_rounds, max_input = (8000, 15, 12000) if is_owner else (3000, 6, 2500)
+        max_tokens, max_rounds, max_input = (8000, 15, 12000) if is_owner else (3000, 6, 4000)
+        # 4000 is the longest message Fluxer lets a person send, so no question is read only in part.
         partial = ""  # Visible text from replies that still hit the limit.
 
         # Stable prefix for DeepSeek automatic prefix caching

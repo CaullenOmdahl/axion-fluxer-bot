@@ -43,7 +43,10 @@ from bot.repo_validator import (
     REFERENCE_REPOS,
     PublicRepoValidator,
     format_help_embed,
+    fits_one_card,
+    format_validation_details,
     format_validation_embed,
+    format_validation_short,
     has_anchor_admin_role,
     has_validator_role,
     is_help_command,
@@ -507,10 +510,25 @@ class AxionBot:
                     dev_mode=is_dev,
                 )
                 # Shown as it is, also for our own repositories: editing a result would defeat its purpose.
-                card = format_validation_embed(report)
-                if waiting and await self.fluxer.replace_with_card(channel_id, str(waiting["id"]), card):
-                    return
-                await self.fluxer.send_message(channel_id, "", embeds=[card], reply_to_message_id=message_id)
+                # In a channel the card stays short and a thread on it holds the full report. Where that
+                # fails, one card shows everything, or the report follows below it when it is too long
+                # for one. Either way a result is never incomplete.
+                details = format_validation_details(report) if not report.error else []
+                threaded = False
+                if waiting and not is_dm and not report.error:
+                    thread = await self.fluxer.start_thread(channel_id, str(waiting["id"]), f"Full report: {report.repo}")
+                    if thread:
+                        threaded = True
+                        for part in details:
+                            threaded = bool(await self.fluxer.send_message(thread, "", embeds=[part])) and threaded
+                card = format_validation_short(report) if threaded else format_validation_embed(report)
+                below = []
+                if not fits_one_card(card):
+                    card, below = format_validation_short(report, threaded=False), details
+                if not (waiting and await self.fluxer.replace_with_card(channel_id, str(waiting["id"]), card)):
+                    await self.fluxer.send_message(channel_id, "", embeds=[card], reply_to_message_id=message_id)
+                for part in below:
+                    await self.fluxer.send_message(channel_id, "", embeds=[part])
                 return
 
         if is_external_guild:
