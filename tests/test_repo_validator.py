@@ -5,7 +5,7 @@ from unittest import mock
 
 import httpx
 
-from bot import name_scan, repo_validator
+from bot import git_source, name_scan, repo_validator
 from bot.default_settings import DefaultSetting
 from bot.memory import MemoryStore
 from bot.repo_validator import (
@@ -490,6 +490,7 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         self.hosts.commit(self.ANCHOR, {"src/anchor.rs": "fn anchor() {}\n"})
         self.details = {"default_branch": "main", "license": {"spdx_id": "MIT"}}
         self.status = 200
+        self.answer = lambda _request: self.status
         self.reads = 0  # AI readings of the launch settings
         self.summaries = 0
         self.context: dict = {}
@@ -510,7 +511,7 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
             return "A summary."
 
         self.ai = mock.Mock(enabled=True, _model="m", _chat=chat)
-        transport = httpx.MockTransport(lambda request: httpx.Response(self.status, json=self.details))
+        transport = httpx.MockTransport(lambda request: httpx.Response(self.answer(request), json=self.details))
         for patch in (
             mock.patch("bot.repo_validator.httpx.AsyncClient", side_effect=lambda **kw: real_client(transport=transport)),
             mock.patch("bot.default_settings.read_defaults", new=read_defaults),
@@ -581,6 +582,34 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         self.status = 429  # and now the complete result is good enough
         self.assertEqual((await self._run()).license_spdx, "MIT")
         self.assertEqual(self.reads, 1)
+
+    async def test_only_our_own_private_repositories_can_be_checked(self) -> None:
+        # GitHub answers 404 for a private repository unless the request carries a login that may read it.
+        self.details["private"] = True
+        seen = []
+
+        def answer(request):
+            seen.append((request.url.path, request.headers.get("Authorization")))
+            return 200 if seen[-1][1] == "Bearer secret" else 404
+
+        self.answer = answer
+        ours = PublicRepoValidator(cache_store=self.store, own_repos=["Example/App", "example/closed"], own_token="secret")
+        report = await ours.validate("example/app", deep=True, deepseek=self.ai)
+        self.assertEqual((report.error, report.source_files), ("", 1))
+        # The token can read other private repositories too, so it must not even be tried on them.
+        seen.clear()
+        for other in ("example/other", "example/app2", "https://codeberg.org/example/app"):
+            self.assertIn("not found", (await ours.validate(other, deep=True, deepseek=self.ai)).error)
+        self.assertEqual({login for _path, login in seen}, {None})
+
+    async def test_token_is_not_used_once_our_repository_is_public(self) -> None:
+        seen = []
+        self.answer = lambda request: seen.append(request.headers.get("Authorization")) or 200
+        ours = PublicRepoValidator(cache_store=self.store, own_repos=["example/app"], own_token="secret")
+        with mock.patch("bot.repo_validator.private_access", wraps=git_source.private_access) as access:
+            await ours.validate("example/app", deep=True, deepseek=self.ai)
+        self.assertEqual(seen, [None])
+        self.assertEqual(access.call_args.args[1], "")
 
     async def test_source_on_another_branch_is_found(self) -> None:
         self.hosts.git(self.APP, "branch", "code")

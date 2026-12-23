@@ -40,7 +40,7 @@ Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owne
    - Exact Git blob-SHA matches count as `100%` shared; modified files matching normalized paths (handling nested directories and renamed crate prefixes) have their top 12 largest files fetched and **line-diffed** (ignoring blank lines, comments, and bare `{}` syntax).
 
 4. **Security & External-Guild Isolation:**
-   - **Public-only:** never sends `GITHUB_TOKEN` or any private credential when validating repositories; private repos are rejected.
+   - **Public-only:** repositories are read without credentials and private repos are rejected. One exception: the project's own repositories, listed in `VALIDATE_OWN_REPOS`, can be checked by anyone who may use `!validate` even while they are private, so that people can vet code they cannot read. Results are shown unedited. The bot's token is sent only to GitHub and is never used for another repository.
    - **External Fluxer servers:** only `@Axion !validate <repo>` is enabled (restricted to `Helper`, `Moderator`, `Admin`, `Lead Dev`, `Veteran Tester`, or the bot owner). Zero auto-moderation, strikes, or admin tools run in external servers.
 
 ## Running Tests

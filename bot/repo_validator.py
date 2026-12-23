@@ -7,10 +7,11 @@ Audits any *public* GitHub repository against Axion's own engineering & legal st
 3. Engineering Parity & No-FPS-Cheats (hardcoded downscaling, mip/LOD drops, budget clamps, skipped draws)
 4. Frame-Gen & Upscaling Defaults (frame generation or aggressive upscaling enabled by default)
 
-// INVARIANT (public-only-validation): This module MUST NEVER send `GITHUB_TOKEN` or any
-// private credential to GitHub. All fetches use unauthenticated public endpoints and
-// reject any repo where `private` is true, so external Fluxer servers can never probe
-// private repositories.
+// INVARIANT (public-only-validation): all fetches are unauthenticated and any repo where `private`
+// is true is refused, so nobody can probe private repositories. The one exception is the project's own
+// repositories (`VALIDATE_OWN_REPOS`): anyone who may use `!validate` can check them while they are
+// private, because that is how people can vet code they cannot read. The token can read more than those,
+// so it is never used for another repository, whoever asks.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ import httpx
 
 from . import anchor_snapshot, default_settings, name_scan
 from .deepseek import DeepSeekClient
-from .git_source import GitError, GitRepo, RepoFile, default_branch as remote_default_branch, find_commit, remote_refs
+from .git_source import GitError, GitRepo, RepoFile, default_branch as remote_default_branch, find_commit, private_access, remote_refs
 
 logger = logging.getLogger("axion.repo_validator")
 
@@ -1977,7 +1978,10 @@ def format_validation_report(report: ValidationReport) -> str:
 class PublicRepoValidator:
     """Async public-only GitHub repository validator with per-channel cooldown."""
 
-    def __init__(self, cache_store: Any = None) -> None:
+    def __init__(self, cache_store: Any = None, *, own_repos: Iterable[str] = (), own_token: str = "") -> None:
+        # The project's own repositories, readable with `own_token` while they are private.
+        self._own_repos = frozenset(name.lower() for name in own_repos)
+        self._own_token = own_token
         self._last_run: dict[str, float] = {}
         # Comparison repositories by lower-case spec. `_anchor_versions` keeps the current version under
         # "" and older ones under their tag or commit; all go when the repository gets a new commit.
@@ -2456,7 +2460,7 @@ class PublicRepoValidator:
         allow_mod_scans: bool = True,
         dev_mode: bool = False,
     ) -> ValidationReport:
-        """Fetch public metadata/tree/key files and run Axion's validation rules."""
+        """Fetch metadata/tree/key files and run Axion's validation rules."""
         if channel_id:
             self._last_run[channel_id] = time.monotonic()
 
@@ -2555,7 +2559,7 @@ class PublicRepoValidator:
                     slug = slug[:-4]
         is_github = host == "github.com"
 
-        # INVARIANT (public-only-validation): never send Authorization headers.
+        token = self._own_token if is_github and slug.lower() in self._own_repos else ""
         headers = {
             "Accept": "application/vnd.github+json" if is_github else "application/json",
             "User-Agent": "axion-fluxer-bot-validator/1.0",
@@ -2567,6 +2571,10 @@ class PublicRepoValidator:
         )
         async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
             meta_resp = await client.get(api_repo_url)
+            # Not needed once the repository is public, so the token is tried only after the plain
+            # request was refused (404: GitHub's answer for a private one; 403/429: request limit).
+            if token and meta_resp.status_code in (403, 404, 429):
+                meta_resp = await client.get(api_repo_url, headers={"Authorization": f"Bearer {token}"})
             # Transparent fallback for self-hosted GitLab instances on arbitrary domains
             # when Forgejo/Gitea `/api/v1/repos/` returns 404.
             if meta_resp.status_code == 404 and not is_github:
@@ -2605,7 +2613,8 @@ class PublicRepoValidator:
                 )
 
             meta: dict[str, Any] = meta_resp.json()
-            if meta.get("private") is True:
+            private = meta.get("private") is True
+            if private and not token:
                 return ValidationReport(
                     repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
                     host=host,
@@ -2622,14 +2631,16 @@ class PublicRepoValidator:
             parent = meta.get("parent") if isinstance(meta.get("parent"), dict) else {}
             parent_slug = str(parent.get("full_name") or "").strip()
 
-        return await self._check_repository(
-            host=host, repo=slug, git_url=f"https://{host}/{slug}.git",
-            branch=requested_branch or str(meta.get("default_branch") or "main"), branch_requested=bool(requested_branch),
-            license_spdx=license_spdx, description=str(meta.get("description") or ""),
-            parent_spec=(parent_slug if is_github else f"https://{host}/{parent_slug}") if parent_slug else "",
-            deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
-            allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
-        )
+        git_url = f"https://{host}/{slug}.git"
+        with private_access(git_url, token if private else ""):
+            return await self._check_repository(
+                host=host, repo=slug, git_url=git_url,
+                branch=requested_branch or str(meta.get("default_branch") or "main"), branch_requested=bool(requested_branch),
+                license_spdx=license_spdx, description=str(meta.get("description") or ""),
+                parent_spec=(parent_slug if is_github else f"https://{host}/{parent_slug}") if parent_slug else "",
+                deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
+                allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
+            )
 
     async def _check_repository(
         self,
@@ -2652,10 +2663,10 @@ class PublicRepoValidator:
         url: str = "",
         details_known: bool = True,
     ) -> ValidationReport:
-        """Download one public repository and check it. The same for every host.
+        """Download one repository and check it. The same for every host.
 
-        INVARIANT: only public repositories are checked. Callers refuse private ones, and git is given
-        no credentials, so a download that works proves it as well. `details_known` is False when the
+        INVARIANT: callers refuse private repositories, and git has no credentials except for the
+        project's own ones, so a download that works proves that it may be shown. `details_known` is False when the
         host's API did not answer.
         """
         display = display or repo

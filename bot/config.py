@@ -52,6 +52,8 @@ class Config:
     docs_dir: str = "/app/docs_public"
     github_repo: str = "CaullenOmdahl/Axion"
     github_token: str = ""
+    # Our own repositories that anyone may `!validate` while they are private.
+    validate_own_repos: frozenset[str] = frozenset()
 
     # DeepSeek V4.1 via Command Code Provider API (OpenAI-compatible endpoint)
     deepseek_api_key: str = ""
@@ -89,6 +91,11 @@ class Config:
             docs_dir=os.environ.get("DOCS_DIR", "/app/docs_public").strip(),
             github_repo=os.environ.get("GITHUB_REPO", "CaullenOmdahl/Axion").strip(),
             github_token=os.environ.get("GITHUB_TOKEN", "").strip(),
+            validate_own_repos=frozenset(
+                name.strip()
+                for name in os.environ.get("VALIDATE_OWN_REPOS", os.environ.get("GITHUB_REPO", "CaullenOmdahl/Axion")).split(",")
+                if name.strip()
+            ),
             deepseek_api_key=os.environ.get("DEEPSEEK_API_KEY", "").strip(),
             deepseek_base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.commandcode.ai/provider/v1").rstrip("/"),
             deepseek_model=os.environ.get("DEEPSEEK_MODEL", "deepseek/deepseek-v4.1-flash").strip(),

@@ -4,13 +4,16 @@ Why git and not the hosts' web APIs: it works the same on GitHub, GitLab, Forgej
 a few requests instead of hundreds, and is not subject to their API limits.
 
 INVARIANT: repositories are untrusted. They are fetched into a bare repository and only read with
-`ls-tree` and `cat-file`; nothing is checked out, no hook, filter or submodule can run, and no
-credentials or user settings are visible to git.
+`ls-tree` and `cat-file`; nothing is checked out, no hook, filter or submodule can run, and no user
+settings are visible to git. It gets no credentials either, except inside `private_access`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+import contextvars
 import logging
 import os
 import re
@@ -35,6 +38,21 @@ _GIT = (
 )
 
 
+# `(repository URL, token)` while the project's own private repository is read. A context variable, so a
+# check running at the same time for somebody else never sees it.
+_ACCESS: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar("axion_git_access", default=None)
+
+
+@contextlib.contextmanager
+def private_access(url: str, token: str) -> Iterator[None]:
+    """Let git read the one private repository at `url` with `token`. Without a token nothing changes."""
+    previous = _ACCESS.set((url, token) if token else None)
+    try:
+        yield
+    finally:
+        _ACCESS.reset(previous)
+
+
 class GitError(Exception):
     """A git command failed, timed out or went over a limit."""
 
@@ -47,11 +65,24 @@ class RepoFile:
 
 
 def _env() -> dict[str, str]:
-    return {
+    env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "LC_ALL": "C",
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https",
     }
+    access = _ACCESS.get()
+    if access:
+        url, token = access
+        login = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        # INVARIANT: the header is bound to this one URL, so comparison repositories read during the
+        # same check never get it, and redirects are off so that no other address does. It goes through
+        # the environment because command lines are visible to other processes.
+        env |= {
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": f"http.{url}.extraHeader", "GIT_CONFIG_VALUE_0": f"Authorization: Basic {login}",
+            "GIT_CONFIG_KEY_1": f"http.{url}.followRedirects", "GIT_CONFIG_VALUE_1": "false",
+        }
+    return env
 
 
 def _size_of(folder: Path) -> int:

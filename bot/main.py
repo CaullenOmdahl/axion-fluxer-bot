@@ -100,7 +100,8 @@ class AxionBot:
         )
         self.strikes = StrikeStore(cfg.strike_db_path)
         self.memory = MemoryStore(cfg.memory_db_path)
-        self.validator = PublicRepoValidator(cache_store=self.memory)
+        self.validator = PublicRepoValidator(
+            cache_store=self.memory, own_repos=cfg.validate_own_repos, own_token=cfg.github_token)
         self.repo = RepoKnowledge(cfg.docs_dir, cfg.github_repo, cfg.github_token)
         self.admin = AdminTools(self.fluxer, self.strikes, self.memory, cfg)
         self.tools = ToolExecutor(
@@ -505,6 +506,7 @@ class AxionBot:
                     allow_mod_scans=(is_dm or guild_id not in self.cfg.mod_scans_disabled_guild_ids),
                     dev_mode=is_dev,
                 )
+                # Shown as it is, also for our own repositories: editing a result would defeat its purpose.
                 card = format_validation_embed(report)
                 if waiting and await self.fluxer.replace_with_card(channel_id, str(waiting["id"]), card):
                     return
