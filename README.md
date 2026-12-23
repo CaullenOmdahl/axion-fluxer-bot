@@ -11,7 +11,7 @@ Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owne
 ### Deterministic Scoring Rubric (`bot/repo_validator.py`)
 
 1. **Hardware Fidelity (`100/100` → `0/100`):**
-   - Scores the picture quality a **new user gets on first launch**, not every option in the code.
+   - Scores the picture quality a **new user gets on first launch**, not every option in the code. Where a preset depends on the card, a 12 GB card is assumed, and the result card says so.
    - An AI investigates the whole repository with read-only tools (list, search, read) and reports the settings in force (`bot/default_settings.py`). It follows launchers, scripts, first-run presets and the project's own meaning of names such as "performance".
    - Every value must quote real lines of the repository, and every penalty needs a second, separate check. A value whose size the code never states is listed but not scored.
    - Fixed prices, so equal builds get equal scores:

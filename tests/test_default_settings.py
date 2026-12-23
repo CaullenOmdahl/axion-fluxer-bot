@@ -111,6 +111,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         text = json.dumps(format_validation_embed(report), ensure_ascii=False)
         self.assertIn("Launch Quality Settings", text)
         self.assertIn("Texture levels: `1`", text)
+        self.assertIn("Default settings on a 12 GB card", text)  # the score says what it covers
 
     async def test_batch_tools_read_and_search_many(self) -> None:
         model = ScriptedModel(

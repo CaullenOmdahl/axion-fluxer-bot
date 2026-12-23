@@ -1752,6 +1752,11 @@ def _eli5_summary(report: ValidationReport) -> str:
     return "\n".join(bullets)
 
 
+# What the fidelity score covers, shown beside it so 100 is not read as "identical to the console on
+# every card". INVARIANT: matches the card size the AI is told to assume in `default_settings.py`.
+_FIDELITY_SCOPE = "*Default settings on a 12 GB card*"
+
+
 def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
     """Build a polished, color-coded Fluxer rich embed with an ELI5 summary."""
     from datetime import datetime, timezone
@@ -1839,7 +1844,7 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
         if no_source
         else f"**`N/A`**\n{report.fidelity_unverified}"
         if report.fidelity_unverified
-        else f"**`{report.fidelity_score}/100`**\n{_score_bar(report.fidelity_score, invert=False)}"
+        else f"**`{report.fidelity_score}/100`**\n{_score_bar(report.fidelity_score, invert=False)}\n{_FIDELITY_SCOPE}"
     )
     fields = [
         {
@@ -1945,7 +1950,7 @@ def format_validation_report(report: ValidationReport) -> str:
     badge = {"PASS": "PASS", "WARN": "WARN", "FAIL": "FAIL"}.get(report.overall_status, report.overall_status)
     lines = [
         f"**Repo Validation — `{report.repo}` (`{report.default_branch}`) — `{badge}`**",
-        f"Hardware Fidelity: **`{'N/A' if report.fidelity_unverified else str(report.fidelity_score) + '/100'}`** · DMCA Risk: **`{report.dmca_risk_score}/100`** · License: `{report.license_spdx}` · Tree: `{report.tree_entries}` files · Sampled: `{report.files_scanned}` files",
+        f"Hardware Fidelity: **`{'N/A' if report.fidelity_unverified else str(report.fidelity_score) + '/100'}`**{'' if report.fidelity_unverified else ' (default settings on a 12 GB card)'} · DMCA Risk: **`{report.dmca_risk_score}/100`** · License: `{report.license_spdx}` · Tree: `{report.tree_entries}` files · Sampled: `{report.files_scanned}` files",
         "",
         f"- **DMCA / Asset Policy:** `{report.category_status('dmca')}`",
         f"- **License Adherence (`{report.license_spdx}`):** `{report.category_status('license')}`",
