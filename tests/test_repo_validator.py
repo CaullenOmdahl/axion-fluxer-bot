@@ -1,6 +1,13 @@
+import os
+import tempfile
 import unittest
+from unittest import mock
 
+import httpx
+
+from bot.memory import MemoryStore
 from bot.repo_validator import (
+    PublicRepoValidator,
     ValidationReport,
     _deterministic_remediation,
     _is_mod_repo,
@@ -466,6 +473,102 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertIn("Source Code", bin_rem)
         self.assertIn("Precompiled Binaries", bin_rem)
         self.assertIn("License", bin_rem)
+
+
+class ValidationCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_result_cache_follows_current_head(self) -> None:
+        first_head = "a" * 40
+        second_head = "b" * 40
+        head = {"sha": first_head}
+        calls = {"tree": 0, "raw": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            host, path = request.url.host, request.url.path
+            if host == "api.github.com" and path == "/repos/example/cache-repo":
+                return httpx.Response(200, json={
+                    "default_branch": "main",
+                    "private": False,
+                    "license": {"spdx_id": "MIT"},
+                })
+            if host == "api.github.com" and path == "/repos/example/cache-repo/commits":
+                return httpx.Response(200, json=[{"sha": head["sha"]}])
+            if host == "api.github.com" and "/git/trees/" in path:
+                calls["tree"] += 1
+                tree = [{
+                    "path": "src/main.rs",
+                    "type": "blob",
+                    "sha": "blob-1" if head["sha"] == first_head else "blob-1-changed",
+                    "size": 24,
+                }]
+                if head["sha"] != first_head:
+                    tree.append({"path": "src/other.rs", "type": "blob", "sha": "blob-2", "size": 12})
+                return httpx.Response(200, json={"tree": tree})
+            if host == "raw.githubusercontent.com":
+                calls["raw"] += 1
+                return httpx.Response(200, text="pub const render_scale: f32 = 1.0;\n")
+            return httpx.Response(404)
+
+        real_client = httpx.AsyncClient
+
+        def client_factory(*args, **kwargs):
+            return real_client(
+                transport=httpx.MockTransport(handler),
+                timeout=kwargs.get("timeout", 15.0),
+                headers=kwargs.get("headers") or {},
+                follow_redirects=bool(kwargs.get("follow_redirects")),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "memory.db")
+            store = MemoryStore(db_path)
+            reopened: MemoryStore | None = None
+            try:
+                validator = PublicRepoValidator(cache_store=store)
+                settings_stage = mock.AsyncMock()
+                ai_stage = mock.AsyncMock()
+                with (
+                    mock.patch("bot.repo_validator.httpx.AsyncClient", side_effect=client_factory),
+                    mock.patch.object(PublicRepoValidator, "_get_reference_trees", new=mock.AsyncMock(return_value={})),
+                    mock.patch("bot.repo_validator.apply_default_settings", new=settings_stage),
+                    mock.patch("bot.repo_validator._populate_ai_sections", new=ai_stage),
+                ):
+                    first = await validator.validate("example/cache-repo")
+                    first_calls = dict(calls)
+                    second = await validator.validate("example/cache-repo")
+                    self.assertEqual(second, first)
+                    self.assertEqual(calls, first_calls)
+                    self.assertEqual(settings_stage.await_count, 1)
+                    self.assertEqual(ai_stage.await_count, 1)
+
+                    # A reopened store/validator simulates a bot restart on the same volume DB.
+                    reopened = MemoryStore(db_path)
+                    restarted = PublicRepoValidator(cache_store=reopened)
+                    third = await restarted.validate("example/cache-repo")
+                    self.assertEqual(third, first)
+                    self.assertEqual(calls, first_calls)
+                    self.assertEqual(settings_stage.await_count, 1)
+                    self.assertEqual(ai_stage.await_count, 1)
+
+                    head["sha"] = second_head
+                    fourth = await validator.validate("example/cache-repo")
+                    self.assertIsNot(fourth, first)
+                    self.assertGreater(calls["tree"], first_calls["tree"])
+                    self.assertEqual(settings_stage.await_count, 2)
+                    self.assertEqual(ai_stage.await_count, 2)
+
+                    # The new HEAD run gets the prior report + changed source paths as context.
+                    kwargs = settings_stage.await_args.kwargs
+                    self.assertIsNotNone(kwargs["previous_report"])
+                    self.assertEqual(kwargs["previous_head"], first_head)
+                    self.assertEqual(kwargs["changed_paths"], ["src/main.rs", "src/other.rs"])
+                    ai_kwargs = ai_stage.await_args.kwargs
+                    self.assertIsNotNone(ai_kwargs["previous_report"])
+                    self.assertEqual(ai_kwargs["previous_head"], first_head)
+                    self.assertEqual(ai_kwargs["changed_paths"], ["src/main.rs", "src/other.rs"])
+            finally:
+                store.close()
+                if reopened is not None:
+                    reopened.close()
 
 
 if __name__ == "__main__":

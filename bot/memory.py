@@ -93,6 +93,24 @@ class MemoryStore:
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS validation_cache (
+                cache_key TEXT PRIMARY KEY,
+                scope_key TEXT NOT NULL,
+                host TEXT NOT NULL,
+                repo TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                stored_at INTEGER NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_validation_cache_scope "
+            "ON validation_cache (scope_key, stored_at DESC)"
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -297,3 +315,77 @@ class MemoryStore:
         )
         self._conn.commit()
         return cur.rowcount > 0
+
+    # --- Validator Result Cache ---
+
+    def get_validation_cache(self, cache_key: str) -> tuple[int, str] | None:
+        """Return `(stored_at, payload)` for one exact cache key."""
+        row = self._conn.execute(
+            "SELECT stored_at, payload FROM validation_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+        return (int(row[0]), str(row[1])) if row else None
+
+    def get_latest_validation_cache(
+        self, scope_key: str, *, exclude_head_sha: str, min_stored_at: int
+    ) -> tuple[str, int, str] | None:
+        """Return the freshest prior-head `(head_sha, stored_at, payload)` for a repo/options scope."""
+        row = self._conn.execute(
+            """
+            SELECT head_sha, stored_at, payload
+            FROM validation_cache
+            WHERE scope_key = ? AND head_sha <> ? AND stored_at >= ?
+            ORDER BY stored_at DESC
+            LIMIT 1
+            """,
+            (scope_key, exclude_head_sha.lower(), min_stored_at),
+        ).fetchone()
+        return (str(row[0]), int(row[1]), str(row[2])) if row else None
+
+    def put_validation_cache(
+        self,
+        *,
+        cache_key: str,
+        scope_key: str,
+        host: str,
+        repo: str,
+        branch: str,
+        head_sha: str,
+        payload: str,
+        stored_at: int,
+        ttl_seconds: float,
+        max_entries: int,
+    ) -> None:
+        """Upsert a validation result and prune expired/excess rows."""
+        self._conn.execute(
+            """
+            INSERT INTO validation_cache
+                (cache_key, scope_key, host, repo, branch, head_sha, payload, stored_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                scope_key = excluded.scope_key,
+                host = excluded.host,
+                repo = excluded.repo,
+                branch = excluded.branch,
+                head_sha = excluded.head_sha,
+                payload = excluded.payload,
+                stored_at = excluded.stored_at
+            """,
+            (cache_key, scope_key, host, repo, branch, head_sha, payload, stored_at),
+        )
+        self._conn.execute(
+            "DELETE FROM validation_cache WHERE stored_at < ?",
+            (int(stored_at - ttl_seconds),),
+        )
+        self._conn.execute(
+            """
+            DELETE FROM validation_cache
+            WHERE cache_key NOT IN (
+                SELECT cache_key FROM validation_cache
+                ORDER BY stored_at DESC
+                LIMIT ?
+            )
+            """,
+            (max_entries,),
+        )
+        self._conn.commit()

@@ -11,10 +11,16 @@ Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owne
 ### Deterministic Scoring Rubric (`bot/repo_validator.py`)
 
 1. **Hardware Fidelity (`100/100` → `0/100`):**
-   - Starts at `100/100` and deducts points only for negative deviations from console hardware defaults:
-     - Hardcoded downscaling below console-native (`< 0.66`, e.g., `0.50`, `force_low_res = true`, `skip_draw = true`, `fps_multiplier >= 2`): **`-20` each** (cap `-60`).
-     - Frame generation or aggressive upscaling **enabled by default**: **`-25` each** (cap `-50`).
-   - Safe native/console defaults (`1.0`, `0.67` FSR Quality `1440p → 4K`, `false`, `Off`, `Disabled`) and opt-in toggles/struct fields are **never penalized**.
+   - Scores the picture quality a **new user gets on first launch**, not every option in the code.
+   - An AI investigates the whole repository with read-only tools (list, search, read) and reports the settings in force (`bot/default_settings.py`). It follows launchers, scripts, first-run presets and the project's own meaning of names such as "performance".
+   - Every value must quote real lines of the repository, and every penalty needs a second, separate check. A value whose size the code never states is listed but not scored.
+   - Fixed prices, so equal builds get equal scores:
+     - Render scale: below `0.66` **`-10`**, `0.50` or less **`-20`**, `0.34` or less **`-30`**. `0.67` (1440p to 4K) is console level.
+     - Dropped texture levels or blurrier texture bias: **`-20` per level** (cap `-40`). Half-size textures `-20`, quarter-size `-30`.
+     - Texture size limit `-15`/`-30`, small texture memory budget `-10`/`-20`, shorter detail distance `-10`/`-20`, lower effect quality `-5` to `-15`, half-size interface `-10`.
+     - Ray tracing off **`-15`**, frame generation on **`-25`**.
+   - Hardcoded cheats in sampled files (`skip_draw = true`, `force_low_res = true`, `fps_multiplier >= 2`): **`-20` each** (cap `-60`).
+   - When the settings cannot be read or none are found, the score is **`N/A`**, never a false `100/100`. A possible reduction that the second check cannot confirm is also shown as **`N/A`** rather than scored.
    - Repositories with `0` source code files report **`N/A (No source code)`** and **`WARN`** (never a false `100/100 PASS`).
    - If the default branch is a landing page with `0` source files, the validator automatically inspects other branches to find and audit the real source branch.
 

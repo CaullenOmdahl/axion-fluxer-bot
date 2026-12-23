@@ -100,7 +100,7 @@ class AxionBot:
         )
         self.strikes = StrikeStore(cfg.strike_db_path)
         self.memory = MemoryStore(cfg.memory_db_path)
-        self.validator = PublicRepoValidator()
+        self.validator = PublicRepoValidator(cache_store=self.memory)
         self.repo = RepoKnowledge(cfg.docs_dir, cfg.github_repo, cfg.github_token)
         self.admin = AdminTools(self.fluxer, self.strikes, self.memory, cfg)
         self.tools = ToolExecutor(
@@ -489,6 +489,12 @@ class AxionBot:
                         reply_to_message_id=message_id,
                     )
                     return
+                # Reading the launch settings takes minutes, so say that it is running.
+                waiting = await self.fluxer.send_message(
+                    channel_id,
+                    f"Checking `{val_repo}`. This can take several minutes; the result will replace this message.",
+                    reply_to_message_id=message_id,
+                )
                 report = await self.validator.validate(
                     val_repo,
                     channel_id=channel_id,
@@ -499,12 +505,10 @@ class AxionBot:
                     allow_mod_scans=(is_dm or guild_id not in self.cfg.mod_scans_disabled_guild_ids),
                     dev_mode=is_dev,
                 )
-                await self.fluxer.send_message(
-                    channel_id,
-                    "",
-                    embeds=[format_validation_embed(report)],
-                    reply_to_message_id=message_id,
-                )
+                card = format_validation_embed(report)
+                if waiting and await self.fluxer.replace_with_card(channel_id, str(waiting["id"]), card):
+                    return
+                await self.fluxer.send_message(channel_id, "", embeds=[card], reply_to_message_id=message_id)
                 return
 
         if is_external_guild:

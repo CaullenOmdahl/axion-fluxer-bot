@@ -8,9 +8,11 @@ The moderation classifier only emits structured JSON and never executes tools.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,24 @@ from typing import Any
 import httpx
 
 logger = logging.getLogger("axion.deepseek")
+
+
+def _usage_numbers(usage: dict[str, Any] | None) -> tuple[int, int, int, int]:
+    """(input, output, cached input, reasoning output) for OpenAI and DeepSeek spellings."""
+    usage = usage or {}
+    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    prompt_details = usage.get("prompt_tokens_details") or {}
+    completion_details = usage.get("completion_tokens_details") or {}
+    cached = int(
+        usage.get("prompt_cache_hit_tokens")
+        or prompt_details.get("cached_tokens")
+        or usage.get("cache_read_input_tokens")
+        or 0
+    )
+    reasoning = int(completion_details.get("reasoning_tokens") or usage.get("reasoning_tokens") or 0)
+    return prompt, completion, cached, reasoning
+
 
 MODERATION_SYSTEM_PROMPT = """You are the automated legal-hygiene and rule-enforcement classifier for the Axion community (a clean-room, source-available Rust/GPU engineering project).
 
@@ -204,6 +224,120 @@ class DeepSeekClient:
         resp.raise_for_status()
         data = resp.json()
         return str(data["choices"][0]["message"]["content"]).strip()
+
+    async def investigate(
+        self,
+        system_prompt: str,
+        user_content: str,
+        tools: list[dict[str, Any]],
+        execute: Any,
+        finish_tool: str,
+        max_rounds: int,
+        max_seconds: float,
+    ) -> None:
+        """Let the model call read-only `tools` until `execute` reports that it is finished.
+
+        `execute(name, args)` returns (tool output, finished). Raises on API faults; returning
+        without a finished call means the model ran out of rounds or time. Near either limit only
+        `finish_tool` is offered: a thorough model otherwise searches until its findings are lost.
+        """
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+        finish_only = [t for t in tools if t["function"]["name"] == finish_tool]
+        started, warned, last_calls = time.monotonic(), False, 4
+        rounds_done, done = 0, False
+        totals = [0, 0, 0, 0]  # input, output, cached input, reasoning output
+        try:
+            for round_idx in range(max_rounds):
+                spent = max((time.monotonic() - started) / max_seconds, round_idx / max(1, max_rounds - 4))
+                closing = spent >= 0.8
+                if closing:
+                    if last_calls == 4:
+                        messages.append({"role": "user", "content": f"[System: searching is over. Call `{finish_tool}` now with what you confirmed; use null for a value you could not confirm.]"})
+                    last_calls -= 1
+                    if last_calls < 0:
+                        return
+                elif spent >= 0.55 and not warned:
+                    warned = True
+                    messages.append({"role": "user", "content": f"[System: over half of your time is used. Settle the open points that matter most, then call `{finish_tool}`.]"})
+                payload: dict[str, Any] = {
+                    "model": self._model, "messages": messages, "tools": finish_only if closing else tools, "tool_choice": "auto",
+                    "temperature": 0.1, "max_tokens": 16000,
+                }
+                if self._is_commandcode():
+                    # Command Code's catalog for DeepSeek V4.1 lists off/low/high/max. DeepSeek
+                    # maps `medium` to high for compatibility, but it is not a native level.
+                    payload["reasoning_effort"] = "high"
+                    payload["parallel_tool_calls"] = True
+                # One slow or refused request must not throw away minutes of findings.
+                for attempt in range(2):
+                    try:
+                        resp = await self._http.post(
+                            f"{self._base_url}/chat/completions",
+                            headers={"Authorization": f"Bearer {self._api_key}"},
+                            json=payload,
+                            timeout=90.0,
+                        )
+                        if resp.status_code != 429 and resp.status_code < 500:
+                            break
+                        problem = f"HTTP {resp.status_code}"
+                    except httpx.TransportError as exc:  # includes timeouts
+                        problem = repr(exc)
+                        if attempt == 1:
+                            raise
+                    logger.warning("Investigation step failed (try %d): %s", attempt + 1, problem)
+                    await asyncio.sleep(3 * (attempt + 1))
+                resp.raise_for_status()
+                data = resp.json()
+                rounds_done += 1
+                usage = _usage_numbers(data.get("usage"))
+                totals = [a + b for a, b in zip(totals, usage)]
+                logger.debug(
+                    "Investigation round %d: input=%d cached=%d output=%d reasoning=%d",
+                    round_idx + 1, usage[0], usage[2], usage[1], usage[3],
+                )
+                choice = data["choices"][0]
+                msg = choice["message"]
+                # A cut-off tool call has incomplete arguments, so it must not run.
+                calls = [] if choice.get("finish_reason") == "length" else msg.get("tool_calls") or []
+                if not calls:
+                    messages.append({"role": "assistant", "content": str(msg.get("content") or "(no answer)")})
+                    messages.append({"role": "user", "content": f"[System: finish by calling `{finish_tool}`.]"})
+                    continue
+                messages.append(msg)
+
+                async def run_call(index: int, call: dict[str, Any]) -> tuple[dict[str, Any], str, bool]:
+                    fn = call.get("function") or {}
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    try:
+                        output, finished = await execute(str(fn.get("name", "")), args if isinstance(args, dict) else {})
+                    except Exception as exc:  # a tool failure must not lose the conversation
+                        logger.warning("Investigation tool %s failed: %r", fn.get("name"), exc)
+                        return call, f"Tool failed: {exc}", False
+                    return call, str(output), bool(finished)
+
+                # The endpoint supports parallel calls; run all of them before the next round.
+                results = await asyncio.gather(*(run_call(i, call) for i, call in enumerate(calls)))
+                for index, (call, output, finished) in enumerate(results):
+                    if finished:
+                        done = True
+                        return
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call.get("id") or f"call-{round_idx}-{index}",
+                        "content": output,
+                    })
+        finally:
+            logger.info(
+                "Investigation %s: %d rounds, input=%d cached=%d output=%d reasoning=%d, %.1fs",
+                "finished" if done else "stopped", rounds_done,
+                totals[0], totals[2], totals[1], totals[3], time.monotonic() - started,
+            )
 
     async def search_web(self, question: str) -> str:
         """
@@ -400,14 +534,11 @@ class DeepSeekClient:
                 return f"{partial}\n\n*(The AI service stopped answering, so this may be incomplete. Please try again.)*".strip()
 
             usage = data.get("usage") or {}
-            cache_hit = usage.get("prompt_cache_hit_tokens", 0)
-            cache_miss = usage.get("prompt_cache_miss_tokens", 0)
-            if cache_hit or cache_miss:
+            prompt_tokens, output_tokens, cached_tokens, reasoning_tokens = _usage_numbers(usage)
+            if prompt_tokens or output_tokens:
                 logger.info(
-                    "DeepSeek token cache: hit=%s miss=%s completion=%s",
-                    cache_hit,
-                    cache_miss,
-                    usage.get("completion_tokens", 0),
+                    "DeepSeek usage: input=%s cached=%s output=%s reasoning=%s",
+                    prompt_tokens, cached_tokens, output_tokens, reasoning_tokens,
                 )
 
             choice = data["choices"][0]

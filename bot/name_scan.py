@@ -19,6 +19,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO, Callable, Iterable
 
+from .default_settings import RepoFiles
+
 logger = logging.getLogger("axion.name_scan")
 
 # The initials are written as character classes so that this public file does not itself contain
@@ -49,10 +51,13 @@ class NameScan:
 
     locations: list[str] = field(default_factory=list)  # `path:line`, or `path` for a file name
     complete: bool = True
+    # The same single pass keeps the text for the AI that reads the launch settings.
+    files: RepoFiles = field(default_factory=RepoFiles)
 
     def add_text(self, path: str, text: str) -> None:
         if path.rsplit("/", 1)[-1].lower() in _SKIP_NAMES:
             return
+        self.files.add_text(path, text)
         # A whole-text search first: nearly every file has no match, and this skips the line loop.
         if not GAME_NAME_RE.search(text):
             return

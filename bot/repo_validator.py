@@ -16,6 +16,7 @@ Audits any *public* GitHub repository against Axion's own engineering & legal st
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -26,7 +27,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import anchor_snapshot, name_scan
+from . import anchor_snapshot, default_settings, name_scan
 
 logger = logging.getLogger("axion.repo_validator")
 
@@ -327,6 +328,15 @@ REFERENCE_REPOS: tuple[tuple[str, str], ...] = (
     ("Larp", "larp-more-better/larp-more-better"),
 )
 _REF_CACHE_TTL_SECONDS = 6 * 3600.0
+# Full validation reports cached on the volume-backed SQLite store per resolved HEAD so repeat
+# `!validate` calls on an unchanged commit reuse the expensive file/model pass. A new commit
+# loads the latest prior report for the same scope as investigation context plus changed files.
+# Options, custom anchors, and the AI model are part of the key; bump the version when scoring
+# rules or prompts change.
+_RESULT_CACHE_TTL_SECONDS = 6 * 3600.0
+_RESULT_CACHE_BASELINE_TTL_SECONDS = 14 * 24 * 3600.0
+_RESULT_CACHE_MAX_ENTRIES = 256
+_RESULT_CACHE_VERSION = "validation-v2"
 
 # Role names (case-insensitive) authorized to invoke `!validate` in any guild.
 ALLOWED_VALIDATOR_ROLE_NAMES: frozenset[str] = frozenset({
@@ -372,6 +382,8 @@ class Finding:
     detail: str
     # True for a finding that sets the DMCA risk to 100 by itself (the game is named).
     max_risk: bool = False
+    # Fidelity points this finding costs; None uses the fixed price of its category.
+    points: int | None = None
 
 
 @dataclass
@@ -398,6 +410,10 @@ class ValidationReport:
     remediation: str = ""
     # False when some files could not be read for the game-name check.
     name_scan_complete: bool = True
+    # Launch defaults read by the AI: None when they were not or could not be read.
+    default_settings: list[default_settings.DefaultSetting] | None = None
+    # True once reading them was attempted, so a report can say that it failed.
+    settings_attempted: bool = False
 
     @property
     def overall_status(self) -> str:
@@ -426,12 +442,25 @@ class ValidationReport:
         - Frame-gen / upscaling knob (`framegen` WARN): -5 each (cap -15)
         - Hardcoded downscale / FPS cheat (`parity` FAIL): -20 each (cap -60)
         - Potential downscale / budget / LOD clamp (`parity` WARN): -10 each (cap -40)
+        - Launch defaults read by the AI: the price in `default_settings.price`, no cap
         """
-        fg_fail = min(50, 25 * sum(1 for f in self.findings if f.category == "framegen" and f.severity == "FAIL"))
-        fg_warn = min(15, 5 * sum(1 for f in self.findings if f.category == "framegen" and f.severity == "WARN"))
-        par_fail = min(60, 20 * sum(1 for f in self.findings if f.category == "parity" and f.severity == "FAIL"))
-        par_warn = min(40, 10 * sum(1 for f in self.findings if f.category == "parity" and f.severity == "WARN"))
-        return max(0, 100 - (fg_fail + fg_warn + par_fail + par_warn))
+        priced = sum(f.points for f in self.findings if f.points is not None)
+        fg_fail = min(50, 25 * sum(1 for f in self.findings if f.points is None and f.category == "framegen" and f.severity == "FAIL"))
+        fg_warn = min(15, 5 * sum(1 for f in self.findings if f.points is None and f.category == "framegen" and f.severity == "WARN"))
+        par_fail = min(60, 20 * sum(1 for f in self.findings if f.points is None and f.category == "parity" and f.severity == "FAIL"))
+        par_warn = min(40, 10 * sum(1 for f in self.findings if f.points is None and f.category == "parity" and f.severity == "WARN"))
+        return max(0, 100 - (fg_fail + fg_warn + par_fail + par_warn + priced))
+
+    @property
+    def fidelity_unverified(self) -> str:
+        """Why a clean fidelity score would prove nothing, or an empty string."""
+        if not self.settings_attempted or self.fidelity_score < 100:
+            return ""
+        if any(s.unsettled for s in self.default_settings or []):
+            return "A possible reduction could not be confirmed"
+        if self.default_settings:
+            return ""
+        return "Launch settings could not be read" if self.default_settings is None else "No launch quality settings found"
 
     @property
     def dmca_risk_score(self) -> int:
@@ -462,6 +491,129 @@ class ValidationReport:
         sec_fail = 45 * sum(1 for f in self.findings if f.category == "security" and f.severity == "FAIL")
         sec_warn = min(40, 20 * sum(1 for f in self.findings if f.category == "security" and f.severity == "WARN"))
         return min(100, sec_fail + sec_warn)
+
+
+def _validation_report_to_dict(report: ValidationReport) -> dict[str, Any]:
+    """Serialize a validation report for the persistent SQLite cache."""
+    return {
+        "repo": report.repo,
+        "default_branch": report.default_branch,
+        "license_spdx": report.license_spdx,
+        "files_scanned": report.files_scanned,
+        "tree_entries": report.tree_entries,
+        "findings": [
+            {
+                "category": f.category,
+                "severity": f.severity,
+                "location": f.location,
+                "detail": f.detail,
+                "max_risk": f.max_risk,
+                "points": f.points,
+            }
+            for f in report.findings
+        ],
+        "error": report.error,
+        "deep": report.deep,
+        "deep_summary": report.deep_summary,
+        "host": report.host,
+        "url": report.url,
+        "source_files": report.source_files,
+        "overlap_matches": [list(m) for m in report.overlap_matches],
+        "novel_code_pct": report.novel_code_pct,
+        "is_mod": report.is_mod,
+        "security_capabilities": [list(c) for c in report.security_capabilities],
+        "dev_mode": report.dev_mode,
+        "remediation": report.remediation,
+        "name_scan_complete": report.name_scan_complete,
+        "default_settings": (
+            [
+                {
+                    "kind": s.kind,
+                    "name": s.name,
+                    "shown": s.shown,
+                    "effect": s.effect,
+                    "points": s.points,
+                    "location": s.location,
+                    "why": s.why,
+                    "unsettled": s.unsettled,
+                    "judged": s.judged,
+                    "quotes": list(s.quotes),
+                }
+                for s in report.default_settings
+            ]
+            if report.default_settings is not None
+            else None
+        ),
+        "settings_attempted": report.settings_attempted,
+    }
+
+
+def _validation_report_from_dict(data: dict[str, Any]) -> ValidationReport:
+    """Rebuild a ValidationReport from cached JSON, keeping typed nested values."""
+    findings = [
+        Finding(
+            category=str(item.get("category") or ""),
+            severity=str(item.get("severity") or ""),
+            location=str(item.get("location") or ""),
+            detail=str(item.get("detail") or ""),
+            max_risk=bool(item.get("max_risk")),
+            points=int(item["points"]) if item.get("points") is not None else None,
+        )
+        for item in (data.get("findings") or [])
+        if isinstance(item, dict)
+    ]
+    raw_settings = data.get("default_settings")
+    settings_list: list[default_settings.DefaultSetting] | None = None
+    if isinstance(raw_settings, list):
+        settings_list = [
+            default_settings.DefaultSetting(
+                kind=str(item.get("kind") or ""),
+                name=str(item.get("name") or ""),
+                shown=str(item.get("shown") or ""),
+                effect=str(item.get("effect") or ""),
+                points=int(item.get("points") or 0),
+                location=str(item.get("location") or ""),
+                why=str(item.get("why") or ""),
+                unsettled=bool(item.get("unsettled")),
+                judged=bool(item.get("judged", True)),
+                quotes=[str(q) for q in (item.get("quotes") or [])],
+            )
+            for item in raw_settings
+            if isinstance(item, dict)
+        ]
+    overlap = [
+        (str(m[0]), str(m[1]), int(m[2]), int(m[3]), float(m[4]))
+        for m in (data.get("overlap_matches") or [])
+        if isinstance(m, list) and len(m) == 5
+    ]
+    capabilities = [
+        (str(c[0]), str(c[1]))
+        for c in (data.get("security_capabilities") or [])
+        if isinstance(c, list) and len(c) == 2
+    ]
+    return ValidationReport(
+        repo=str(data.get("repo") or ""),
+        default_branch=str(data.get("default_branch") or ""),
+        license_spdx=str(data.get("license_spdx") or ""),
+        files_scanned=int(data.get("files_scanned") or 0),
+        tree_entries=int(data.get("tree_entries") or 0),
+        findings=findings,
+        error=str(data.get("error") or ""),
+        deep=bool(data.get("deep")),
+        deep_summary=str(data.get("deep_summary") or ""),
+        host=str(data.get("host") or "github.com"),
+        url=str(data.get("url") or ""),
+        source_files=int(data.get("source_files") or 0),
+        overlap_matches=overlap,
+        novel_code_pct=float(data["novel_code_pct"]) if data.get("novel_code_pct") is not None else None,
+        is_mod=bool(data.get("is_mod")),
+        security_capabilities=capabilities,
+        dev_mode=bool(data.get("dev_mode")),
+        remediation=str(data.get("remediation") or ""),
+        name_scan_complete=bool(data.get("name_scan_complete", True)),
+        default_settings=settings_list,
+        settings_attempted=bool(data.get("settings_attempted")),
+    )
 
 
 @dataclass(frozen=True)
@@ -1364,6 +1516,65 @@ def compute_blob_overlap(
     return matches
 
 
+_SAMPLED_SCALE_RE = re.compile(r"render_scale|resolution_scale|downscale_factor", re.IGNORECASE)
+
+
+async def apply_default_settings(
+    report: ValidationReport,
+    scan: name_scan.NameScan,
+    deepseek: Any,
+    *,
+    previous_report: ValidationReport | None = None,
+    previous_head: str = "",
+    changed_paths: list[str] | None = None,
+) -> None:
+    """Score the picture quality a fresh launch starts with. Mods have no fidelity score."""
+    if report.is_mod or report.source_files == 0:
+        return
+    report.settings_attempted = True
+    previous_settings = None
+    if previous_report is not None and previous_report.default_settings is not None:
+        previous_settings = previous_report.default_settings
+    report.default_settings = await default_settings.read_defaults(
+        report.repo,
+        scan.files,
+        deepseek,
+        previous=previous_settings,
+        previous_head=previous_head,
+        changed_paths=changed_paths,
+    )
+    kinds = {s.kind for s in report.default_settings or [] if s.judged}
+    # The sampled line rules cannot tell a default from an optional preset, so the reading replaces
+    # them for the same setting. INVARIANT: without a reading their findings stay.
+    report.findings = [
+        f for f in report.findings
+        if not (f.category == "parity" and "render_scale" in kinds and _SAMPLED_SCALE_RE.search(f.detail))
+        and not (f.category == "framegen" and "frame_generation" in kinds)
+    ]
+    for setting in report.default_settings or []:
+        if setting.points:
+            report.findings.append(Finding(
+                category="framegen" if setting.kind == "frame_generation" else "parity",
+                severity="FAIL" if setting.points >= 15 else "WARN",
+                location=setting.location,
+                detail=(
+                    f"{default_settings.LABELS[setting.kind]} (`{setting.name}` = `{setting.shown}`): {setting.effect}"
+                    + (f". {setting.why.rstrip('.')}." if setting.why else ".")
+                ),
+                points=setting.points,
+            ))
+
+
+def _settings_lines(report: ValidationReport, limit: int = 12) -> str:
+    """The launch defaults behind the fidelity score, dearest first."""
+    rows = [
+        f"• {default_settings.LABELS[s.kind]}: `{s.shown}` — {s.effect}" + (f" **(-{s.points})**" if s.points else "")
+        for s in report.default_settings or []
+    ]
+    more = f"\n*…and {len(rows) - limit} more.*" if len(rows) > limit else ""
+    return "\n".join(rows[:limit]) + more
+
+
 def apply_name_scan(report: ValidationReport, scan: name_scan.NameScan) -> None:
     """Add the game-name result to a report: one finding however many mentions there are."""
     report.name_scan_complete = scan.complete
@@ -1431,13 +1642,23 @@ def _eli5_summary(report: ValidationReport) -> str:
             bullets.append("• **License:** no standard SPDX license file detected.")
     if parity:
         sample = f"`{parity[0].location}`"
-        bullets.append(f"• **Fidelity:** lowers resolution, LOD, or draw fidelity from hardware defaults ({sample}).")
+        worst = max(parity, key=lambda f: f.points or 0)
+        bullets.append(
+            f"• **Fidelity:** {worst.detail}" if worst.points
+            else f"• **Fidelity:** lowers resolution, LOD, or draw fidelity from hardware defaults ({sample})."
+        )
     if fg:
         sample = f"`{fg[0].location}`"
-        if any(f.severity == "FAIL" for f in fg):
+        read = [f for f in fg if f.points]
+        if read:
+            bullets.append(f"• **Frame-Gen:** {read[0].detail}")
+        elif any(f.severity == "FAIL" for f in fg):
             bullets.append(f"• **Frame-Gen:** frame generation or aggressive upscaling is turned on by default ({sample}).")
         else:
             bullets.append(f"• **Frame-Gen:** custom upscaling/frame-gen setting detected ({sample}).")
+
+    if report.fidelity_unverified:
+        bullets.append(f"• **Fidelity not scored:** {report.fidelity_unverified[0].lower()}{report.fidelity_unverified[1:]}.")
 
     if not bullets:
         if report.is_mod:
@@ -1532,6 +1753,8 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
     fidelity_val = (
         "**`N/A`**\nNo source code"
         if no_source
+        else f"**`N/A`**\n{report.fidelity_unverified}"
+        if report.fidelity_unverified
         else f"**`{report.fidelity_score}/100`**\n{_score_bar(report.fidelity_score, invert=False)}"
     )
     fields = [
@@ -1556,6 +1779,13 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
             "inline": False,
         },
     ]
+
+    if report.default_settings:
+        fields.append({
+            "name": "Launch Quality Settings",
+            "value": _settings_lines(report)[:1000],
+            "inline": False,
+        })
 
     if no_source:
         fields.append({
@@ -1631,7 +1861,7 @@ def format_validation_report(report: ValidationReport) -> str:
     badge = {"PASS": "PASS", "WARN": "WARN", "FAIL": "FAIL"}.get(report.overall_status, report.overall_status)
     lines = [
         f"**Repo Validation — `{report.repo}` (`{report.default_branch}`) — `{badge}`**",
-        f"Hardware Fidelity: **`{report.fidelity_score}/100`** · DMCA Risk: **`{report.dmca_risk_score}/100`** · License: `{report.license_spdx}` · Tree: `{report.tree_entries}` files · Sampled: `{report.files_scanned}` files",
+        f"Hardware Fidelity: **`{'N/A' if report.fidelity_unverified else str(report.fidelity_score) + '/100'}`** · DMCA Risk: **`{report.dmca_risk_score}/100`** · License: `{report.license_spdx}` · Tree: `{report.tree_entries}` files · Sampled: `{report.files_scanned}` files",
         "",
         f"- **DMCA / Asset Policy:** `{report.category_status('dmca')}`",
         f"- **License Adherence (`{report.license_spdx}`):** `{report.category_status('license')}`",
@@ -1658,7 +1888,7 @@ def format_validation_report(report: ValidationReport) -> str:
 class PublicRepoValidator:
     """Async public-only GitHub repository validator with per-channel cooldown."""
 
-    def __init__(self) -> None:
+    def __init__(self, cache_store: Any = None) -> None:
         self._last_run: dict[str, float] = {}
         # Per-anchor (spec_lower, ref) cache: (fetched_at, ref_host, ref_slug, ref_branch, shas, norm_path -> orig_path)
         self._ref_cache: dict[tuple[str, str], tuple[float, str, str, str, set[str], dict[str, str]]] = {}
@@ -1666,6 +1896,213 @@ class PublicRepoValidator:
         self._snap_refs_cache: dict[tuple[str, str], tuple[float, list[tuple[str, str]]]] = {}
         # Saved fingerprints of anchors that are no longer online, by lower-case slug.
         self._snapshots: dict[str, anchor_snapshot.AnchorSnapshot | None] = {}
+        # Volume-backed SQLite cache for full reports and prior-HEAD source blob maps.
+        self._cache_store = cache_store
+
+    def _result_cache_scope_tuple(
+        self,
+        *,
+        host: str,
+        repo: str,
+        branch: str,
+        deep: bool,
+        deepseek: Any,
+        extra_anchors: list[tuple[str, str]] | None,
+        mode: str,
+        allow_mod_scans: bool,
+        dev_mode: bool,
+    ) -> tuple[Any, ...]:
+        """Build the stable repo/options scope shared by all HEADs of one validation config."""
+        model = str(getattr(deepseek, "_model", "") or "") if deepseek is not None else ""
+        enabled = bool(getattr(deepseek, "enabled", False)) if deepseek is not None else False
+        anchors = tuple(sorted({(str(label).lower(), str(spec).lower()) for label, spec in (extra_anchors or [])}))
+        return (
+            _RESULT_CACHE_VERSION,
+            host.lower(),
+            repo.lower(),
+            branch,
+            bool(deep),
+            str(mode),
+            bool(allow_mod_scans),
+            bool(dev_mode),
+            anchors,
+            (model, enabled),
+        )
+
+    def _result_cache_ids(
+        self,
+        *,
+        head_sha: str,
+        host: str,
+        repo: str,
+        branch: str,
+        deep: bool,
+        deepseek: Any,
+        extra_anchors: list[tuple[str, str]] | None,
+        mode: str,
+        allow_mod_scans: bool,
+        dev_mode: bool,
+    ) -> tuple[str, str]:
+        """Return `(exact_head_key, repo_scope_key)` for the SQLite cache."""
+        scope = self._result_cache_scope_tuple(
+            host=host,
+            repo=repo,
+            branch=branch,
+            deep=deep,
+            deepseek=deepseek,
+            extra_anchors=extra_anchors,
+            mode=mode,
+            allow_mod_scans=allow_mod_scans,
+            dev_mode=dev_mode,
+        )
+        scope_key = json.dumps(scope, separators=(",", ":"), ensure_ascii=False)
+        cache_key = json.dumps([*scope, head_sha.lower()], separators=(",", ":"), ensure_ascii=False)
+        return cache_key, scope_key
+
+    @staticmethod
+    def _decode_cached_payload(payload: str) -> tuple[ValidationReport, dict[str, str]] | None:
+        """Decode one cached payload into `(report, source_path -> blob_sha)`."""
+        try:
+            data = json.loads(payload)
+            if not isinstance(data, dict):
+                return None
+            report = _validation_report_from_dict(data.get("report") or {})
+            source_shas: dict[str, str] = {}
+            for item in data.get("source_blobs") or []:
+                if isinstance(item, list) and len(item) >= 2:
+                    source_shas[str(item[0])] = str(item[1])
+            return report, source_shas
+        except Exception as exc:
+            logger.warning("Ignoring corrupt validation cache payload: %s", exc)
+            return None
+
+    def _cached_validation(self, cache_key: str) -> tuple[ValidationReport, dict[str, str]] | None:
+        """Return a cached report + file map when still fresh; misses on expiry or corrupt rows."""
+        if self._cache_store is None or not hasattr(self._cache_store, "get_validation_cache"):
+            return None
+        try:
+            row = self._cache_store.get_validation_cache(cache_key)
+        except Exception as exc:
+            logger.warning("Validation cache read failed: %s", exc)
+            return None
+        if not row:
+            return None
+        stored_at, payload = row
+        if (time.time() - stored_at) >= _RESULT_CACHE_TTL_SECONDS:
+            return None
+        return self._decode_cached_payload(payload)
+
+    def _latest_validation_baseline(
+        self, scope_key: str, current_head: str
+    ) -> tuple[str, ValidationReport, dict[str, str]] | None:
+        """Return `(prior_head, report, file_map)` for the latest cached prior HEAD in this scope."""
+        if self._cache_store is None or not hasattr(self._cache_store, "get_latest_validation_cache"):
+            return None
+        try:
+            row = self._cache_store.get_latest_validation_cache(
+                scope_key,
+                exclude_head_sha=current_head.lower(),
+                min_stored_at=int(time.time() - _RESULT_CACHE_BASELINE_TTL_SECONDS),
+            )
+        except Exception as exc:
+            logger.warning("Validation baseline read failed: %s", exc)
+            return None
+        if not row:
+            return None
+        prior_head, _stored_at, payload = row
+        decoded = self._decode_cached_payload(payload)
+        if decoded is None:
+            return None
+        return prior_head, decoded[0], decoded[1]
+
+    @staticmethod
+    def _changed_source_paths(source_blobs: list[tuple[str, str, int]], previous_shas: dict[str, str]) -> list[str]:
+        """Existing source paths whose Git blob SHA differs from the prior HEAD snapshot."""
+        return sorted(
+            path for path, sha, _size in source_blobs
+            if not sha or previous_shas.get(path) != sha
+        )
+
+    def _remember_validation(
+        self,
+        cache_key: str,
+        scope_key: str,
+        *,
+        host: str,
+        repo: str,
+        branch: str,
+        head_sha: str,
+        report: ValidationReport,
+        source_blobs: list[tuple[str, str, int]],
+    ) -> None:
+        """Persist one successful report and its source blob map in the bounded SQLite cache."""
+        if report.error or self._cache_store is None or not hasattr(self._cache_store, "put_validation_cache"):
+            return
+        payload = json.dumps(
+            {
+                "report": _validation_report_to_dict(report),
+                "source_blobs": [[str(p), str(s), int(sz)] for p, s, sz in source_blobs],
+            },
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        try:
+            self._cache_store.put_validation_cache(
+                cache_key=cache_key,
+                scope_key=scope_key,
+                host=host.lower(),
+                repo=repo.lower(),
+                branch=branch,
+                head_sha=head_sha.lower(),
+                payload=payload,
+                stored_at=int(time.time()),
+                ttl_seconds=_RESULT_CACHE_BASELINE_TTL_SECONDS,
+                max_entries=_RESULT_CACHE_MAX_ENTRIES,
+            )
+        except Exception as exc:
+            logger.warning("Validation cache write failed: %s", exc)
+
+    async def _resolve_head_sha(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        host: str,
+        slug: str,
+        branch: str,
+        is_github: bool,
+        is_gitlab: bool = False,
+    ) -> str:
+        """Resolve the current commit SHA for `branch` on GitHub, GitLab, or Forgejo/Gitea.
+
+        Returns an empty string when the host cannot resolve the ref; callers then skip caching
+        rather than failing the validation run.
+        """
+        try:
+            if is_github:
+                resp = await client.get(
+                    f"https://api.github.com/repos/{slug}/commits",
+                    params={"sha": branch, "per_page": "1"},
+                )
+            elif is_gitlab:
+                resp = await client.get(
+                    f"https://{host}/api/v4/projects/{quote(slug, safe='')}/repository/commits",
+                    params={"ref_name": branch, "per_page": "1"},
+                )
+            else:
+                resp = await client.get(
+                    f"https://{host}/api/v1/repos/{slug}/commits",
+                    params={"sha": branch, "limit": "1"},
+                )
+            if resp.status_code != 200:
+                return ""
+            data = resp.json()
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                return str(data[0].get("sha") or data[0].get("id") or "")
+            if isinstance(data, dict):
+                return str(data.get("sha") or data.get("id") or "")
+        except Exception as exc:
+            logger.debug("HEAD lookup failed for %s/%s@%s: %s", host, slug, branch, exc)
+        return ""
 
     async def _list_historical_anchor_refs(
         self, client: httpx.AsyncClient, ref_host: str, ref_slug: str, current_ref: str
@@ -2250,6 +2687,11 @@ class PublicRepoValidator:
             if is_github
             else f"https://{host}/api/v1/repos/{slug}"
         )
+        cache_key: str | None = None
+        scope_key: str | None = None
+        head_sha = ""
+        baseline: tuple[str, ValidationReport, dict[str, str]] | None = None
+        changed_paths: list[str] = []
         async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
             meta_resp = await client.get(api_repo_url)
             # Transparent fallback for self-hosted GitLab instances on arbitrary domains
@@ -2303,6 +2745,27 @@ class PublicRepoValidator:
                 license_spdx = lic.strip()
             else:
                 license_spdx = "NONE"
+
+            head_sha = await self._resolve_head_sha(
+                client, host=host, slug=slug, branch=default_branch, is_github=is_github
+            )
+            if head_sha:
+                cache_key, scope_key = self._result_cache_ids(
+                    host=host,
+                    repo=slug,
+                    branch=default_branch,
+                    head_sha=head_sha,
+                    deep=deep,
+                    deepseek=deepseek,
+                    extra_anchors=extra_anchors,
+                    mode=mode,
+                    allow_mod_scans=allow_mod_scans,
+                    dev_mode=dev_mode,
+                )
+                cached = self._cached_validation(cache_key)
+                if cached is not None:
+                    logger.info("Validation cache hit for %s@%s (%s)", slug, default_branch, head_sha[:12])
+                    return cached[0]
 
             async def _fetch_tree(branch_name: str) -> tuple[list[str], set[str], list[tuple[str, str, int]]]:
                 t_url = (
@@ -2367,8 +2830,40 @@ class PublicRepoValidator:
                         if best_branch != default_branch:
                             default_branch = best_branch
                             tree_paths, tree_shas, source_blobs = best_tuple
+                            head_sha = await self._resolve_head_sha(
+                                client, host=host, slug=slug, branch=default_branch, is_github=is_github
+                            )
+                            if head_sha:
+                                cache_key, scope_key = self._result_cache_ids(
+                                    host=host,
+                                    repo=slug,
+                                    branch=default_branch,
+                                    head_sha=head_sha,
+                                    deep=deep,
+                                    deepseek=deepseek,
+                                    extra_anchors=extra_anchors,
+                                    mode=mode,
+                                    allow_mod_scans=allow_mod_scans,
+                                    dev_mode=dev_mode,
+                                )
+                                cached = self._cached_validation(cache_key)
+                                if cached is not None:
+                                    logger.info("Validation cache hit for %s@%s (%s)", slug, default_branch, head_sha[:12])
+                                    return cached[0]
+                            else:
+                                cache_key = None
+                                scope_key = None
                 except Exception as exc:
                     logger.debug("Branch fallback check failed for %s: %s", slug, exc)
+
+            if cache_key is not None and scope_key is not None and head_sha:
+                baseline = self._latest_validation_baseline(scope_key, head_sha)
+                if baseline is not None:
+                    changed_paths = self._changed_source_paths(source_blobs, baseline[2])
+                    logger.info(
+                        "Using prior validation for %s@%s as baseline for %s (%d changed source paths)",
+                        slug, baseline[0][:12], head_sha[:12], len(changed_paths),
+                    )
 
             file_contents: dict[str, str] = {}
             fetch_sem = asyncio.Semaphore(8)
@@ -2472,7 +2967,24 @@ class PublicRepoValidator:
         report.overlap_matches = overlap_matches
         report.novel_code_pct = novel_code_pct
         apply_name_scan(report, scan)
-        await _populate_ai_sections(report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode)
+        prior_report = baseline[1] if baseline is not None else None
+        prior_head = baseline[0] if baseline is not None else ""
+        prior_changed = changed_paths if baseline is not None else None
+        await apply_default_settings(
+            report, scan, deepseek,
+            previous_report=prior_report,
+            previous_head=prior_head,
+            changed_paths=prior_changed,
+        )
+        await _populate_ai_sections(
+            report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode,
+            previous_report=prior_report, previous_head=prior_head, changed_paths=prior_changed,
+        )
+        if cache_key is not None and scope_key is not None and head_sha:
+            self._remember_validation(
+                cache_key, scope_key, host=host, repo=slug, branch=default_branch,
+                head_sha=head_sha, report=report, source_blobs=source_blobs,
+            )
         return report
 
     async def _validate_gitlab(
@@ -2499,6 +3011,11 @@ class PublicRepoValidator:
             "Accept": "application/json",
             "User-Agent": "axion-fluxer-bot-validator/1.0",
         }
+        cache_key: str | None = None
+        scope_key: str | None = None
+        head_sha = ""
+        baseline: tuple[str, ValidationReport, dict[str, str]] | None = None
+        changed_paths: list[str] = []
         async with httpx.AsyncClient(timeout=15.0, headers=headers, follow_redirects=True) as client:
             meta_resp = await client.get(
                 f"https://{host}/api/v4/projects/{encoded_slug}",
@@ -2546,6 +3063,27 @@ class PublicRepoValidator:
 
             default_branch = requested_branch or str(meta.get("default_branch") or "main")
             license_spdx = _normalize_gitlab_license(meta.get("license"))
+
+            head_sha = await self._resolve_head_sha(
+                client, host=host, slug=slug, branch=default_branch, is_github=False, is_gitlab=True
+            )
+            if head_sha:
+                cache_key, scope_key = self._result_cache_ids(
+                    host=host,
+                    repo=slug,
+                    branch=default_branch,
+                    head_sha=head_sha,
+                    deep=deep,
+                    deepseek=deepseek,
+                    extra_anchors=extra_anchors,
+                    mode=mode,
+                    allow_mod_scans=allow_mod_scans,
+                    dev_mode=dev_mode,
+                )
+                cached = self._cached_validation(cache_key)
+                if cached is not None:
+                    logger.info("Validation cache hit for %s@%s (%s)", slug, default_branch, head_sha[:12])
+                    return cached[0]
 
             async def _fetch_gl_tree(
                 proj_slug: str, branch_name: str
@@ -2633,8 +3171,40 @@ class PublicRepoValidator:
                         if best_branch != default_branch:
                             default_branch = best_branch
                             tree_paths, tree_shas, source_blobs = best_tuple
+                            head_sha = await self._resolve_head_sha(
+                                client, host=host, slug=slug, branch=default_branch, is_github=False, is_gitlab=True
+                            )
+                            if head_sha:
+                                cache_key, scope_key = self._result_cache_ids(
+                                    host=host,
+                                    repo=slug,
+                                    branch=default_branch,
+                                    head_sha=head_sha,
+                                    deep=deep,
+                                    deepseek=deepseek,
+                                    extra_anchors=extra_anchors,
+                                    mode=mode,
+                                    allow_mod_scans=allow_mod_scans,
+                                    dev_mode=dev_mode,
+                                )
+                                cached = self._cached_validation(cache_key)
+                                if cached is not None:
+                                    logger.info("Validation cache hit for %s@%s (%s)", slug, default_branch, head_sha[:12])
+                                    return cached[0]
+                            else:
+                                cache_key = None
+                                scope_key = None
                 except Exception as exc:
                     logger.debug("GitLab branch fallback check failed for %s: %s", slug, exc)
+
+            if cache_key is not None and scope_key is not None and head_sha:
+                baseline = self._latest_validation_baseline(scope_key, head_sha)
+                if baseline is not None:
+                    changed_paths = self._changed_source_paths(source_blobs, baseline[2])
+                    logger.info(
+                        "Using prior validation for %s@%s as baseline for %s (%d changed source paths)",
+                        slug, baseline[0][:12], head_sha[:12], len(changed_paths),
+                    )
 
             def _gitlab_raw_url(path: str) -> str:
                 return f"https://{host}/{slug}/-/raw/{default_branch}/{quote(path, safe='/')}"
@@ -2717,7 +3287,24 @@ class PublicRepoValidator:
         report.overlap_matches = overlap_matches
         report.novel_code_pct = novel_code_pct
         apply_name_scan(report, scan)
-        await _populate_ai_sections(report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode)
+        prior_report = baseline[1] if baseline is not None else None
+        prior_head = baseline[0] if baseline is not None else ""
+        prior_changed = changed_paths if baseline is not None else None
+        await apply_default_settings(
+            report, scan, deepseek,
+            previous_report=prior_report,
+            previous_head=prior_head,
+            changed_paths=prior_changed,
+        )
+        await _populate_ai_sections(
+            report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode,
+            previous_report=prior_report, previous_head=prior_head, changed_paths=prior_changed,
+        )
+        if cache_key is not None and scope_key is not None and head_sha:
+            self._remember_validation(
+                cache_key, scope_key, host=host, repo=slug, branch=default_branch,
+                head_sha=head_sha, report=report, source_blobs=source_blobs,
+            )
         return report
 
     async def _validate_radicle(
@@ -2745,6 +3332,10 @@ class PublicRepoValidator:
             "Accept": "application/json",
             "User-Agent": "axion-fluxer-bot-validator/1.0",
         }
+        cache_key: str | None = None
+        scope_key: str | None = None
+        baseline: tuple[str, ValidationReport, dict[str, str]] | None = None
+        changed_paths: list[str] = []
         async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
             meta_resp = await client.get(f"https://{seed_host}/api/v1/repos/{rid}")
             if meta_resp.status_code == 404:
@@ -2793,6 +3384,23 @@ class PublicRepoValidator:
                     files_scanned=0, tree_entries=0, host=seed_host, url=explorer_url,
                     error=f"Could not resolve HEAD commit on Radicle seed `{seed_host}`.",
                 )
+
+            cache_key, scope_key = self._result_cache_ids(
+                host=seed_host,
+                repo=rid,
+                branch=default_branch,
+                head_sha=head_oid,
+                deep=deep,
+                deepseek=deepseek,
+                extra_anchors=extra_anchors,
+                mode=mode,
+                allow_mod_scans=allow_mod_scans,
+                dev_mode=dev_mode,
+            )
+            cached = self._cached_validation(cache_key)
+            if cached is not None:
+                logger.info("Validation cache hit for %s@%s (%s)", rid, default_branch, head_oid[:12])
+                return cached[0]
 
             # Walk the Radicle git tree breadth-first (bounded concurrency & directory cap).
             # Prioritize `crates/` and `apps/` so core Rust source trees are always walked first
@@ -2848,6 +3456,15 @@ class PublicRepoValidator:
                             if _is_source_file(p):
                                 # radicle-httpd tree entries omit byte size; weight uniformly by file.
                                 source_blobs.append((p, oid, 1))
+
+            if cache_key is not None and scope_key is not None:
+                baseline = self._latest_validation_baseline(scope_key, head_oid)
+                if baseline is not None:
+                    changed_paths = self._changed_source_paths(source_blobs, baseline[2])
+                    logger.info(
+                        "Using prior validation for %s@%s as baseline for %s (%d changed source paths)",
+                        rid, baseline[0][:12], head_oid[:12], len(changed_paths),
+                    )
 
             def _radicle_raw_url(path: str) -> str:
                 return f"https://{seed_host}/raw/{rid}/{head_oid}/{path}"
@@ -2915,7 +3532,24 @@ class PublicRepoValidator:
         report.overlap_matches = overlap_matches
         report.novel_code_pct = novel_code_pct
         apply_name_scan(report, scan)
-        await _populate_ai_sections(report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode)
+        prior_report = baseline[1] if baseline is not None else None
+        prior_head = baseline[0] if baseline is not None else ""
+        prior_changed = changed_paths if baseline is not None else None
+        await apply_default_settings(
+            report, scan, deepseek,
+            previous_report=prior_report,
+            previous_head=prior_head,
+            changed_paths=prior_changed,
+        )
+        await _populate_ai_sections(
+            report, file_contents, deepseek, tree_paths=tree_paths, deep=deep, dev_mode=dev_mode,
+            previous_report=prior_report, previous_head=prior_head, changed_paths=prior_changed,
+        )
+        if cache_key is not None and scope_key is not None:
+            self._remember_validation(
+                cache_key, scope_key, host=seed_host, repo=rid, branch=default_branch,
+                head_sha=head_oid, report=report, source_blobs=source_blobs,
+            )
         return report
 
 
@@ -2925,6 +3559,9 @@ async def _run_deep_audit(
     deepseek: Any,
     *,
     tree_paths: list[str] | None = None,
+    previous_summary: str = "",
+    previous_head: str = "",
+    changed_paths: list[str] | None = None,
 ) -> str:
     """Run a concise DeepSeek V4.1 semantic audit covering novelty, fidelity/DMCA, and security/privacy."""
     deep_re = re.compile(
@@ -2997,6 +3634,21 @@ async def _run_deep_audit(
         if report.security_capabilities
         else "None detected"
     )
+    prior_context = ""
+    if previous_summary:
+        head = f" at prior commit {previous_head[:12]}" if previous_head else ""
+        changed = ""
+        if changed_paths is not None:
+            if changed_paths:
+                shown = changed_paths[:30]
+                more = f" (+{len(changed_paths) - len(shown)} more)" if len(changed_paths) > 30 else ""
+                changed = " Changed source files since then: " + ", ".join(shown) + more + "."
+            else:
+                changed = " No source files changed since then."
+        prior_context = (
+            f"Previous audit summary{head} (use it as a baseline and update only what current evidence contradicts):\n"
+            f"{previous_summary[:1200]}{changed}\n\n"
+        )
     if report.is_mod:
         mod_bullets = [
             "• **Security & Trust (ELI5):** Lead with what this mod can access on the user's PC (unsandboxed native DLL/memory hooks, outbound HTTP/update checks, shell/subprocess calls), whether remote code execution or data collection is present in sampled code, and the trust risk of prebuilt binaries vs building from source.",
@@ -3011,12 +3663,15 @@ async def _run_deep_audit(
             f"Deterministic findings:\n{findings_text}\n\n"
             f"README excerpt:\n{readme_excerpt or '(none)'}\n\n"
             f"Network/security/script snippets:\n" + ("\n\n".join(security_snippets) if security_snippets else "(none)") + "\n\n"
-            f"Reply in EXACTLY {len(mod_bullets)} tight plain-English bullets (total <= 850 chars, NO code blocks, NO headings):\n"
+            + prior_context
+            + f"Reply in EXACTLY {len(mod_bullets)} tight plain-English bullets (total <= 850 chars, NO code blocks, NO headings):\n"
             + "\n".join(mod_bullets)
             + "\nBe strictly fair, do not invent findings not present in the snippets, and cite file names only when directly confirmed."
         )
     else:
-        has_fidelity_issues = report.fidelity_score < 100
+        # Launch settings that were read are already explained in their own section; this pass sees only
+        # sampled snippets and would contradict it.
+        has_fidelity_issues = report.fidelity_score < 100 and not report.default_settings
         has_dmca_issues = report.dmca_risk_score > 0
         bullet_specs = [
             "• **Security & Trust (ELI5):** Note any malware/RCE red flags, unsandboxed native/shell/network capabilities, auto-updaters, telemetry, or crash reporting (explain in plain English what users are trusting, or state cleanly if none were spotted in sampled files).",
@@ -3049,7 +3704,8 @@ async def _run_deep_audit(
             f"README excerpt:\n{readme_excerpt or '(none)'}\n\n"
             f"{fidelity_section}"
             f"Network/security/telemetry snippets:\n" + ("\n\n".join(security_snippets) if security_snippets else "(none)") + "\n\n"
-            f"Reply in EXACTLY {len(bullet_specs)} tight plain-English bullets (total <= 850 chars, NO code blocks, NO headings):\n"
+            + prior_context
+            + f"Reply in EXACTLY {len(bullet_specs)} tight plain-English bullets (total <= 850 chars, NO code blocks, NO headings):\n"
             + "\n".join(bullet_specs)
             + "\nBe strictly fair, do not expound on clean 100/100 fidelity or 0/100 DMCA scores, and cite file names only when directly confirmed."
         )
@@ -3137,7 +3793,7 @@ def _deterministic_remediation(report: ValidationReport) -> str:
             )
     if parity:
         steps.append(
-            f"• **Fidelity:** Restore console-native defaults (`render_scale = 1.0`, no forced downscaling/skip-draw) in `{parity[0].location}` and make performance tweaks opt-in."
+            f"• **Fidelity:** Start at console level (render scale 0.67 or higher, full textures, no skipped draws) in `{parity[0].location}` and make performance tweaks opt-in."
         )
     if fg:
         steps.append(
@@ -3208,15 +3864,27 @@ async def _populate_ai_sections(
     tree_paths: list[str],
     deep: bool,
     dev_mode: bool,
+    previous_report: ValidationReport | None = None,
+    previous_head: str = "",
+    changed_paths: list[str] | None = None,
 ) -> None:
     """Run Deep Audit and optional `--dev` remediation in parallel so `--dev` adds no extra latency."""
+    previous_summary = previous_report.deep_summary if previous_report is not None else ""
+    if previous_summary.startswith("Deep AI audit"):
+        previous_summary = ""
     can_ai = deepseek is not None and getattr(deepseek, "enabled", False)
     if deep and can_ai and dev_mode:
         report.deep_summary, report.remediation = await asyncio.gather(
-            _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths),
+            _run_deep_audit(
+                report, file_contents, deepseek, tree_paths=tree_paths,
+                previous_summary=previous_summary, previous_head=previous_head, changed_paths=changed_paths,
+            ),
             _run_dev_remediation(report, file_contents, deepseek),
         )
     elif deep and can_ai:
-        report.deep_summary = await _run_deep_audit(report, file_contents, deepseek, tree_paths=tree_paths)
+        report.deep_summary = await _run_deep_audit(
+            report, file_contents, deepseek, tree_paths=tree_paths,
+            previous_summary=previous_summary, previous_head=previous_head, changed_paths=changed_paths,
+        )
     elif dev_mode:
         report.remediation = await _run_dev_remediation(report, file_contents, deepseek)
