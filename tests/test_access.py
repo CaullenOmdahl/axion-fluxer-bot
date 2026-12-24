@@ -434,6 +434,19 @@ class TestActions(BotCase):
         self.assertIn("NOT DONE", await self.bot.tools.execute("create_github_issue", args, ctx))
         self.assertIn("`x`", ctx.pending[0].summary)
 
+    async def test_validate_allowed_user_id_gets_dm_full_validate_suite_without_admin_tier(self):
+        # Allowlisted user ID gets full validate suite (!validate, !help, !anchor) in DMs and servers,
+        # while non-allowlisted users stay blocked in DMs and allowlisted users do not gain admin DM chat.
+        from dataclasses import replace
+        self.bot.cfg = replace(self.bot.cfg, validate_allowed_user_ids=frozenset({NOBODY}))
+        self.assertTrue(await self.bot._can_validate("", NOBODY, {}, is_dm=True, admin_only=False))
+        self.assertTrue(await self.bot._can_validate("", NOBODY, {}, is_dm=True, admin_only=True))
+        self.assertTrue(await self.bot._can_validate("9999", NOBODY, {}, is_dm=False, admin_only=True))
+        self.assertFalse(await self.bot._can_validate("", MEMBER, {}, is_dm=True, admin_only=False))
+        # Regular DM assistant chat still refuses non-owner allowlisted user.
+        await self.say(NOBODY, "hello bot", DM)
+        self.assertEqual(self.fx.sent[-1][1], DM_REFUSAL)
+
 
 class TestSplit(unittest.TestCase):
     def test_long_text_is_split_without_loss(self):

@@ -235,6 +235,11 @@ class AxionBot:
             self.admin.owner_id = await self.fluxer.get_owner_id(self.cfg.guild_id)
         if self.admin.owner_id and author_id == self.admin.owner_id:
             return True
+        # Allow explicitly allowlisted validator user IDs (via VALIDATE_ALLOWED_USER_IDS)
+        # to use the full validate suite (!validate, !help, !anchor) in DMs and any server
+        # without granting guild moderation or admin assistant tiers.
+        if author_id in self.cfg.validate_allowed_user_ids:
+            return True
         if is_dm or not guild_id:
             return False
 

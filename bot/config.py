@@ -29,6 +29,9 @@ class Config:
     disabled_guild_ids: frozenset[str] = field(default_factory=frozenset)
     # Guild IDs where mod/plugin scans are refused (runner scans remain enabled)
     mod_scans_disabled_guild_ids: frozenset[str] = field(default_factory=frozenset)
+    # Fluxer user IDs granted DM + full validate suite access (!validate, !help, !anchor)
+    # without elevating their guild moderation/admin tier.
+    validate_allowed_user_ids: frozenset[str] = field(default_factory=frozenset)
 
     # Role IDs that bypass automated link/attachment/AI moderation
     staff_role_ids: frozenset[str] = field(default_factory=frozenset)
@@ -79,6 +82,7 @@ class Config:
             guild_id=os.environ.get("FLUXER_GUILD_ID", "").strip(),
             disabled_guild_ids=_csv_set("DISABLED_GUILD_IDS"),
             mod_scans_disabled_guild_ids=_csv_set("MOD_SCANS_DISABLED_GUILD_IDS"),
+            validate_allowed_user_ids=_csv_set("VALIDATE_ALLOWED_USER_IDS"),
             mod_log_channel_id=os.environ.get("MOD_LOG_CHANNEL_ID", "").strip(),
             staff_role_ids=_csv_set("STAFF_ROLE_IDS"),
             maintainer_role_ids=_csv_set("MAINTAINER_ROLE_IDS"),
