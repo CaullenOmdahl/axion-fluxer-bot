@@ -331,8 +331,8 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertTrue(is_help_command("@Axion !help", bot_user_id="123", require_mention=True))
         ext = format_help_embed(is_external_guild=True)
         home = format_help_embed(is_external_guild=False)
-        self.assertEqual(len(ext["fields"]), 2)
-        self.assertEqual(len(home["fields"]), 3)
+        self.assertEqual(len(ext["fields"]), 3)
+        self.assertEqual(len(home["fields"]), 4)
 
     def test_forgiving_url_parsing(self) -> None:
         self.assertEqual(parse_validate_command("!validate github.com/CaullenOmdahl/Axion"), "CaullenOmdahl/Axion")

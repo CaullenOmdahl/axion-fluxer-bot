@@ -960,6 +960,16 @@ def format_help_embed(*, is_external_guild: bool = False) -> dict[str, Any]:
             ),
             "inline": False,
         },
+        {
+            "name": "Repository Ledger & Relocation Linking",
+            "value": (
+                f"• `{prefix}!ledger [list [status]]` — list all tracked repos, lifecycle states, and last validation scores.\n"
+                f"• `{prefix}!ledger show <repo_or_url>` — inspect one repo's ledger state and full relocation lineage.\n"
+                f"• `{prefix}!ledger status <repo> <active|dmca|relocated|archived|private|unreachable> [notes]` — update repo state.\n"
+                f"• `{prefix}!ledger link <old_repo> <new_repo> [reason]` — cross-link a repo after relocation / DMCA move (e.g. `dmca`)."
+            ),
+            "inline": False,
+        },
     ]
     if not is_external_guild:
         fields.append(
@@ -2222,6 +2232,24 @@ class PublicRepoValidator:
                 payload=payload,
                 max_entries=_RESULT_CACHE_MAX_ENTRIES,
             )
+            # Also record the latest validation summary in the persistent repo ledger.
+            if hasattr(self._cache_store, "record_ledger_validation"):
+                from .repo_ledger import canonical_key_from_parts
+                repo_key, display_repo, norm_host, norm_url = canonical_key_from_parts(host, report.repo or repo, report.url)
+                fidelity = None if (report.is_mod or report.fidelity_unverified) else report.fidelity_score
+                self._cache_store.record_ledger_validation(
+                    repo_key=repo_key,
+                    display_repo=display_repo,
+                    host=norm_host,
+                    url=norm_url,
+                    verdict=report.overall_status,
+                    fidelity=fidelity,
+                    dmca_risk=report.dmca_risk_score,
+                    novel_pct=None if report.is_mod else report.novel_code_pct,
+                    license_spdx=report.license_spdx,
+                    branch=report.default_branch,
+                    head_sha=run.head_sha,
+                )
         except Exception as exc:
             logger.warning("Validation cache write failed: %s", exc)
 

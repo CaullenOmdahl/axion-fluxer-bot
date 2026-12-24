@@ -38,6 +38,15 @@ from bot.deepseek import DeepSeekClient
 from bot.fluxer_client import FluxerClient
 from bot.memory import MemoryStore
 from bot.repo_knowledge import RepoKnowledge
+from bot.repo_ledger import (
+    VALID_STATUSES,
+    canonical_key_from_parts,
+    canonical_repo_identity,
+    format_ledger_entry_embed,
+    format_ledger_list_embed,
+    normalize_status,
+    parse_ledger_command,
+)
 from bot.repo_validator import (
     MAX_CUSTOM_ANCHORS,
     REFERENCE_REPOS,
@@ -336,7 +345,7 @@ class AxionBot:
                 bot_id = self.fluxer.bot_user_id or ""
                 invoked = bool(
                     (bot_id and (f"<@{bot_id}>" in content or f"<@!{bot_id}>" in content))
-                    or re.search(r"(?:^|\s)(?:@axion\b|!(?:validate|anchor|help)\b)", content, re.IGNORECASE)
+                    or re.search(r"(?:^|\s)(?:@axion\b|!(?:validate|anchor|ledger|help)\b)", content, re.IGNORECASE)
                 )
                 if invoked:
                     await self.fluxer.send_message(
@@ -464,6 +473,171 @@ class AxionBot:
                     await self.fluxer.send_message(channel_id, msg, reply_to_message_id=message_id)
                     return
 
+        # --- Repository Validation Ledger & Relocation Linking (`!ledger`) ---
+        if event_name == "MESSAGE_CREATE":
+            parsed_ledger = parse_ledger_command(
+                content,
+                self.fluxer.bot_user_id or "",
+                require_mention=is_external_guild,
+            )
+            if parsed_ledger is not None:
+                is_write = parsed_ledger.action in ("status", "link", "unlink")
+                if not await self._can_validate(guild_id, author_id, data, is_dm, admin_only=is_write):
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> `!ledger{' ' + parsed_ledger.action if is_write else ''}` is restricted to authorized validator roles or the bot owner.",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                if parsed_ledger.action == "help":
+                    await self.fluxer.send_message(
+                        channel_id,
+                        (
+                            f"<@{author_id}> **Ledger commands:**\n"
+                            "• `!ledger [list [status]]` — list tracked repos & last validation\n"
+                            "• `!ledger show <repo_or_url>` — view repo state & full relocation lineage\n"
+                            "• `!ledger status <repo> <active|dmca|relocated|archived|private|unreachable> [notes]` — update state\n"
+                            "• `!ledger link <old_repo> <new_repo> [reason]` — link relocated / DMCA-moved repo\n"
+                            "• `!ledger unlink <old_repo> <new_repo>` — remove a relocation link"
+                        ),
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                if parsed_ledger.action == "list":
+                    status_filter = ""
+                    if parsed_ledger.args:
+                        status_filter = normalize_status(parsed_ledger.args[0])
+                        if not status_filter:
+                            await self.fluxer.send_message(
+                                channel_id,
+                                f"<@{author_id}> Unknown status `{parsed_ledger.args[0]}`. Use one of: `active`, `dmca`, `relocated`, `archived`, `private`, `unreachable`.",
+                                reply_to_message_id=message_id,
+                            )
+                            return
+                    entries = self.memory.list_ledger_entries(status=status_filter)
+                    rel_map = self.memory.list_relocations_map()
+                    await self.fluxer.send_message(
+                        channel_id,
+                        "",
+                        embeds=[format_ledger_list_embed(entries, rel_map, status_filter=status_filter)],
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                if parsed_ledger.action == "show":
+                    if not parsed_ledger.args:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Usage: `!ledger show <repo_or_url>`",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    ident = canonical_repo_identity(parsed_ledger.args[0])
+                    if not ident:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Could not parse repository `{parsed_ledger.args[0]}`.",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    entry = self.memory.get_ledger_entry(ident[0])
+                    if entry is None:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> `{ident[0]}` is not in the ledger yet. Run `!validate` or `!ledger status` first.",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    preds, succs = self.memory.get_repo_lineage(entry.repo_key)
+                    await self.fluxer.send_message(
+                        channel_id,
+                        "",
+                        embeds=[format_ledger_entry_embed(entry, predecessors=preds, successors=succs)],
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                if parsed_ledger.action == "status":
+                    if len(parsed_ledger.args) < 2:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Usage: `!ledger status <repo_or_url> <active|dmca|relocated|archived|private|unreachable> [notes]`",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    ident = canonical_repo_identity(parsed_ledger.args[0])
+                    status_val = normalize_status(parsed_ledger.args[1])
+                    if not ident or status_val not in VALID_STATUSES:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Invalid repo or status. Valid statuses: `active`, `dmca`, `relocated`, `archived`, `private`, `unreachable`.",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    notes = " ".join(parsed_ledger.args[2:]).strip()
+                    self.memory.set_ledger_status(
+                        repo_key=ident[0], display_repo=ident[1], host=ident[2], url=ident[3],
+                        status=status_val, notes=notes,
+                    )
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Ledger updated: `{ident[0]}` → **`{status_val}`**" + (f" ({notes})" if notes else "."),
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                if parsed_ledger.action == "link":
+                    if len(parsed_ledger.args) < 2:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Usage: `!ledger link <old_repo_or_url> <new_repo_or_url> [reason]` (e.g. `dmca`, `moved`, `mirror`)",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    old_ident = canonical_repo_identity(parsed_ledger.args[0])
+                    new_ident = canonical_repo_identity(parsed_ledger.args[1])
+                    if not old_ident or not new_ident or old_ident[0] == new_ident[0]:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Provide two distinct valid repository specs/URLs to link.",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    reason = " ".join(parsed_ledger.args[2:]).strip() or "relocated"
+                    self.memory.link_repo_relocation(
+                        from_key=old_ident[0], from_display=old_ident[1], from_host=old_ident[2], from_url=old_ident[3],
+                        to_key=new_ident[0], to_display=new_ident[1], to_host=new_ident[2], to_url=new_ident[3],
+                        reason=reason, added_by=f"{author_name} ({author_id})",
+                    )
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Linked relocation: `{old_ident[0]}` → `{new_ident[0]}` (*{reason}*).",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                if parsed_ledger.action == "unlink":
+                    if len(parsed_ledger.args) < 2:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Usage: `!ledger unlink <old_repo_or_url> <new_repo_or_url>`",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    old_ident = canonical_repo_identity(parsed_ledger.args[0])
+                    new_ident = canonical_repo_identity(parsed_ledger.args[1])
+                    if not old_ident or not new_ident:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Could not parse one of those repository specs.",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    removed = self.memory.unlink_repo_relocation(old_ident[0], new_ident[0])
+                    msg = (
+                        f"<@{author_id}> Removed relocation link `{old_ident[0]}` → `{new_ident[0]}`."
+                        if removed
+                        else f"<@{author_id}> No relocation link found from `{old_ident[0]}` to `{new_ident[0]}`."
+                    )
+                    await self.fluxer.send_message(channel_id, msg, reply_to_message_id=message_id)
+                    return
+
         # --- Public Repo Validation (`@bot !validate owner/repo`) ---
         # Allowed in BOTH external Fluxer servers (requiring @mention) and the home guild/DMs.
         # INVARIANT (external-guild-isolation): external guilds may ONLY invoke `!validate` / `!anchor`;
@@ -514,6 +688,21 @@ class AxionBot:
                     allow_mod_scans=(is_dm or guild_id not in self.cfg.mod_scans_disabled_guild_ids),
                     dev_mode=is_dev,
                 )
+                # Surface cross-repo relocation lineage (e.g. DMCA takedown -> new host) on cards.
+                repo_key, display_repo, norm_host, norm_url = canonical_key_from_parts(report.host, report.repo, report.url)
+                preds, succs = self.memory.get_repo_lineage(repo_key)
+                if report.error:
+                    existing_entry = self.memory.get_ledger_entry(repo_key)
+                    if existing_entry and existing_entry.status == "active" and "not found" in report.error.lower():
+                        self.memory.set_ledger_status(
+                            repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
+                            status="unreachable",
+                        )
+                    if succs:
+                        rel_lines = ", ".join(
+                            f"`{e.to_repo_key}` ({e.reason})" for e, _ in succs[:3]
+                        )
+                        report.error = f"{report.error}\n\n**Relocated →** {rel_lines}"
                 # Shown as it is, also for our own repositories: editing a result would defeat its purpose.
                 # In a channel the card stays short and a thread on it holds the full report. Where that
                 # fails, one card shows everything, or the report follows below it when it is too long
@@ -527,6 +716,13 @@ class AxionBot:
                         for part in details:
                             threaded = bool(await self.fluxer.send_message(thread, "", embeds=[part])) and threaded
                 card = format_validation_short(report) if threaded else format_validation_embed(report)
+                if not report.error and (preds or succs) and isinstance(card.get("fields"), list):
+                    lineage_parts: list[str] = []
+                    if preds:
+                        lineage_parts.append("Prior: " + ", ".join(f"`{e.from_repo_key}` ({e.reason})" for e, _ in preds[:3]))
+                    if succs:
+                        lineage_parts.append("Moved → " + ", ".join(f"`{e.to_repo_key}` ({e.reason})" for e, _ in succs[:3]))
+                    card["fields"].append({"name": "Cross-Repo Lineage", "value": "\n".join(lineage_parts)[:1024], "inline": False})
                 below = []
                 if not fits_one_card(card):
                     card, below = format_validation_short(report, threaded=False), details

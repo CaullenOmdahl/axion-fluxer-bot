@@ -111,6 +111,43 @@ class MemoryStore:
             "CREATE INDEX IF NOT EXISTS idx_validation_cache_scope "
             "ON validation_cache (scope_key, stored_at DESC)"
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS repo_ledger (
+                repo_key TEXT PRIMARY KEY,
+                display_repo TEXT NOT NULL,
+                host TEXT NOT NULL,
+                url TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                last_verdict TEXT NOT NULL DEFAULT '',
+                last_fidelity INTEGER,
+                last_dmca_risk INTEGER,
+                last_novel_pct REAL,
+                last_license TEXT NOT NULL DEFAULT '',
+                last_branch TEXT NOT NULL DEFAULT '',
+                last_head_sha TEXT NOT NULL DEFAULT '',
+                last_validated_at INTEGER NOT NULL DEFAULT 0,
+                validation_count INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS repo_relocations (
+                from_repo_key TEXT NOT NULL,
+                to_repo_key TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT 'relocated',
+                added_by TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (from_repo_key, to_repo_key)
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_repo_relocations_to ON repo_relocations (to_repo_key)"
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -385,3 +422,252 @@ class MemoryStore:
             (max_entries,),
         )
         self._conn.commit()
+
+    # --- Repository Validation Ledger & Cross-Repo Relocations ---
+
+    @staticmethod
+    def _norm_repo_key(repo_key: str) -> str:
+        """Lowercase host/slug keys while preserving case-sensitive Base58 Radicle RIDs."""
+        key = (repo_key or "").strip()
+        if key.lower().startswith("radicle://"):
+            rest = key[len("radicle://"):]
+            seed, _, rid = rest.partition("/")
+            return f"radicle://{seed.lower()}/{rid.removeprefix('rad:')}"
+        return key.lower()
+
+    @staticmethod
+    def _row_to_ledger(row: tuple) -> Any:
+        from .repo_ledger import LedgerEntry
+        return LedgerEntry(
+            repo_key=str(row[0]),
+            display_repo=str(row[1]),
+            host=str(row[2]),
+            url=str(row[3]),
+            status=str(row[4]),
+            last_verdict=str(row[5]),
+            last_fidelity=int(row[6]) if row[6] is not None else None,
+            last_dmca_risk=int(row[7]) if row[7] is not None else None,
+            last_novel_pct=float(row[8]) if row[8] is not None else None,
+            last_license=str(row[9]),
+            last_branch=str(row[10]),
+            last_head_sha=str(row[11]),
+            last_validated_at=int(row[12]),
+            validation_count=int(row[13]),
+            notes=str(row[14]),
+            updated_at=int(row[15]),
+        )
+
+    def record_ledger_validation(
+        self,
+        *,
+        repo_key: str,
+        display_repo: str,
+        host: str,
+        url: str,
+        verdict: str,
+        fidelity: int | None,
+        dmca_risk: int | None,
+        novel_pct: float | None,
+        license_spdx: str,
+        branch: str,
+        head_sha: str,
+    ) -> None:
+        """Upsert a repository into `repo_ledger` after a completed validation."""
+        now = int(time.time())
+        self._conn.execute(
+            """
+            INSERT INTO repo_ledger (
+                repo_key, display_repo, host, url, status,
+                last_verdict, last_fidelity, last_dmca_risk, last_novel_pct,
+                last_license, last_branch, last_head_sha,
+                last_validated_at, validation_count, notes, updated_at
+            ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, 1, '', ?)
+            ON CONFLICT(repo_key) DO UPDATE SET
+                display_repo = excluded.display_repo,
+                host = excluded.host,
+                url = CASE WHEN excluded.url <> '' THEN excluded.url ELSE repo_ledger.url END,
+                status = CASE
+                    WHEN repo_ledger.status IN ('dmca_removed', 'relocated', 'archived') THEN repo_ledger.status
+                    ELSE 'active'
+                END,
+                last_verdict = excluded.last_verdict,
+                last_fidelity = excluded.last_fidelity,
+                last_dmca_risk = excluded.last_dmca_risk,
+                last_novel_pct = excluded.last_novel_pct,
+                last_license = excluded.last_license,
+                last_branch = excluded.last_branch,
+                last_head_sha = excluded.last_head_sha,
+                last_validated_at = excluded.last_validated_at,
+                validation_count = repo_ledger.validation_count + 1,
+                updated_at = excluded.updated_at
+            """,
+            (
+                self._norm_repo_key(repo_key), display_repo, host.lower(), url,
+                verdict, fidelity, dmca_risk, novel_pct,
+                license_spdx, branch, head_sha, now, now,
+            ),
+        )
+        self._conn.commit()
+
+    def set_ledger_status(
+        self,
+        *,
+        repo_key: str,
+        display_repo: str,
+        host: str,
+        url: str,
+        status: str,
+        notes: str = "",
+    ) -> None:
+        """Create or update a repository's lifecycle state in `repo_ledger` without erasing past scores."""
+        now = int(time.time())
+        self._conn.execute(
+            """
+            INSERT INTO repo_ledger (
+                repo_key, display_repo, host, url, status, notes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(repo_key) DO UPDATE SET
+                display_repo = CASE WHEN excluded.display_repo <> '' THEN excluded.display_repo ELSE repo_ledger.display_repo END,
+                url = CASE WHEN excluded.url <> '' THEN excluded.url ELSE repo_ledger.url END,
+                status = excluded.status,
+                notes = CASE WHEN excluded.notes <> '' THEN excluded.notes ELSE repo_ledger.notes END,
+                updated_at = excluded.updated_at
+            """,
+            (self._norm_repo_key(repo_key), display_repo, host.lower(), url, status, notes[:1000], now),
+        )
+        self._conn.commit()
+
+    def get_ledger_entry(self, repo_key: str) -> Any | None:
+        """Return one `LedgerEntry` by canonical `repo_key`, or `None`."""
+        row = self._conn.execute(
+            """
+            SELECT repo_key, display_repo, host, url, status,
+                   last_verdict, last_fidelity, last_dmca_risk, last_novel_pct,
+                   last_license, last_branch, last_head_sha,
+                   last_validated_at, validation_count, notes, updated_at
+            FROM repo_ledger WHERE repo_key = ?
+            """,
+            (self._norm_repo_key(repo_key),),
+        ).fetchone()
+        return self._row_to_ledger(row) if row else None
+
+    def list_ledger_entries(self, *, status: str = "", limit: int = 50) -> list[Any]:
+        """List tracked repos newest-updated first, optionally filtered by `status`."""
+        if status:
+            rows = self._conn.execute(
+                """
+                SELECT repo_key, display_repo, host, url, status,
+                       last_verdict, last_fidelity, last_dmca_risk, last_novel_pct,
+                       last_license, last_branch, last_head_sha,
+                       last_validated_at, validation_count, notes, updated_at
+                FROM repo_ledger WHERE status = ?
+                ORDER BY updated_at DESC LIMIT ?
+                """,
+                (status, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT repo_key, display_repo, host, url, status,
+                       last_verdict, last_fidelity, last_dmca_risk, last_novel_pct,
+                       last_license, last_branch, last_head_sha,
+                       last_validated_at, validation_count, notes, updated_at
+                FROM repo_ledger
+                ORDER BY updated_at DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._row_to_ledger(r) for r in rows]
+
+    def link_repo_relocation(
+        self,
+        *,
+        from_key: str,
+        from_display: str,
+        from_host: str,
+        from_url: str,
+        to_key: str,
+        to_display: str,
+        to_host: str,
+        to_url: str,
+        reason: str,
+        added_by: str,
+    ) -> None:
+        """Record a directed cross-repo relocation edge and ensure both repos exist in `repo_ledger`."""
+        now = int(time.time())
+        old_status = "dmca_removed" if "dmca" in reason.lower() else "relocated"
+        self.set_ledger_status(
+            repo_key=from_key, display_repo=from_display, host=from_host, url=from_url,
+            status=old_status, notes=f"Relocated to {to_key} ({reason})",
+        )
+        if self.get_ledger_entry(to_key) is None:
+            self.set_ledger_status(
+                repo_key=to_key, display_repo=to_display, host=to_host, url=to_url,
+                status="active", notes=f"Relocated from {from_key} ({reason})",
+            )
+        self._conn.execute(
+            """
+            INSERT INTO repo_relocations (from_repo_key, to_repo_key, reason, added_by, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(from_repo_key, to_repo_key) DO UPDATE SET
+                reason = excluded.reason,
+                added_by = excluded.added_by,
+                created_at = excluded.created_at
+            """,
+            (self._norm_repo_key(from_key), self._norm_repo_key(to_key), reason[:80], added_by, now),
+        )
+        self._conn.commit()
+
+    def unlink_repo_relocation(self, from_key: str, to_key: str) -> bool:
+        """Remove a directed cross-repo relocation edge. Returns True if deleted."""
+        cur = self._conn.execute(
+            "DELETE FROM repo_relocations WHERE from_repo_key = ? AND to_repo_key = ?",
+            (self._norm_repo_key(from_key), self._norm_repo_key(to_key)),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def list_relocations_map(self) -> dict[str, list[Any]]:
+        """Return `{from_repo_key: [RelocationEdge, ...]}` for all recorded relocations."""
+        from .repo_ledger import RelocationEdge
+        rows = self._conn.execute(
+            "SELECT from_repo_key, to_repo_key, reason, added_by, created_at FROM repo_relocations ORDER BY created_at DESC"
+        ).fetchall()
+        out: dict[str, list[Any]] = {}
+        for r in rows:
+            edge = RelocationEdge(str(r[0]), str(r[1]), str(r[2]), str(r[3]), int(r[4]))
+            out.setdefault(edge.from_repo_key, []).append(edge)
+        return out
+
+    def get_repo_lineage(self, repo_key: str) -> tuple[list[tuple[Any, Any | None]], list[tuple[Any, Any | None]]]:
+        """Return `(predecessors, successors)` across transitive relocation chains (cycle-safe)."""
+        from .repo_ledger import RelocationEdge
+        key = self._norm_repo_key(repo_key)
+
+        def _walk(direction: str) -> list[tuple[Any, Any | None]]:
+            visited = {key}
+            queue = [key]
+            found: list[tuple[Any, Any | None]] = []
+            while queue:
+                cur = queue.pop(0)
+                if direction == "prev":
+                    rows = self._conn.execute(
+                        "SELECT from_repo_key, to_repo_key, reason, added_by, created_at FROM repo_relocations WHERE to_repo_key = ?",
+                        (cur,),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT from_repo_key, to_repo_key, reason, added_by, created_at FROM repo_relocations WHERE from_repo_key = ?",
+                        (cur,),
+                    ).fetchall()
+                for r in rows:
+                    edge = RelocationEdge(str(r[0]), str(r[1]), str(r[2]), str(r[3]), int(r[4]))
+                    nxt = edge.from_repo_key if direction == "prev" else edge.to_repo_key
+                    if nxt in visited:
+                        continue
+                    visited.add(nxt)
+                    found.append((edge, self.get_ledger_entry(nxt)))
+                    queue.append(nxt)
+            return found
+
+        return _walk("prev"), _walk("next")
