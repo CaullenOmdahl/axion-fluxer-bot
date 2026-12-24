@@ -40,6 +40,7 @@ from bot.memory import MemoryStore
 from bot.repo_knowledge import RepoKnowledge
 from bot.repo_ledger import (
     VALID_STATUSES,
+    backfill_ledger_from_cache,
     canonical_key_from_parts,
     canonical_repo_identity,
     format_ledger_entry_embed,
@@ -112,6 +113,7 @@ class AxionBot:
         )
         self.strikes = StrikeStore(cfg.strike_db_path)
         self.memory = MemoryStore(cfg.memory_db_path)
+        backfill_ledger_from_cache(self.memory)
         self.validator = PublicRepoValidator(
             cache_store=self.memory, own_repos=cfg.validate_own_repos, own_token=cfg.github_token)
         self.repo = RepoKnowledge(cfg.docs_dir, cfg.github_repo, cfg.github_token)

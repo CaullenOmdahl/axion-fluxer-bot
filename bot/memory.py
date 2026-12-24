@@ -423,6 +423,17 @@ class MemoryStore:
         )
         self._conn.commit()
 
+    def iter_validation_cache_rows(self) -> list[tuple[str, str, str, str, str, int]]:
+        """Return `(host, repo, branch, head_sha, payload, stored_at)` newest-first for ledger backfill."""
+        rows = self._conn.execute(
+            """
+            SELECT host, repo, branch, head_sha, payload, stored_at
+            FROM validation_cache
+            ORDER BY stored_at DESC, rowid DESC
+            """
+        ).fetchall()
+        return [(str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]), int(r[5])) for r in rows]
+
     # --- Repository Validation Ledger & Cross-Repo Relocations ---
 
     @staticmethod
@@ -471,9 +482,11 @@ class MemoryStore:
         license_spdx: str,
         branch: str,
         head_sha: str,
+        validated_at: int | None = None,
     ) -> None:
         """Upsert a repository into `repo_ledger` after a completed validation."""
         now = int(time.time())
+        ts = int(validated_at) if validated_at is not None else now
         self._conn.execute(
             """
             INSERT INTO repo_ledger (
@@ -504,7 +517,7 @@ class MemoryStore:
             (
                 self._norm_repo_key(repo_key), display_repo, host.lower(), url,
                 verdict, fidelity, dmca_risk, novel_pct,
-                license_spdx, branch, head_sha, now, now,
+                license_spdx, branch, head_sha, ts, now,
             ),
         )
         self._conn.commit()

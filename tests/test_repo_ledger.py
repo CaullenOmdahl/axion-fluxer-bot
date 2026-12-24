@@ -6,12 +6,14 @@ from pathlib import Path
 
 from bot.memory import MemoryStore
 from bot.repo_ledger import (
+    backfill_ledger_from_cache,
     canonical_repo_identity,
     format_ledger_entry_embed,
     format_ledger_list_embed,
     normalize_status,
     parse_ledger_command,
 )
+from bot.repo_validator import ValidationReport, _validation_report_to_dict
 
 
 class TestRepoLedger(unittest.TestCase):
@@ -118,6 +120,49 @@ class TestRepoLedger(unittest.TestCase):
         self.assertEqual(parse_ledger_command("!ledger link a/b https://codeberg.org/c/d dmca").args, ("a/b", "https://codeberg.org/c/d", "dmca"))
         self.assertIsNone(parse_ledger_command("!ledger list", bot_user_id="199", require_mention=True))
         self.assertEqual(parse_ledger_command("<@199> !ledger list", bot_user_id="199", require_mention=True).action, "list")
+
+    def test_backfill_ledger_from_cache_is_idempotent(self):
+        import json
+        rep = ValidationReport(
+            repo="Owner/CachedRepo",
+            default_branch="main",
+            license_spdx="MIT",
+            files_scanned=10,
+            tree_entries=100,
+            host="github.com",
+            url="https://github.com/Owner/CachedRepo",
+            novel_code_pct=88.5,
+        )
+        payload = json.dumps({"report": _validation_report_to_dict(rep)})
+        self.mem.put_validation_cache(
+            cache_key="k1",
+            scope_key="s1",
+            host="github.com",
+            repo="owner/cachedrepo",
+            branch="main",
+            head_sha="b" * 40,
+            payload=payload,
+            max_entries=10,
+        )
+        # First backfill adds the cached repo
+        self.assertEqual(backfill_ledger_from_cache(self.mem), 1)
+        entry = self.mem.get_ledger_entry("github.com/owner/cachedrepo")
+        assert entry is not None
+        self.assertEqual(entry.last_verdict, "PASS")
+        self.assertEqual(entry.last_license, "MIT")
+        self.assertAlmostEqual(entry.last_novel_pct or 0.0, 88.5)
+        # Manual status update is preserved when backfill runs again on next boot
+        self.mem.set_ledger_status(
+            repo_key="github.com/owner/cachedrepo",
+            display_repo="Owner/CachedRepo",
+            host="github.com",
+            url="https://github.com/Owner/CachedRepo",
+            status="dmca_removed",
+        )
+        self.assertEqual(backfill_ledger_from_cache(self.mem), 0)
+        entry_after = self.mem.get_ledger_entry("github.com/owner/cachedrepo")
+        assert entry_after is not None
+        self.assertEqual(entry_after.status, "dmca_removed")
 
 
 if __name__ == "__main__":

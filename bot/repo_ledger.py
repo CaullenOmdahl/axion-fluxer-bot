@@ -7,13 +7,17 @@ cross-repo relocation edges (e.g. GitHub -> Forgejo/Codeberg -> Radicle after a 
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from .repo_validator import parse_validate_args
+from .repo_validator import _validation_report_from_dict, parse_validate_args
+
+logger = logging.getLogger("axion.repo_ledger")
 
 _LEDGER_CMD_RE = re.compile(r"(?:^|\s)!ledger(?:\s+(.*))?$", re.IGNORECASE)
 
@@ -291,3 +295,53 @@ def format_ledger_entry_embed(
         "timestamp": datetime.fromtimestamp(time.time(), tz=timezone.utc).isoformat(),
         "footer": {"text": f"Key: {entry.repo_key}"},
     }
+
+
+def backfill_ledger_from_cache(memory: Any) -> int:
+    """Idempotently seed `repo_ledger` from historical `validation_cache` rows not yet in the ledger.
+
+    Uses the newest cached validation per canonical `repo_key` and preserves its original
+    `stored_at` timestamp. Existing `repo_ledger` rows (including manual statuses) are never overwritten.
+    """
+    rows = memory.iter_validation_cache_rows()
+    added = 0
+    seen_keys: set[str] = set()
+    for host, repo, branch, head_sha, payload, stored_at in rows:
+        try:
+            data = json.loads(payload)
+            rep_dict = data.get("report") if isinstance(data, dict) else None
+            if not isinstance(rep_dict, dict):
+                continue
+            report = _validation_report_from_dict(rep_dict)
+            if report.error:
+                continue
+        except Exception:
+            continue
+        repo_key, display_repo, norm_host, norm_url = canonical_key_from_parts(
+            host or report.host, report.repo or repo, report.url
+        )
+        norm_key = memory._norm_repo_key(repo_key)
+        if norm_key in seen_keys:
+            continue
+        seen_keys.add(norm_key)
+        if memory.get_ledger_entry(norm_key) is not None:
+            continue
+        fidelity = None if (report.is_mod or report.fidelity_unverified) else report.fidelity_score
+        memory.record_ledger_validation(
+            repo_key=norm_key,
+            display_repo=display_repo,
+            host=norm_host,
+            url=norm_url,
+            verdict=report.overall_status,
+            fidelity=fidelity,
+            dmca_risk=report.dmca_risk_score,
+            novel_pct=None if report.is_mod else report.novel_code_pct,
+            license_spdx=report.license_spdx,
+            branch=branch or report.default_branch,
+            head_sha=head_sha,
+            validated_at=int(stored_at),
+        )
+        added += 1
+    if added:
+        logger.info("Backfilled %d repo(s) into repo_ledger from validation_cache", added)
+    return added
