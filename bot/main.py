@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import signal
 import time
@@ -1081,11 +1082,20 @@ async def _amain() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_event.set)
 
+    from .web_dashboard import start_web_dashboard
+
+    web_server = None
+    if os.environ.get("WEB_DASHBOARD_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
+        web_server = await start_web_dashboard(bot.memory)
+
     gw_task = asyncio.create_task(bot.fluxer.run_gateway(bot.handle_event))
     stop_task = asyncio.create_task(stop_event.wait())
     done, pending = await asyncio.wait({gw_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
     for task in pending:
         task.cancel()
+    if web_server is not None:
+        web_server.close()
+        await web_server.wait_closed()
     await bot.close()
 
 
