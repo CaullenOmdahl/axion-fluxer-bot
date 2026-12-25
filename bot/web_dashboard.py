@@ -35,6 +35,37 @@ def _iso_utc(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
+def _summarize_reason_tags(findings: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Distill raw findings into concise, neutral, human-readable reason tags for the ledger table."""
+    tags: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(label: str, tone: str) -> None:
+        if label not in seen:
+            seen.add(label)
+            tags.append({"label": label, "tone": tone})
+
+    for f in findings:
+        cat = str(f.get("category") or "").lower()
+        sev = str(f.get("severity") or "").upper()
+        detail = str(f.get("detail") or "").lower()
+        if f.get("max_risk"):
+            _add("Names commercial title", "FAIL")
+        elif cat == "dmca" and sev == "FAIL":
+            _add("Proprietary files tracked", "FAIL")
+        elif cat == "dmca" and "bcpack" in detail:
+            _add("Decode tables tracked", "WARN")
+        elif cat == "dmca" and sev == "WARN":
+            _add("DMCA hygiene note", "WARN")
+        elif cat == "framegen":
+            _add("Frame-gen / upscaler default", "FAIL" if sev == "FAIL" else "WARN")
+        elif cat == "parity":
+            _add("Lowered default quality", "FAIL" if sev == "FAIL" else "WARN")
+        elif cat == "license":
+            _add("License conflict" if sev == "FAIL" else "License notice", sev if sev in ("FAIL", "WARN") else "OTHER")
+    return tags[:4]
+
+
 def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
     """Build a map of canonical `repo_key -> sanitized report details` from `validation_cache`.
 
@@ -116,6 +147,7 @@ def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
             "fail_count": sum(1 for f in report.findings if f.severity == "FAIL"),
             "warn_count": sum(1 for f in report.findings if f.severity == "WARN"),
             "findings": findings,
+            "reason_tags": _summarize_reason_tags(findings),
             "overlap_matches": overlap,
             "default_settings": default_settings_list,
             "security_capabilities": security_caps,
@@ -201,6 +233,7 @@ def build_dashboard_payload(memory: Any, *, include_findings: bool = False) -> d
             item["findings_count"] = cached["findings_count"]
             item["fail_count"] = cached["fail_count"]
             item["warn_count"] = cached["warn_count"]
+            item["reason_tags"] = cached["reason_tags"]
             item["overlap_matches"] = cached["overlap_matches"]
             if include_findings:
                 item["findings"] = cached["findings"]
@@ -548,6 +581,50 @@ _INDEX_HTML = """<!doctype html>
     .btn:hover { border-color: var(--rule-strong); }
     .btn:disabled { color: var(--muted); cursor: progress; }
 
+    .guide {
+      margin-top: 20px; background: var(--sheet); border: 1px solid var(--rule); border-radius: 4px;
+    }
+    .guide summary {
+      padding: 12px 16px; cursor: pointer; font-size: 0.875rem; font-weight: 600;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; list-style: none;
+    }
+    .guide summary::-webkit-details-marker { display: none; }
+    .guide summary .g-hint { font-size: 0.8125rem; font-weight: 500; color: var(--accent); }
+    .guide[open] summary { border-bottom: 1px solid var(--rule); }
+    .guide-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 16px; padding: 16px; font-size: 0.84rem; line-height: 1.5; color: var(--muted);
+    }
+    .guide-grid h3 {
+      font-family: var(--display); font-size: 1rem; letter-spacing: 0.06em; text-transform: uppercase;
+      color: var(--ink); margin-bottom: 6px;
+    }
+    .guide-grid strong { color: var(--ink); }
+    .r-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+    .r-tag {
+      font-size: 0.72rem; font-weight: 500; padding: 1px 7px; border-radius: 3px;
+      border: 1px solid var(--rule); background: var(--ground); color: var(--muted);
+    }
+    .r-tag.t-FAIL { border-color: color-mix(in srgb, var(--fail) 45%, var(--rule)); color: var(--fail-ink); }
+    .r-tag.t-WARN { border-color: color-mix(in srgb, var(--warn) 45%, var(--rule)); color: var(--warn-ink); }
+    .takeaway {
+      margin-top: 18px; padding: 14px 16px; background: var(--ground);
+      border: 1px solid var(--rule); border-left: 3px solid var(--accent); border-radius: 4px;
+      font-size: 0.875rem; line-height: 1.55;
+    }
+    .takeaway h3 {
+      font-family: var(--display); font-size: 0.95rem; letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--ink); margin-bottom: 6px;
+    }
+    .takeaway ul { margin: 6px 0 0 18px; padding: 0; color: var(--muted); }
+    .takeaway li { margin-bottom: 4px; }
+    .cat-group { margin-top: 12px; border: 1px solid var(--rule); border-radius: 4px; background: var(--ground); }
+    .cat-group summary {
+      padding: 10px 14px; cursor: pointer; font-size: 0.84rem; font-weight: 600;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .cat-group .cat-list { padding: 0 14px 12px; }
+
     /* Readout band */
     .band { margin-top: 28px; background: var(--sheet); border-top: 2px solid var(--rule-strong); border-bottom: 1px solid var(--rule); }
     .stats { display: grid; grid-template-columns: 1.3fr repeat(6, 1fr); }
@@ -749,7 +826,7 @@ _INDEX_HTML = """<!doctype html>
           </svg>
           <h1><span>A<span class="ax-x">X</span>ION</span><span class="ax-sub-tag">VALIDATOR</span></h1>
         </div>
-        <p class="sub">Every repository checked with <code>!validate</code>, with its latest verdict, scores, and full audit report. Read-only and public.</p>
+        <p class="sub">Automated, open-rubric risk &amp; fidelity checks for every repository run through <code>!validate</code> — including Axion itself. Flags highlight DMCA takedown exposure and lowered visual defaults to protect contributors and inform users.</p>
       </div>
       <div class="actions">
         <span id="updatedAt" role="status">Loading…</span>
@@ -757,6 +834,27 @@ _INDEX_HTML = """<!doctype html>
         <a class="btn" href="/api/builds" target="_blank" rel="noopener">JSON API</a>
       </div>
     </header>
+
+    <details class="guide">
+      <summary>
+        <span>Why we flag things &amp; past DMCA precedent — how to read these scores</span>
+        <span class="g-hint">Expand guide</span>
+      </summary>
+      <div class="guide-grid">
+        <div>
+          <h3>Why DMCA Risk = 100 Happens</h3>
+          <p>A <strong>FAIL</strong> is a legal-exposure warning, not a judgment of engineering skill. Publishers run automated GitHub sweeps for trademarked game names in repo titles, READMEs, and source files — the same pattern behind <strong>Take-Two's takedowns of re3 / reVC (2021)</strong> and multiple console recomp/mod repos. Shipping proprietary binaries, SDK files, or decryption keys was also the core trigger behind <strong>Nintendo's takedowns of Lockpick_RCM (2023), Yuzu (2024), and Citra</strong>.</p>
+        </div>
+        <div>
+          <h3>Hardware Fidelity (0–100)</h3>
+          <p>Measures the visual quality a <strong>new user gets on first launch</strong>, quoting exact source lines. <strong>100</strong> means native console-equivalent defaults (e.g., 0.67 render scale = 1440p→4K, native textures, RT intact). Deductions flag silent render-scale cuts, dropped mip levels, or forced frame-gen so benchmark claims stay apples-to-apples.</p>
+        </div>
+        <div>
+          <h3>Novel Code % &amp; Clean-Room Hygiene</h3>
+          <p><strong>Novel Code %</strong> compares source files line-by-line against public reference repositories for attribution transparency. <strong>Decode tables</strong> (e.g. <code>bcpack-tables.bin</code>) are marked <strong>WARN (+15)</strong> rather than FAIL to encourage user-supplied local installation instead of tracking Microsoft files in Git.</p>
+        </div>
+      </div>
+    </details>
 
     <main>
       <section class="band" aria-label="Overview">
@@ -909,13 +1007,16 @@ _INDEX_HTML = """<!doctype html>
       ].filter(Boolean).join(", ");
       const when = e.last_validated_at
         ? `${esc(fmtDate(e.last_validated_at))}<small>${esc(ago(e.last_validated_at))}</small>` : '<span class="muted">Never</span>';
+      const tagsHtml = (e.reason_tags || []).length
+        ? `<div class="r-tags">${e.reason_tags.map((t) => `<span class="r-tag t-${esc(t.tone)}">${esc(t.label)}</span>`).join("")}</div>`
+        : "";
       return `
         <tr role="row" data-key="${esc(e.repo_key)}">
           <td role="cell" class="c-verdict">${badge(e.verdict)}</td>
           <td role="cell" class="c-repo">
             <div class="repo">${repoName(e, "repo-name")}<span class="host">${esc(e.host)}</span></div>
             <div class="meta"><span class="num">${esc(e.branch || "default")} @ ${esc((e.head_sha || "").slice(0, 10) || "no commit")}</span> · ${esc(plural(e.validation_count || 0, "run"))}${issues ? " · " + issues : ""}</div>
-            ${reloc}
+            ${tagsHtml}${reloc}
           </td>
           <td role="cell" class="c-fid" data-label="Fidelity">${meter(e.fidelity, fidTone(e.fidelity), { why: whyUnscored(e) })}</td>
           <td role="cell" class="c-risk" data-label="DMCA risk">${meter(e.dmca_risk, riskTone(e.dmca_risk), { needle: true })}</td>
@@ -997,6 +1098,62 @@ _INDEX_HTML = """<!doctype html>
       const jsonUrl = "/api/builds/detail?key=" + encodeURIComponent(d.repo_key);
       const actions = `<button class="btn" type="button" data-copy-link="${esc(d.repo_key)}">Copy link</button><a class="btn" href="${esc(jsonUrl)}" target="_blank" rel="noopener">Full JSON</a>`;
 
+      const takeawayPoints = [];
+      if (has(d.fidelity) && d.fidelity >= 95) {
+        takeawayPoints.push(`Strong native visual fidelity (${d.fidelity}/100) — launch defaults stay faithful to console-level rendering.`);
+      } else if (has(d.fidelity)) {
+        takeawayPoints.push(`Hardware fidelity scored ${d.fidelity}/100 because first-launch defaults reduce visual settings (see Launch Default Settings or Findings below for quoted lines).`);
+      }
+      const maxRiskCount = findings.filter((f) => f.max_risk).length;
+      const propBinCount = findings.filter((f) => f.category === "dmca" && f.severity === "FAIL" && !f.max_risk).length;
+      const bcpackCount = findings.filter((f) => f.category === "dmca" && f.severity === "WARN" && String(f.detail || "").toLowerCase().includes("bcpack")).length;
+      const licCount = findings.filter((f) => f.category === "license").length;
+      if (maxRiskCount > 0) {
+        takeawayPoints.push(`DMCA exposure (100): ${plural(maxRiskCount, "reference")} to the commercial title found in repo metadata or source. Publishers automate takedown sweeps on title names (as seen in Take-Two's re3/reVC takedowns). Scrubbing title references from tracked files removes this trigger.`);
+      }
+      if (propBinCount > 0) {
+        takeawayPoints.push(`Tracked proprietary files (${propBinCount}): shipping copyrighted binaries, archives, or keys is the most common DMCA takedown trigger (e.g. Lockpick_RCM, Yuzu). Requiring users to supply files locally eliminates this risk.`);
+      }
+      if (bcpackCount > 0) {
+        takeawayPoints.push(`Decode tables warning: tracked BCPack tables carry Microsoft copyright risk (WARN-only). Switching to a local user-supplied install clears this.`);
+      }
+      if (d.dmca_risk === 0) {
+        takeawayPoints.push("Clean-room DMCA check (0/100): zero commercial title references or proprietary binaries detected.");
+      }
+      if (licCount > 0) {
+        takeawayPoints.push(`License note (${licCount}): standard SPDX license header/file check flagged a warning or conflict.`);
+      }
+
+      const catLabels = {
+        dmca: "DMCA & Legal Exposure",
+        parity: "Hardware Fidelity & Parity",
+        framegen: "Frame-Gen & Upscaling",
+        license: "License Hygiene",
+      };
+      const grouped = new Map();
+      for (const f of findings) {
+        const k = catLabels[f.category] || (f.category ? f.category.toUpperCase() : "General");
+        if (!grouped.has(k)) grouped.set(k, []);
+        grouped.get(k).push(f);
+      }
+      const findingRow = (f) => `
+        <div class="finding"><div>${badge(f.severity)}</div><div>
+          <div class="f-top"><span>${esc(f.category)}</span>
+            ${f.points ? `<span class="f-cost">−${esc(f.points)} fidelity</span>` : ""}
+            ${f.max_risk ? '<span class="f-cost">DMCA trigger (100)</span>' : ""}</div>
+          ${f.location ? `<div class="f-loc">${esc(f.location)}</div>` : ""}
+          ${f.detail ? `<div class="f-detail">${esc(f.detail)}</div>` : ""}
+        </div></div>`;
+      const findingsHtml = grouped.size
+        ? Array.from(grouped.entries()).map(([label, list]) => {
+            const fails = list.filter((x) => x.severity === "FAIL").length;
+            const warns = list.filter((x) => x.severity === "WARN").length;
+            const summaryTxt = [fails ? plural(fails, "fail") : "", warns ? plural(warns, "warn") : ""].filter(Boolean).join(", ");
+            const openAttr = list.length <= 12 ? " open" : "";
+            return `<details class="cat-group"${openAttr}><summary><span>${esc(label)}</span><span class="muted num">${esc(plural(list.length, "item"))}${summaryTxt ? " · " + esc(summaryTxt) : ""}</span></summary><div class="cat-list">${list.map(findingRow).join("")}</div></details>`;
+          }).join("")
+        : '<p class="muted">No detailed findings are stored for this build.</p>';
+
       return drawerHead(repoName(d, ""), `${badge(d.verdict)}<span class="state ${stateTone(d.status)}">${esc(stateName(d.status))}</span>`, actions) + `
         <div class="d-body">
           <div class="d-scores">
@@ -1004,6 +1161,7 @@ _INDEX_HTML = """<!doctype html>
             ${score("DMCA risk", d.dmca_risk, riskTone(d.dmca_risk), { needle: true, note: d.dmca_risk === 0 ? "clean-room" : "out of 100, lower is better" })}
             ${score("Novel code", d.novel_pct, "t-NOVEL", { suffix: "%", note: "line-verified" })}
           </div>
+          ${takeawayPoints.length ? `<div class="takeaway"><h3>Plain-English Takeaway</h3><ul>${takeawayPoints.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : ""}
           <dl class="facts">${facts.map(([k, v, mono]) => `<dt>${k}</dt><dd${mono ? ' class="num"' : ""}>${esc(v)}</dd>`).join("")}</dl>
           ${d.deep_summary ? `<section class="sec"><h3>Deep analysis summary</h3><p class="prose" style="white-space:pre-wrap">${esc(d.deep_summary)}</p></section>` : ""}
           ${d.notes ? `<section class="sec"><h3>Notes</h3><p class="prose">${esc(d.notes)}</p></section>` : ""}
@@ -1012,16 +1170,7 @@ _INDEX_HTML = """<!doctype html>
           ${settings ? `<section class="sec"><h3>Launch default settings<span>${esc(d.default_settings.length)}</span></h3>${settings}</section>` : ""}
           ${caps ? `<section class="sec"><h3>Security capabilities<span>${esc(d.security_capabilities.length)}</span></h3>${caps}</section>` : ""}
           ${overlap ? `<section class="sec"><h3>Codebase overlap<span>${esc(d.overlap_matches.length)}</span></h3>${overlap}</section>` : ""}
-          <section class="sec"><h3>Full findings<span>${esc(total)}</span></h3>
-            ${findings.map((f) => `
-              <div class="finding"><div>${badge(f.severity)}</div><div>
-                <div class="f-top"><span>${esc(f.category)}</span>
-                  ${f.points ? `<span class="f-cost">−${esc(f.points)} fidelity</span>` : ""}
-                  ${f.max_risk ? '<span class="f-cost">Sets DMCA risk to 100</span>' : ""}</div>
-                ${f.location ? `<div class="f-loc">${esc(f.location)}</div>` : ""}
-                ${f.detail ? `<div class="f-detail">${esc(f.detail)}</div>` : ""}
-              </div></div>`).join("") || '<p class="muted">No detailed findings are stored for this build.</p>'}
-          </section>
+          <section class="sec"><h3>Full findings<span>${esc(total)}</span></h3>${findingsHtml}</section>
         </div>`;
     }
 
