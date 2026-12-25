@@ -1539,7 +1539,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       if (named) add("DMCA takedown exposure (100)", `${plural(named, "reference")} to the commercial title found in repo metadata or source. Publishers automate GitHub takedown sweeps on title names (as seen in Take-Two's re3/reVC takedowns). Scrubbing title references from tracked files clears this trigger.`);
       if (files) add(`Tracked proprietary files (${files})`, "Shipping copyrighted binaries, archives, or keys is the most common DMCA takedown trigger (e.g. Lockpick_RCM, Yuzu). Requiring users to supply files locally eliminates this risk.");
       if (tables) add("Decode tables notice (WARN)", "Tracked BCPack tables carry Microsoft copyright risk. Switching to a user-supplied local install clears this warning.");
-      if (d.dmca_risk === 0) add("Clean-room DMCA hygiene (0/100)", "Zero commercial title references or proprietary binaries detected.");
+      if (d.dmca_risk === 0) add("Zero DMCA risk (0/100)", "Clean-room — no commercial title references or proprietary binaries detected.");
       if (licences) add(`License check (${licences})`, "Standard SPDX license file or dependency check raised a notice.");
       return points.join("");
     }
@@ -1620,7 +1620,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
             has(d.novel_pct) ? "Line-verified against public reference anchors" : "No score recorded")}
         </section>
 
-        ${points ? `<section class="takeaway"><h2>Plain-English Takeaway</h2><ul>${points}</ul></section>` : ""}
+        ${points ? `<section class="takeaway" style="border-left-color:${d.verdict === "FAIL" ? "var(--fail)" : (d.verdict === "WARN" ? "var(--warn)" : ((d.verdict === "PASS" || d.dmca_risk === 0) ? "var(--pass)" : "var(--rule-strong)"))}"><h2>Plain-English Takeaway</h2><ul>${points}</ul></section>` : ""}
 
         <div class="grid-2">
           ${panel("Build Metadata", `<dl class="facts">${facts.map(([k, v, mono]) => `<dt>${esc(k)}</dt><dd${mono ? ' class="num"' : ""}>${esc(v)}</dd>`).join("")}</dl>`)}
