@@ -707,18 +707,25 @@ class AxionBot:
                         )
                         report.error = f"{report.error}\n\n**Relocated →** {rel_lines}"
                 # Shown as it is, also for our own repositories: editing a result would defeat its purpose.
-                # In a channel the card stays short and a thread on it holds the full report. Where that
-                # fails, one card shows everything, or the report follows below it when it is too long
-                # for one. Either way a result is never incomplete.
-                details = format_validation_details(report) if not report.error else []
+                # When the public web dashboard URL is configured (default https://builds.dumawtf.com),
+                # send only a brief overview card with a direct link to the exact full audit report page
+                # instead of spawning a multi-message thread in chat.
+                from bot.web_dashboard import build_report_url
+
+                public_base = os.environ.get("WEB_DASHBOARD_PUBLIC_URL", "https://builds.dumawtf.com").strip()
+                report_url = build_report_url(public_base, repo_key) if (public_base and not report.error) else ""
+                details = [] if report_url else (format_validation_details(report) if not report.error else [])
                 threaded = False
-                if waiting and not is_dm and not report.error:
+                if waiting and not is_dm and not report.error and not report_url:
                     thread = await self.fluxer.start_thread(channel_id, str(waiting["id"]), f"Full report: {report.repo}")
                     if thread:
                         threaded = True
                         for part in details:
                             threaded = bool(await self.fluxer.send_message(thread, "", embeds=[part])) and threaded
-                card = format_validation_short(report) if threaded else format_validation_embed(report)
+                if report_url:
+                    card = format_validation_short(report, threaded=False, report_url=report_url)
+                else:
+                    card = format_validation_short(report) if threaded else format_validation_embed(report)
                 if not report.error and (preds or succs) and isinstance(card.get("fields"), list):
                     lineage_parts: list[str] = []
                     if preds:
@@ -727,7 +734,7 @@ class AxionBot:
                         lineage_parts.append("Moved → " + ", ".join(f"`{e.to_repo_key}` ({e.reason})" for e, _ in succs[:3]))
                     card["fields"].append({"name": "Cross-Repo Lineage", "value": "\n".join(lineage_parts)[:1024], "inline": False})
                 below = []
-                if not fits_one_card(card):
+                if not report_url and not fits_one_card(card):
                     card, below = format_validation_short(report, threaded=False), details
                 if not (waiting and await self.fluxer.replace_with_card(channel_id, str(waiting["id"]), card)):
                     await self.fluxer.send_message(channel_id, "", embeds=[card], reply_to_message_id=message_id)

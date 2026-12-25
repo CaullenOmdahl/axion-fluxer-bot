@@ -1815,10 +1815,16 @@ def fits_one_card(card: dict[str, Any]) -> bool:
     return total <= _CARD_TOTAL_CHARS and len(fields) <= _MAX_SECTIONS
 
 
-def format_validation_short(report: ValidationReport, *, threaded: bool = True) -> dict[str, Any]:
+def format_validation_short(
+    report: ValidationReport,
+    *,
+    threaded: bool = True,
+    report_url: str = "",
+) -> dict[str, Any]:
     """The card for a channel: scores, verdict and the main points. The rest goes elsewhere.
 
-    `threaded` says where: into its thread, or into the messages after it.
+    When `report_url` is set, links directly to that build's full audit report page instead of
+    pointing to a thread or follow-up messages.
     """
     card = format_validation_embed(report)
     if report.error:
@@ -1830,7 +1836,11 @@ def format_validation_short(report: ValidationReport, *, threaded: bool = True) 
     fields = [f for f in card["fields"] if f["inline"]] + _sections("Summary", summary)
     if report.default_settings:
         fields += _sections("Main Launch Settings", _settings_lines(report, 3))
-    fields.append({"name": "Full Report", "value": "In the thread on this message." if threaded else "In the messages below.", "inline": False})
+    if report_url:
+        full_val = f"[View full audit report]({report_url})"
+    else:
+        full_val = "In the thread on this message." if threaded else "In the messages below."
+    fields.append({"name": "Full Report", "value": full_val, "inline": False})
     return {**card, "fields": fields}
 
 

@@ -111,6 +111,20 @@ class WebDashboardTests(unittest.TestCase):
         self.assertEqual(detail["display_repo"], "example/clean-build")
         self.assertEqual(detail["verdict"], "PASS")
 
+    def test_report_direct_page_and_url(self) -> None:
+        from bot.web_dashboard import build_report_url
+
+        url = build_report_url("https://builds.dumawtf.com/", "github.com/example/warn-build")
+        self.assertEqual(url, "https://builds.dumawtf.com/report/github.com/example/warn-build")
+
+        page_resp = handle_request(self.memory, "GET", "/report/github.com/example/warn-build")
+        self.assertTrue(page_resp.startswith(b"HTTP/1.1 200 OK"))
+        self.assertIn(b"example/warn-build (WARN)", page_resp)
+        self.assertIn(b'name="axion-initial-build" content="github.com/example/warn-build"', page_resp)
+
+        missing_page = handle_request(self.memory, "GET", "/report/github.com/no/such-repo")
+        self.assertTrue(missing_page.startswith(b"HTTP/1.1 404 Not Found"))
+
     def test_read_only_and_404(self) -> None:
         post_resp = handle_request(self.memory, "POST", "/api/builds")
         self.assertTrue(post_resp.startswith(b"HTTP/1.1 405 Method Not Allowed"))

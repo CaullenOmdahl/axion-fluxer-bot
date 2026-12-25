@@ -11,13 +11,14 @@ conversation turns, memories, contributor links, or credentials.
 from __future__ import annotations
 
 import asyncio
+import html as _html
 import json
 import logging
 import os
 import time
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .repo_ledger import canonical_key_from_parts
 from .repo_validator import _validation_report_from_dict
@@ -265,6 +266,58 @@ def _http_response(
     return ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body
 
 
+def build_report_url(base_url: str, repo_key: str) -> str:
+    """Build the canonical direct URL to a single build's full audit report page."""
+    base = (base_url or "").strip().rstrip("/")
+    key = (repo_key or "").strip().strip("/")
+    if not base or not key:
+        return ""
+    # Preserve `/` separators inside canonical repo keys like `github.com/owner/repo`.
+    encoded = "/".join(quote(part, safe="") for part in key.split("/"))
+    return f"{base}/report/{encoded}"
+
+
+def _render_report_page(repo_key: str, detail: dict[str, Any] | None) -> str:
+    """Render the dashboard HTML pre-targeted to one build's full report with OG preview metadata."""
+    page = _INDEX_HTML
+    if detail:
+        display = str(detail.get("display_repo") or repo_key)
+        verdict = str(detail.get("verdict") or "UNVALIDATED")
+        fid = detail.get("fidelity")
+        dmca = detail.get("dmca_risk")
+        novel = detail.get("novel_pct")
+        findings_n = detail.get("findings_count", len(detail.get("findings") or []))
+        title = f"AXION Validator — {display} ({verdict})"
+        parts = [f"Verdict: {verdict}"]
+        if fid is not None:
+            parts.append(f"Fidelity: {fid}/100")
+        if dmca is not None:
+            parts.append(f"DMCA Risk: {dmca}/100")
+        if novel is not None:
+            parts.append(f"Novel Code: {novel}%")
+        parts.append(f"Findings: {findings_n}")
+        desc = " · ".join(parts)
+        initial_key = str(detail.get("repo_key") or repo_key)
+    else:
+        title = f"AXION Validator — {repo_key}"
+        desc = "Public validation audit report from the Axion Fluxer Bot."
+        initial_key = repo_key
+
+    meta_block = (
+        f'  <title>{_html.escape(title)}</title>\n'
+        f'  <meta name="description" content="{_html.escape(desc)}" />\n'
+        f'  <meta property="og:title" content="{_html.escape(title)}" />\n'
+        f'  <meta property="og:description" content="{_html.escape(desc)}" />\n'
+        f'  <meta name="axion-initial-build" content="{_html.escape(initial_key)}" />'
+    )
+    return page.replace(
+        '  <title>AXION Validator — Validated Builds</title>\n'
+        '  <meta name="description" content="Public ledger of every repository checked by the Axion Validator: verdict, hardware fidelity, DMCA risk and novel code." />',
+        meta_block,
+        1,
+    )
+
+
 def handle_request(memory: Any, method: str, target: str) -> bytes:
     """Pure synchronous router for unit testing and asyncio socket dispatch."""
     m = method.upper()
@@ -316,6 +369,16 @@ def handle_request(memory: Any, method: str, target: str) -> bytes:
             content_type="application/json; charset=utf-8",
             extra_headers={"Access-Control-Allow-Origin": "*"},
         )
+
+    if path.startswith("/report/"):
+        raw_key = unquote(path[len("/report/"):]).strip().strip("/")
+        if not raw_key:
+            return _http_response(404, "Not Found", b'{"error":"Build not found"}', content_type="application/json; charset=utf-8")
+        detail = build_detail_payload(memory, raw_key)
+        if detail is None:
+            return _http_response(404, "Not Found", b'{"error":"Build not found"}', content_type="application/json; charset=utf-8")
+        body = _render_report_page(raw_key, detail).encode("utf-8")
+        return _http_response(200, "OK", b"" if m == "HEAD" else body, content_type="text/html; charset=utf-8")
 
     if path in ("/", "/index.html"):
         body = _INDEX_HTML.encode("utf-8")
@@ -962,12 +1025,14 @@ _INDEX_HTML = """<!doctype html>
         </div>`;
     }
 
+    const reportPath = (key) => "/report/" + String(key || "").split("/").map(encodeURIComponent).join("/");
+
     async function openDetail(key) {
       const ticket = ++detailRequest;
       const entry = allEntries.find((e) => e.repo_key === key);
       const title = esc(entry ? entry.display_repo : key);
       const show = (html) => { $("drawerContent").innerHTML = html; };
-      history.replaceState(null, "", "#build=" + encodeURIComponent(key));
+      history.replaceState(null, "", reportPath(key));
       show(drawerHead(title, '<span class="muted">Loading full report…</span>'));
       if (!$("drawer").open) $("drawer").showModal();
       $("drawer").scrollTop = 0;
@@ -1048,7 +1113,7 @@ _INDEX_HTML = """<!doctype html>
     $("drawer").addEventListener("click", (ev) => {
       const copyBtn = ev.target.closest("[data-copy-link]");
       if (copyBtn) {
-        const url = location.origin + location.pathname + "#build=" + encodeURIComponent(copyBtn.dataset.copyLink);
+        const url = location.origin + reportPath(copyBtn.dataset.copyLink);
         navigator.clipboard?.writeText(url).then(() => { copyBtn.textContent = "Copied"; setTimeout(() => { copyBtn.textContent = "Copy link"; }, 1400); });
         return;
       }
@@ -1057,11 +1122,17 @@ _INDEX_HTML = """<!doctype html>
     });
     $("drawer").addEventListener("close", () => {
       detailRequest++;
-      if (location.hash.startsWith("#build=")) history.replaceState(null, "", location.pathname + location.search);
+      if (location.pathname.startsWith("/report/") || location.hash.startsWith("#build=")) history.replaceState(null, "", "/");
     });
 
     loadBuilds().then(() => {
-      if (location.hash.startsWith("#build=")) {
+      const initialMeta = document.querySelector('meta[name="axion-initial-build"]')?.getAttribute("content") || "";
+      if (initialMeta) {
+        openDetail(initialMeta);
+      } else if (location.pathname.startsWith("/report/")) {
+        const key = decodeURIComponent(location.pathname.slice(8)).split("/").filter(Boolean).join("/");
+        if (key) openDetail(key);
+      } else if (location.hash.startsWith("#build=")) {
         const key = decodeURIComponent(location.hash.slice(7));
         if (key) openDetail(key);
       }
