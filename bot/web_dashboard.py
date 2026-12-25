@@ -373,54 +373,60 @@ _INDEX_HTML = """<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="light dark" />
-  <title>Axion Validator — Validated Builds</title>
+  <title>AXION Validator — Validated Builds</title>
   <meta name="description" content="Public ledger of every repository checked by the Axion Validator: verdict, hardware fidelity, DMCA risk and novel code." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cpath fill='%23f59e0b' d='M24 1L44 12L24 23L4 12Z'/%3E%3Cpath fill='%23b8c1d1' d='M4 17L24 28L24 47L4 36Z'/%3E%3Cpath fill='%235b6579' d='M24 28L44 17L44 36L24 47Z'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..700&amp;family=Spline+Sans+Mono:wght@400;500;600&amp;display=swap" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;600;700&amp;display=swap" />
   <style>
-    /* Layout idea: an inspection sheet. One ruled readout band, one bar per build,
-       then a ledger whose score columns share a 0-100 scale so they read vertically.
-       INVARIANT: --pass/--warn/--fail/--novel are checked for colour-blind separation
-       on --sheet in both themes. Re-validate all four before changing any of them. */
+    /* Axion Pit Wall (dark) & Daylight (light) canonical brand tokens from Axion/brand/tokens.css.
+       INVARIANT: --brand-x is scarlet and ONLY used on the X in the AXION wordmark. */
     :root {
-      color-scheme: light;
-      --ground: #e9edf0;
-      --sheet: #f8fafb;
-      --sheet-hover: #eef3f6;
-      --rule: #cfd8de;
-      --rule-strong: #17232c;
-      --track: #dde4e9;
-      --ink: #17232c;
-      --muted: #536570;
-      --accent: #2f52b8;
-      --pass: #0b8f7a;  --pass-ink: #066353;
-      --warn: #b98900;  --warn-ink: #725300;
-      --fail: #c4283c;  --fail-ink: #a81c30;
-      --novel: #3d62c9;
-      --none: #8896a0;
-      --scrim: rgba(15, 25, 33, 0.45);
-      --sans: Archivo, "Helvetica Neue", Arial, sans-serif;
-      --mono: "Spline Sans Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color-scheme: dark;
+      --ground: #0b0d12;
+      --sheet: #14171f;
+      --sheet-hover: #171d29;
+      --rule: #262c3a;
+      --rule-strong: #5b6579;
+      --track: #0b0d12;
+      --ink: #f6f8fa;
+      --muted: #b8c1d1;
+      --accent: #f59e0b;
+      --brand-x: #ff2400;
+      --mark-left: #b8c1d1;
+      --mark-right: #5b6579;
+      --pass: #4ade80;  --pass-ink: #4ade80;
+      --warn: #f59e0b;  --warn-ink: #f59e0b;
+      --fail: #fb7185;  --fail-ink: #fb7185;
+      --novel: #60a5fa;
+      --none: #5b6579;
+      --scrim: rgba(11, 13, 18, 0.72);
+      --display: "Barlow Condensed", "Arial Narrow", sans-serif;
+      --sans: Inter, system-ui, -apple-system, sans-serif;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
-    @media (prefers-color-scheme: dark) {
+    @media (prefers-color-scheme: light) {
       :root {
-        color-scheme: dark;
-        --ground: #10171c;
-        --sheet: #182027;
-        --sheet-hover: #202a32;
-        --rule: #2d3942;
-        --rule-strong: #93a4af;
-        --track: #2c3841;
-        --ink: #e6edf1;
-        --muted: #9aabb6;
-        --accent: #9db4f5;
-        --pass: #2aa893;  --pass-ink: #5fd0bd;
-        --warn: #c19416;  --warn-ink: #e4bd52;
-        --fail: #e0485f;  --fail-ink: #ff8b9a;
-        --novel: #6f8fe8;
-        --none: #74848f;
-        --scrim: rgba(4, 8, 11, 0.65);
+        color-scheme: light;
+        --ground: #f3f5f8;
+        --sheet: #ffffff;
+        --sheet-hover: #eceff4;
+        --rule: #d5dae3;
+        --rule-strong: #7a8599;
+        --track: #eceff4;
+        --ink: #0b0d12;
+        --muted: #4a5466;
+        --accent: #b45309;
+        --brand-x: #e0201b;
+        --mark-left: #4a5466;
+        --mark-right: #0b0d12;
+        --pass: #15803d;  --pass-ink: #15803d;
+        --warn: #f59e0b;  --warn-ink: #b45309;
+        --fail: #be123c;  --fail-ink: #be123c;
+        --novel: #1d4ed8;
+        --none: #7a8599;
+        --scrim: rgba(11, 13, 18, 0.40);
       }
     }
 
@@ -454,9 +460,17 @@ _INDEX_HTML = """<!doctype html>
 
     /* Masthead */
     header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 20px 32px; }
+    .brand-lockup { display: flex; align-items: center; gap: 14px; }
+    .ax-mark { width: 42px; height: 42px; flex-shrink: 0; display: block; }
     h1 {
-      font-size: clamp(1.75rem, 1.2rem + 2vw, 2.5rem); line-height: 1.05; font-weight: 650;
-      font-stretch: 118%; letter-spacing: -0.025em; text-wrap: balance;
+      font-family: var(--display); font-size: clamp(2rem, 1.5rem + 2vw, 2.75rem);
+      line-height: 0.98; font-weight: 800; letter-spacing: 0.22em; text-transform: uppercase;
+      display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
+    }
+    .ax-x { color: var(--brand-x); }
+    .ax-sub-tag {
+      font-family: var(--display); font-size: 0.52em; font-weight: 700; letter-spacing: 0.14em;
+      color: var(--accent); border: 1px solid var(--rule-strong); padding: 3px 8px; border-radius: 4px;
     }
     .sub { margin-top: 8px; color: var(--muted); max-width: 62ch; }
     .sub code { font-family: var(--mono); font-size: 0.9em; color: var(--ink); }
@@ -664,8 +678,15 @@ _INDEX_HTML = """<!doctype html>
   <div class="wrap">
     <header>
       <div>
-        <h1>Axion Validator</h1>
-        <p class="sub">Every repository checked with <code>!validate</code>, with its latest verdict and scores. Read-only and public.</p>
+        <div class="brand-lockup">
+          <svg class="ax-mark" viewBox="0 0 48 48" aria-hidden="true">
+            <path fill="#f59e0b" d="M 24 1 L 44 12 L 24 23 L 4 12 Z" />
+            <path fill="var(--mark-left)" d="M 4 17 L 24 28 L 24 47 L 4 36 Z" />
+            <path fill="var(--mark-right)" d="M 24 28 L 44 17 L 44 36 L 24 47 Z" />
+          </svg>
+          <h1><span>A<span class="ax-x">X</span>ION</span><span class="ax-sub-tag">VALIDATOR</span></h1>
+        </div>
+        <p class="sub">Every repository checked with <code>!validate</code>, with its latest verdict, scores, and full audit report. Read-only and public.</p>
       </div>
       <div class="actions">
         <span id="updatedAt" role="status">Loading…</span>
