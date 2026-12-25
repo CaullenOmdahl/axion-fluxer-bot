@@ -184,8 +184,31 @@ class TestValidateReply(BotCase):
         self.fx.send_message, self.fx.replace_with_card = send, replace
         self.fx.start_thread = mock.AsyncMock(return_value=thread)
         self.bot.validator.validate = mock.AsyncMock(return_value=report)
-        await self.say(OWNER, "!validate o/r", channel)
+        with mock.patch.dict("os.environ", {"WEB_DASHBOARD_PUBLIC_URL": ""}):
+            await self.say(OWNER, "!validate o/r", channel)
         return self.cards[-1]
+
+    async def test_public_dashboard_sends_brief_card_with_report_link(self):
+        report = ValidationReport("o/r", "main", "MIT", 1, 1, deep=True, deep_summary="word " * 260 + "THE END")
+        self.posts, self.cards = [], []
+
+        async def send(cid, content="", *, embeds=None, **_kw):
+            self.posts.append((cid, content, (embeds or [None])[0]))
+            return {"id": str(900 + len(self.posts))}
+
+        async def replace(_cid, _mid, card):
+            self.cards.append(card)
+            return True
+
+        self.fx.send_message, self.fx.replace_with_card = send, replace
+        self.fx.start_thread = mock.AsyncMock(return_value="77")
+        self.bot.validator.validate = mock.AsyncMock(return_value=report)
+        with mock.patch.dict("os.environ", {"WEB_DASHBOARD_PUBLIC_URL": "https://builds.dumawtf.com"}):
+            await self.say(OWNER, "!validate o/r", GENERAL)
+        card = self.cards[-1]
+        self.assertIn("https://builds.dumawtf.com/report/github.com/o/r", str(card))
+        self.assertNotIn("THE END", str(card))
+        self.fx.start_thread.assert_not_called()
 
     async def test_channel_gets_a_short_card_and_the_thread_everything(self):
         findings = [Finding("license", "WARN", f"file{i}", f"detail {i}") for i in range(60)]

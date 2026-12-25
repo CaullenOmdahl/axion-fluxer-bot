@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -120,7 +125,8 @@ class WebDashboardTests(unittest.TestCase):
         page_resp = handle_request(self.memory, "GET", "/report/github.com/example/warn-build")
         self.assertTrue(page_resp.startswith(b"HTTP/1.1 200 OK"))
         self.assertIn(b"example/warn-build (WARN)", page_resp)
-        self.assertIn(b'name="axion-initial-build" content="github.com/example/warn-build"', page_resp)
+        self.assertIn(b"All Validated Builds", page_resp)
+        self.assertIn(b'id="reportData"', page_resp)
 
         missing_page = handle_request(self.memory, "GET", "/report/github.com/no/such-repo")
         self.assertTrue(missing_page.startswith(b"HTTP/1.1 404 Not Found"))
@@ -131,6 +137,127 @@ class WebDashboardTests(unittest.TestCase):
 
         missing = handle_request(self.memory, "GET", "/does-not-exist")
         self.assertTrue(missing.startswith(b"HTTP/1.1 404 Not Found"))
+
+        for method in ("GET", "HEAD"):
+            self.assertTrue(handle_request(self.memory, method, "//[").startswith(b"HTTP/1.1 400 "))
+
+    def _split(self, target: str, method: str = "GET", **kwargs: str) -> tuple[str, dict[str, str], bytes]:
+        """Return (status line, lower-cased headers, body) for one request."""
+        head, body = handle_request(self.memory, method, target, **kwargs).split(b"\r\n\r\n", 1)
+        status, *lines = head.decode("ascii").split("\r\n")
+        return status, {k.lower(): v for k, v in (line.split(": ", 1) for line in lines)}, body
+
+    def _add(self, name: str, **overrides: str) -> str:
+        key = f"github.com/example/{name}"
+        fields = dict(
+            repo_key=key, display_repo=f"example/{name}", host="github.com", url=f"https://github.com/example/{name}",
+            verdict="PASS", fidelity=90, dmca_risk=0, novel_pct=50.0, license_spdx="MIT", branch="main",
+            head_sha="ff" * 8, validated_at=1766602000,
+        )
+        self.memory.record_ledger_validation(**{**fields, **overrides})
+        return key
+
+    def test_missing_pages_are_html_with_a_way_back(self) -> None:
+        for target in ("/report/github.com/no/%3Cscript%3Ealert(1)%3C/script%3E", "/report/", "/nope"):
+            status, headers, body = self._split(target)
+            self.assertTrue(status.startswith("HTTP/1.1 404"), target)
+            self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
+            self.assertEqual(headers["cache-control"], "no-store")
+            self.assertIn(b'href="/"', body)
+            self.assertNotIn(b"<script>alert", body)
+        self.assertEqual(self._split("/api/nope")[1]["content-type"], "application/json; charset=utf-8")
+
+    def test_csp_allows_exactly_the_inline_scripts_served(self) -> None:
+        for target in ("/", "/report/github.com/example/warn-build", "/nope"):
+            _, headers, body = self._split(target)
+            csp = headers["content-security-policy"]
+            for directive in ("object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'"):
+                self.assertIn(directive, csp)
+            script_src = csp.split("script-src ")[1].split(";")[0]
+            self.assertNotIn("unsafe-inline", script_src)
+            blocks = re.findall(rb"<script>(.*?)</script>", body, re.S)
+            for block in blocks:
+                self.assertIn(base64.b64encode(hashlib.sha256(block).digest()).decode(), script_src)
+            self.assertEqual(script_src.count("sha256-"), len(blocks))
+            # Hashes never cover inline handlers, so one would silently stop working.
+            self.assertIsNone(re.search(rb"<[a-z][^>]* on[a-z]+=", body))
+            self.assertIsNone(re.search(rb"__[A-Z]+(_[A-Z]+)*__|[A-Z]+_SHARED", body), "unfilled placeholder")
+
+    def test_revalidation_and_head(self) -> None:
+        target = "/report/github.com/example/warn-build"
+        _, headers, body = self._split(target)
+        self.assertEqual(headers["cache-control"], "public, no-cache")
+        self.assertIn("vary", headers)
+
+        status, cached, cached_body = self._split(target, if_none_match=f'"other", {headers["etag"]}')
+        self.assertEqual((status, cached_body), ("HTTP/1.1 304 Not Modified", b""))
+        self.assertEqual(cached["etag"], headers["etag"])
+
+        for path in (target, "/", "/nope", "/healthz"):
+            _, get_headers, get_body = self._split(path)
+            _, head_headers, head_body = self._split(path, "HEAD")
+            self.assertEqual(head_body, b"")
+            self.assertEqual(head_headers["content-length"], str(len(get_body)))
+            self.assertEqual(head_headers, get_headers)
+
+    def test_report_embeds_untrusted_names_safely(self) -> None:
+        # A placeholder is a legal repository name and must not be expanded a second time.
+        key = self._add("__REPORT_JSON__")
+        _, _, body = self._split(f"/report/{key}")
+        self.assertIn(b"<title>AXION Validator \xe2\x80\x94 example/__REPORT_JSON__ (PASS)</title>", body)
+
+        nasty = "</script><!--<script>&\"'"
+        key = self._add("nasty", display_repo=nasty)
+        page = self._split(f"/report/{key}")[2].decode("utf-8")
+        embedded = re.search(r'<script id="reportData" type="application/json">(.*?)</script>', page, re.S).group(1)
+        self.assertNotRegex(embedded, "[<>&]")
+        self.assertEqual(json.loads(embedded)["display_repo"], nasty)
+        self.assertEqual(page.count("<!--<script>"), 0)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_markdown_rendering_and_script_syntax(self) -> None:
+        from bot import web_dashboard
+
+        for page in (web_dashboard._INDEX_HTML, web_dashboard._REPORT_HTML):
+            for code in re.findall(r"<script>(.*?)</script>", page, re.S):
+                subprocess.run(["node", "--check", "-"], input=code, text=True, check=True, capture_output=True)
+
+        # Everything before CATEGORIES is pure (no DOM), so it runs as is under node.
+        code = re.search(r"<script>(.*?)const CATEGORIES", web_dashboard._REPORT_HTML, re.S).group(1)
+        link = '<a class="" href="{0}" target="_blank" rel="noopener nofollow">{1}<span class="sr"> (opens in a new tab)</span></a>'
+        cases = [
+            ("a **bold** *it* _it_ `c*d*`", "<p>a <strong>bold</strong> <em>it</em> <em>it</em> <code>c*d*</code></p>"),
+            ("***both***", "<p><strong><em>both</em></strong></p>"),
+            ("snake_case_name __init__.py 2*3*4", "<p>snake_case_name __init__.py 2*3*4</p>"),
+            ("# One #\n### Two\nrest\nmore", "<h3>One</h3><h4>Two</h4><p>rest\nmore</p>"),
+            ("• **A:** x\n\n• B", "<ul><li><strong>A:</strong> x</li><li>B</li></ul>"),
+            ("3. a\n   - b\n4. c", '<ol start="3"><li>a<ul><li>b</li></ul></li><li>c</li></ol>'),
+            ("```rust\nlet <a> = **b**;\n\n# x\n```\nend",
+             '<pre class="quote-box"><code>let &lt;a&gt; = **b**;\n\n# x</code></pre><p>end</p>'),
+            ("> quote\n\n---", "<blockquote><p>quote</p></blockquote><hr>"),
+            ("[t](https://e.com/a_(b)) x", "<p>" + link.format("https://e.com/a_(b)", "t") + " x</p>"),
+            ("see https://e.com/a_b_c.", "<p>see " + link.format("https://e.com/a_b_c", "https://e.com/a_b_c") + ".</p>"),
+            ("[x](javascript:alert(1)) [y](data:text/html,z)", "<p>x y</p>"),
+            ("[q](https://e.com/\"onclick=1)", "<p>" + link.format("https://e.com/%22onclick=1", "q") + "</p>"),
+            ("<img src=x onerror=alert(1)> **<b>**",
+             "<p>&lt;img src=x onerror=alert(1)&gt; <strong>&lt;b&gt;</strong></p>"),
+        ]
+        script = code + """
+            const out = JSON.parse(process.argv[1]).map((t) => mdToHtml(t).slice(16, -6));
+            const plain = inlineMd("glob **/*.dll and *.exe in `a_b`", { prose: false });
+            // Unbalanced and deeply nested input must stay cheap and must not overflow the stack.
+            const started = Date.now();
+            for (const t of ["**a", "`a", "[a](", "_a ", "> ", "- ", "```\\n", "(a"]) mdToHtml(t.repeat(5000));
+            console.log(JSON.stringify({ out, plain, ms: Date.now() - started }));
+        """
+        done = subprocess.run(
+            ["node", "-e", script, json.dumps([c[0] for c in cases])], text=True, check=True, capture_output=True
+        )
+        result = json.loads(done.stdout)
+        for (source, expected), actual in zip(cases, result["out"]):
+            self.assertEqual(actual, expected, source)
+        self.assertEqual(result["plain"], "glob **/*.dll and *.exe in <code>a_b</code>")
+        self.assertLess(result["ms"], 5000)
 
 
 if __name__ == "__main__":

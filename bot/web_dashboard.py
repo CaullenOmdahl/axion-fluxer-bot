@@ -11,10 +11,14 @@ conversation turns, memories, contributor links, or credentials.
 from __future__ import annotations
 
 import asyncio
+import base64
+import functools
+import hashlib
 import html as _html
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -275,6 +279,13 @@ def build_detail_payload(memory: Any, repo_key: str) -> dict[str, Any] | None:
     return None
 
 
+# Pages and JSON may be stored but must be revalidated, so a new validation shows up at once
+# while an unchanged report costs a bodyless 304. Errors and health checks are never stored.
+_REVALIDATE = "public, no-cache"
+
+_CSP_BASE = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
+
+
 def _http_response(
     status: int,
     reason: str,
@@ -282,21 +293,40 @@ def _http_response(
     *,
     content_type: str,
     extra_headers: dict[str, str] | None = None,
+    cache_control: str = "no-store",
+    csp: str = _CSP_BASE,
+    head: bool = False,
+    if_none_match: str = "",
 ) -> bytes:
+    """Serialize one response. `head` drops the body but keeps the GET `Content-Length` (RFC 9110)."""
     headers = [
-        f"HTTP/1.1 {status} {reason}",
         f"Content-Type: {content_type}",
-        f"Content-Length: {len(body)}",
-        "Cache-Control: no-store",
+        f"Cache-Control: {cache_control}",
+        "Vary: Accept-Encoding",  # The CDN in front compresses per client.
+        f"Content-Security-Policy: {csp}",
         "X-Content-Type-Options: nosniff",
         "X-Frame-Options: DENY",
         "Referrer-Policy: no-referrer",
+        "Permissions-Policy: camera=(), geolocation=(), microphone=()",
         "Connection: close",
     ]
-    if extra_headers:
-        for k, v in extra_headers.items():
-            headers.append(f"{k}: {v}")
-    return ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body
+    if status == 200 and cache_control != "no-store":
+        # Weak tag: the CDN may recompress the body, which would invalidate a strong one.
+        etag = f'W/"{hashlib.sha256(body).hexdigest()[:32]}"'
+        headers.append(f"ETag: {etag}")
+        if etag in (tag.strip() for tag in if_none_match.split(",")):
+            status, reason, head = 304, "Not Modified", True
+    if status != 304:
+        headers.append(f"Content-Length: {len(body)}")
+    for k, v in (extra_headers or {}).items():
+        headers.append(f"{k}: {v}")
+    raw = "\r\n".join([f"HTTP/1.1 {status} {reason}", *headers]) + "\r\n\r\n"
+    return raw.encode("ascii") + (b"" if head else body)
+
+
+def _report_path(repo_key: str) -> str:
+    """Site-relative report path. Keeps `/` inside canonical keys like `github.com/owner/repo`."""
+    return "/report/" + "/".join(quote(part, safe="") for part in repo_key.strip().strip("/").split("/"))
 
 
 def build_report_url(base_url: str, repo_key: str) -> str:
@@ -305,80 +335,112 @@ def build_report_url(base_url: str, repo_key: str) -> str:
     key = (repo_key or "").strip().strip("/")
     if not base or not key:
         return ""
-    # Preserve `/` separators inside canonical repo keys like `github.com/owner/repo`.
-    encoded = "/".join(quote(part, safe="") for part in key.split("/"))
-    return f"{base}/report/{encoded}"
+    return base + _report_path(key)
+
+
+def _public_base() -> str:
+    """Public origin for canonical and OpenGraph URLs (same variable the bot uses for report links)."""
+    return os.environ.get("WEB_DASHBOARD_PUBLIC_URL", "https://builds.dumawtf.com").strip().rstrip("/")
+
+
+def _fill(template: str, values: dict[str, str]) -> str:
+    """Fill `__NAME__` placeholders in one pass.
+
+    INVARIANT: never chain `str.replace` here. A repository may legally be called
+    `__REPORT_JSON__`; a second pass would expand it inside `<title>` as unescaped markup.
+    """
+    return re.sub("|".join(map(re.escape, values)), lambda m: values[m.group(0)], template)
+
+
+def _render_index_page() -> str:
+    return _fill(_INDEX_HTML, {"__PAGE_URL__": _html.escape(_public_base() + "/")})
+
+
+def _render_not_found_page(path: str) -> str:
+    """HTML 404 with a way back, for people who follow an old or mistyped report link."""
+    if path.startswith("/report/"):
+        heading = "No report for this build"
+        message = "The Validator has no ledger entry under this name. It may be misspelled, or not checked yet."
+        subject = unquote(path[len("/report/"):]).strip("/")
+    else:
+        heading = "Page not found"
+        message = "There is nothing at this address."
+        subject = unquote(path)
+    return _fill(
+        _NOT_FOUND_HTML,
+        {
+            "__HEADING__": heading,
+            "__MESSAGE__": message,
+            "__SUBJECT__": _html.escape(subject[:200]),
+        },
+    )
 
 
 def _render_report_page(repo_key: str, detail: dict[str, Any] | None) -> str:
-    """Render the dashboard HTML pre-targeted to one build's full report with OG preview metadata."""
-    page = _INDEX_HTML
-    if detail:
-        display = str(detail.get("display_repo") or repo_key)
-        verdict = str(detail.get("verdict") or "UNVALIDATED")
-        fid = detail.get("fidelity")
-        dmca = detail.get("dmca_risk")
-        novel = detail.get("novel_pct")
-        findings_n = detail.get("findings_count", len(detail.get("findings") or []))
-        title = f"AXION Validator — {display} ({verdict})"
-        parts = [f"Verdict: {verdict}"]
-        if fid is not None:
-            parts.append(f"Fidelity: {fid}/100")
-        if dmca is not None:
-            parts.append(f"DMCA Risk: {dmca}/100")
-        if novel is not None:
-            parts.append(f"Novel Code: {novel}%")
-        parts.append(f"Findings: {findings_n}")
-        desc = " · ".join(parts)
-        initial_key = str(detail.get("repo_key") or repo_key)
-    else:
-        title = f"AXION Validator — {repo_key}"
-        desc = "Public validation audit report from the Axion Fluxer Bot."
-        initial_key = repo_key
+    """Render a dedicated full-page audit report for one build with OG preview metadata and embedded JSON."""
+    display = str((detail or {}).get("display_repo") or repo_key)
+    verdict = str((detail or {}).get("verdict") or "UNVALIDATED")
+    fid = (detail or {}).get("fidelity")
+    dmca = (detail or {}).get("dmca_risk")
+    novel = (detail or {}).get("novel_pct")
+    findings_n = (detail or {}).get("findings_count", len((detail or {}).get("findings") or []))
+    title = f"AXION Validator — {display} ({verdict})"
+    parts = [f"Verdict: {verdict}"]
+    if fid is not None:
+        parts.append(f"Fidelity: {fid}/100")
+    if dmca is not None:
+        parts.append(f"DMCA Risk: {dmca}/100")
+    if novel is not None:
+        parts.append(f"Novel Code: {novel}%")
+    parts.append(f"Findings: {findings_n}")
+    desc = " · ".join(parts)
 
-    meta_block = (
-        f'  <title>{_html.escape(title)}</title>\n'
-        f'  <meta name="description" content="{_html.escape(desc)}" />\n'
-        f'  <meta property="og:title" content="{_html.escape(title)}" />\n'
-        f'  <meta property="og:description" content="{_html.escape(desc)}" />\n'
-        f'  <meta name="axion-initial-build" content="{_html.escape(initial_key)}" />'
+    # Escape every HTML-significant character: `</script>` closes the tag, and `<!--<script`
+    # would put the parser in a state where the real closing tag is ignored.
+    safe_json = (
+        json.dumps(detail or {"repo_key": repo_key}, separators=(",", ":"))
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
     )
-    return page.replace(
-        '  <title>AXION Validator — Validated Builds</title>\n'
-        '  <meta name="description" content="Public ledger of every repository checked by the Axion Validator: verdict, hardware fidelity, DMCA risk and novel code." />',
-        meta_block,
-        1,
+    return _fill(
+        _REPORT_HTML,
+        {
+            "__PAGE_TITLE__": _html.escape(title),
+            "__PAGE_DESC__": _html.escape(desc),
+            "__PAGE_URL__": _html.escape(_public_base() + _report_path(repo_key)),
+            "__REPORT_JSON__": safe_json,
+        },
     )
 
 
-def handle_request(memory: Any, method: str, target: str) -> bytes:
+def handle_request(memory: Any, method: str, target: str, *, if_none_match: str = "") -> bytes:
     """Pure synchronous router for unit testing and asyncio socket dispatch."""
     m = method.upper()
-    if m not in ("GET", "HEAD"):
-        return _http_response(
-            405,
-            "Method Not Allowed",
-            b'{"error":"Method not allowed"}',
-            content_type="application/json; charset=utf-8",
-            extra_headers={"Allow": "GET, HEAD"},
-        )
+    send = functools.partial(_http_response, head=m == "HEAD", if_none_match=if_none_match)
+    as_json = functools.partial(send, content_type="application/json; charset=utf-8")
+    as_html = functools.partial(send, content_type="text/html; charset=utf-8")
 
-    parsed = urlsplit(target)
+    if m not in ("GET", "HEAD"):
+        return as_json(405, "Method Not Allowed", b'{"error":"Method not allowed"}', extra_headers={"Allow": "GET, HEAD"})
+
+    try:
+        parsed = urlsplit(target)
+    except ValueError:  # For example an unbalanced `[` in the authority part.
+        return as_json(400, "Bad Request", b'{"error":"Malformed request target"}')
     path = parsed.path or "/"
     query = parse_qs(parsed.query)
 
     if path == "/healthz":
-        body = b'{"ok":true}'
-        return _http_response(200, "OK", b"" if m == "HEAD" else body, content_type="application/json; charset=utf-8")
+        return as_json(200, "OK", b'{"ok":true}')
 
     if path == "/api/builds":
         payload = build_dashboard_payload(memory, include_findings=False)
-        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        return _http_response(
+        return as_json(
             200,
             "OK",
-            b"" if m == "HEAD" else body,
-            content_type="application/json; charset=utf-8",
+            json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            cache_control=_REVALIDATE,
             extra_headers={"Access-Control-Allow-Origin": "*"},
         )
 
@@ -386,38 +448,43 @@ def handle_request(memory: Any, method: str, target: str) -> bytes:
         raw_key = (query.get("key") or [""])[0]
         key = unquote(raw_key).strip()
         if not key:
-            return _http_response(
-                400, "Bad Request", b'{"error":"Missing key parameter"}', content_type="application/json; charset=utf-8"
-            )
+            return as_json(400, "Bad Request", b'{"error":"Missing key parameter"}')
         detail = build_detail_payload(memory, key)
         if detail is None:
-            return _http_response(
-                404, "Not Found", b'{"error":"Build not found"}', content_type="application/json; charset=utf-8"
-            )
-        body = json.dumps(detail, separators=(",", ":")).encode("utf-8")
-        return _http_response(
+            return as_json(404, "Not Found", b'{"error":"Build not found"}')
+        return as_json(
             200,
             "OK",
-            b"" if m == "HEAD" else body,
-            content_type="application/json; charset=utf-8",
+            json.dumps(detail, separators=(",", ":")).encode("utf-8"),
+            cache_control=_REVALIDATE,
             extra_headers={"Access-Control-Allow-Origin": "*"},
         )
 
-    if path.startswith("/report/"):
-        raw_key = unquote(path[len("/report/"):]).strip().strip("/")
-        if not raw_key:
-            return _http_response(404, "Not Found", b'{"error":"Build not found"}', content_type="application/json; charset=utf-8")
-        detail = build_detail_payload(memory, raw_key)
-        if detail is None:
-            return _http_response(404, "Not Found", b'{"error":"Build not found"}', content_type="application/json; charset=utf-8")
-        body = _render_report_page(raw_key, detail).encode("utf-8")
-        return _http_response(200, "OK", b"" if m == "HEAD" else body, content_type="text/html; charset=utf-8")
+    # Programs get JSON errors under `/api/`; everything else is a person in a browser.
+    if path.startswith("/api/"):
+        return as_json(404, "Not Found", b'{"error":"Not found"}')
 
     if path in ("/", "/index.html"):
-        body = _INDEX_HTML.encode("utf-8")
-        return _http_response(200, "OK", b"" if m == "HEAD" else body, content_type="text/html; charset=utf-8")
+        return as_html(200, "OK", _render_index_page().encode("utf-8"), cache_control=_REVALIDATE, csp=_INDEX_CSP)
 
-    return _http_response(404, "Not Found", b'{"error":"Not found"}', content_type="application/json; charset=utf-8")
+    if path.startswith("/report/"):
+        raw_key = unquote(path[len("/report/"):]).strip().strip("/")
+        detail = build_detail_payload(memory, raw_key) if raw_key else None
+        if detail is not None:
+            # The ledger's own key, so every spelling of the URL shares one canonical address.
+            page = _render_report_page(detail["repo_key"], detail)
+            return as_html(200, "OK", page.encode("utf-8"), cache_control=_REVALIDATE, csp=_REPORT_CSP)
+
+    return as_html(404, "Not Found", _render_not_found_page(path).encode("utf-8"), csp=_NOT_FOUND_CSP)
+
+
+def _request_header(raw: bytes, name: str) -> str:
+    """Return one request header value, or an empty string."""
+    for line in raw.split(b"\r\n")[1:]:
+        key, _, value = line.decode("latin-1").partition(":")
+        if key.strip().lower() == name:
+            return value.strip()
+    return ""
 
 
 async def start_web_dashboard(
@@ -445,11 +512,20 @@ async def start_web_dashboard(
             if len(parts) < 2:
                 resp = _http_response(400, "Bad Request", b"Bad Request", content_type="text/plain; charset=utf-8")
             else:
-                resp = handle_request(memory, parts[0], parts[1])
+                try:
+                    resp = handle_request(
+                        memory, parts[0], parts[1], if_none_match=_request_header(raw, "if-none-match")
+                    )
+                except Exception:
+                    # Answer instead of dropping the connection, which a proxy reports as a 502.
+                    logger.exception("Web dashboard request failed")
+                    resp = _http_response(
+                        500, "Internal Server Error", b"Internal Server Error", content_type="text/plain; charset=utf-8"
+                    )
             writer.write(resp)
             await writer.drain()
         except Exception:
-            logger.exception("Web dashboard request failed")
+            logger.exception("Web dashboard response failed")
         finally:
             try:
                 writer.close()
@@ -462,42 +538,62 @@ async def start_web_dashboard(
     return server
 
 
-# Must stay free of backslashes: this is a normal string, so Python would rewrite them.
-_INDEX_HTML = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
+def _csp_for(page: str) -> str:
+    """Build a page's CSP, allowing its own inline scripts by hash rather than `'unsafe-inline'`.
+
+    An injected `<script>` or `onclick=` therefore never runs, even if an escape were missed.
+    INVARIANT: executable `<script>` blocks hold no `__PLACEHOLDER__`, or the hash would not match.
+    """
+    hashes = [
+        "'sha256-" + base64.b64encode(hashlib.sha256(code.encode("utf-8")).digest()).decode("ascii") + "'"
+        for code in re.findall(r"<script>(.*?)</script>", page, re.S)
+    ]
+    # Cloudflare injects its Web Analytics beacon into HTML at the edge; it reports to /cdn-cgi/rum.
+    scripts = " ".join([*hashes, "https://static.cloudflareinsights.com"])
+    return (
+        f"{_CSP_BASE}; script-src {scripts}; connect-src 'self' https://cloudflareinsights.com; "
+        "style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src data:"
+    )
+
+
+# Head elements shared by every page: the cube favicon and the brand fonts.
+_HEAD_SHARED = """<meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="light dark" />
-  <title>AXION Validator — Validated Builds</title>
-  <meta name="description" content="Public ledger of every repository checked by the Axion Validator: verdict, hardware fidelity, DMCA risk and novel code." />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0d12" />
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f3f5f8" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cpath fill='%23f59e0b' d='M24 1L44 12L24 23L4 12Z'/%3E%3Cpath fill='%23b8c1d1' d='M4 17L24 28L24 47L4 36Z'/%3E%3Cpath fill='%235b6579' d='M24 28L44 17L44 36L24 47Z'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;600;700&amp;display=swap" />
-  <style>
-    /* Axion Pit Wall (dark) & Daylight (light) canonical brand tokens from Axion/brand/tokens.css.
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&amp;family=Inter:wght@400..700&amp;family=JetBrains+Mono:wght@400..700&amp;display=swap" />"""
+
+_MARK_SVG = """<svg class="ax-mark" viewBox="0 0 48 48" aria-hidden="true">
+            <path fill="#f59e0b" d="M 24 1 L 44 12 L 24 23 L 4 12 Z" />
+            <path fill="var(--mark-left)" d="M 4 17 L 24 28 L 24 47 L 4 36 Z" />
+            <path fill="var(--mark-right)" d="M 24 28 L 44 17 L 44 36 L 24 47 Z" />
+          </svg>"""
+
+_CSS_SHARED = """/* Axion Pit Wall (dark) & Daylight (light) canonical brand tokens from Axion/brand/tokens.css.
        INVARIANT: --brand-x is scarlet and ONLY used on the X in the AXION wordmark. */
     :root {
       color-scheme: dark;
       --ground: #0b0d12;
-      --sheet: #14171f;
-      --sheet-hover: #171d29;
+      --panel: #14171f;
+      --well: #0b0d12;
+      --control: #171d29;
+      --hover: #171d29;
       --rule: #262c3a;
       --rule-strong: #5b6579;
-      --track: #0b0d12;
       --ink: #f6f8fa;
       --muted: #b8c1d1;
-      --accent: #f59e0b;
+      --signal: #f59e0b;
       --brand-x: #ff2400;
       --mark-left: #b8c1d1;
       --mark-right: #5b6579;
-      --pass: #4ade80;  --pass-ink: #4ade80;
-      --warn: #f59e0b;  --warn-ink: #f59e0b;
-      --fail: #fb7185;  --fail-ink: #fb7185;
+      --pass: #4ade80;
+      --warn: #f59e0b;
+      --fail: #fb7185;
       --novel: #60a5fa;
-      --none: #5b6579;
-      --scrim: rgba(11, 13, 18, 0.72);
       --display: "Barlow Condensed", "Arial Narrow", sans-serif;
       --sans: Inter, system-ui, -apple-system, sans-serif;
       --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -506,96 +602,184 @@ _INDEX_HTML = """<!doctype html>
       :root {
         color-scheme: light;
         --ground: #f3f5f8;
-        --sheet: #ffffff;
-        --sheet-hover: #eceff4;
+        --panel: #ffffff;
+        --well: #eceff4;
+        --control: #ffffff;
+        --hover: #f3f5f8;
         --rule: #d5dae3;
         --rule-strong: #7a8599;
-        --track: #eceff4;
         --ink: #0b0d12;
         --muted: #4a5466;
-        --accent: #b45309;
+        --signal: #b45309;
         --brand-x: #e0201b;
         --mark-left: #4a5466;
         --mark-right: #0b0d12;
-        --pass: #15803d;  --pass-ink: #15803d;
-        --warn: #f59e0b;  --warn-ink: #b45309;
-        --fail: #be123c;  --fail-ink: #be123c;
+        --pass: #15803d;
+        --warn: #b45309;
+        --fail: #be123c;
         --novel: #1d4ed8;
-        --none: #7a8599;
-        --scrim: rgba(11, 13, 18, 0.40);
       }
     }
 
     * { box-sizing: border-box; }
     html { -webkit-text-size-adjust: 100%; }
-    /* The page behind an open report must not scroll with it. */
-    html:has(dialog[open]) { overflow: hidden; }
     body {
       margin: 0; min-height: 100vh; background: var(--ground); color: var(--ink);
       font: 400 0.9375rem/1.5 var(--sans);
     }
-    a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 3px; }
     button, input, select { font: inherit; color: inherit; }
     button { cursor: pointer; }
-    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    h1, h2, h3, p, dl, dd, ul { margin: 0; padding: 0; }
-    .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    :focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+    main:focus, table:focus { outline: none; } /* Skip-link targets; a page-sized ring says nothing. */
+    .num, code, pre { font-family: var(--mono); font-variant-numeric: tabular-nums; }
     .muted { color: var(--muted); }
     .sr {
       position: absolute; width: 1px; height: 1px; overflow: hidden;
       clip-path: inset(50%); white-space: nowrap;
     }
-    /* Colour hooks: one class sets both the mark colour and its readable text colour. */
-    .t-PASS { --c: var(--pass); --ci: var(--pass-ink); }
-    .t-WARN { --c: var(--warn); --ci: var(--warn-ink); }
-    .t-FAIL { --c: var(--fail); --ci: var(--fail-ink); }
+    .skip {
+      position: absolute; left: 16px; top: -100px; z-index: 10; padding: 10px 16px; border-radius: 4px;
+      background: var(--panel); color: var(--ink); border: 1px solid var(--signal); font-weight: 600;
+    }
+    .skip:focus { top: 12px; }
+    .ax-mark { width: 42px; height: 42px; flex-shrink: 0; display: block; }
+    .ax-x { color: var(--brand-x); }
+
+    /* Colour hooks: --c paints marks and --ci paints text. All pairs meet WCAG AA on every surface used. */
+    .t-PASS { --c: var(--pass); --ci: var(--pass); }
+    .t-WARN { --c: var(--warn); --ci: var(--warn); }
+    .t-FAIL { --c: var(--fail); --ci: var(--fail); }
     .t-NOVEL { --c: var(--novel); --ci: var(--ink); }
-    .t-OTHER { --c: var(--none); --ci: var(--muted); }
+    .t-OTHER { --c: var(--rule-strong); --ci: var(--muted); }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 14px;
+      background: var(--control); border: 1px solid var(--rule-strong); border-radius: 4px;
+      color: var(--ink); font-size: 0.875rem; font-weight: 600; text-decoration: none; white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--signal); }
+    .btn:disabled { color: var(--muted); cursor: progress; }
+    /* An opaque panel behind the badge keeps its text at AA on hovered rows and inside wells. */
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px 2px 6px; border-radius: 3px;
+      background: var(--panel); border: 1px solid color-mix(in srgb, var(--c) 50%, var(--rule)); color: var(--ci);
+      font-size: 0.8125rem; font-weight: 650; line-height: 1.5; white-space: nowrap;
+    }
+    .badge svg { width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+    /* Motion is opt-in, so a reduced-motion preference needs no overrides. */
+    @media (prefers-reduced-motion: no-preference) {
+      .btn, a, tbody tr { transition: background-color 0.12s, border-color 0.12s, color 0.12s; }
+    }"""
+
+_JS_SHARED = r"""// INVARIANT: repository names, notes and findings are untrusted. Every dynamic value that
+    // reaches innerHTML goes through esc(), and every external href goes through safeUrl() as well.
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+    // Escaping alone does not stop a javascript: link, so only absolute http(s) URLs become links.
+    const safeUrl = (u) => {
+      try {
+        const p = new URL(String(u ?? ""));
+        return p.protocol === "http:" || p.protocol === "https:" ? p.href : "";
+      } catch { return ""; }
+    };
+    // `inner` must already be escaped HTML. Without a safe URL the text stays, unlinked.
+    const extLink = (url, inner, cls = "") => {
+      const href = safeUrl(url);
+      return href
+        ? `<a class="${cls}" href="${esc(href)}" target="_blank" rel="noopener nofollow">${inner}<span class="sr"> (opens in a new tab)</span></a>`
+        : `<span class="${cls}">${inner}</span>`;
+    };
+
+    const VERDICTS = ["PASS", "WARN", "FAIL"];
+    const STATES = {
+      active: "Active", dmca_removed: "DMCA removed", relocated: "Relocated",
+      archived: "Archived", private: "Private", unreachable: "Unreachable"
+    };
+    const has = (v) => v !== null && v !== undefined;
+    const pct = (v) => Math.max(0, Math.min(100, Number(v) || 0));
+    const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+    const stateName = (s) => STATES[s] || s || "Unknown";
+    const tone = (v) => "t-" + (VERDICTS.includes(v) ? v : "OTHER");
+    const fidTone = (v) => !has(v) ? "t-OTHER" : v >= 85 ? "t-PASS" : v >= 60 ? "t-WARN" : "t-FAIL";
+    const riskTone = (v) => !has(v) ? "t-OTHER" : v === 0 ? "t-PASS" : v < 35 ? "t-WARN" : "t-FAIL";
+    const fmtDate = (ts) => ts ? new Date(ts * 1000).toISOString().replace("T", " ").slice(0, 16) : "";
+    const debounce = (fn, ms) => { let t; return () => { clearTimeout(t); t = setTimeout(fn, ms); }; };
+
+    // Each verdict has its own shape, so it never depends on colour alone.
+    const ICONS = { PASS: "M2 6.5 5 9.5 10 3", WARN: "M6 2v5M6 10v.01", FAIL: "M3 3l6 6M9 3l-6 6", OTHER: "M3 6h6" };
+    const badge = (v) => `<span class="badge ${tone(v)}"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="${ICONS[v] || ICONS.OTHER}"/></svg>${esc(!v || v === "UNVALIDATED" ? "None" : v)}</span>`;"""
+
+
+def _compose(page: str) -> str:
+    """Insert the shared head, styles, mark and script helpers into a page at import time."""
+    return (
+        page.replace("<!--HEAD_SHARED-->", _HEAD_SHARED)
+        .replace("/*CSS_SHARED*/", _CSS_SHARED)
+        .replace("<!--MARK_SVG-->", _MARK_SVG)
+        .replace("/*JS_SHARED*/", _JS_SHARED)
+    )
+
+
+_INDEX_HTML = _compose(r"""<!doctype html>
+<html lang="en">
+<head>
+  <!--HEAD_SHARED-->
+  <title>AXION Validator — Validated Builds</title>
+  <meta name="description" content="Public ledger of every repository checked by the Axion Validator: verdict, hardware fidelity, DMCA risk and novel code." />
+  <link rel="canonical" href="__PAGE_URL__" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="AXION Validator" />
+  <meta property="og:title" content="AXION Validator — Validated Builds" />
+  <meta property="og:description" content="Public ledger of every repository checked by the Axion Validator: verdict, hardware fidelity, DMCA risk and novel code." />
+  <meta property="og:url" content="__PAGE_URL__" />
+  <meta name="twitter:card" content="summary" />
+  <style>
+    /*CSS_SHARED*/
+
+    a { color: var(--signal); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+    h1, h2, p, dl, dd { margin: 0; padding: 0; }
+    .key { width: 9px; height: 9px; border-radius: 2px; background: var(--c); }
 
     .wrap { max-width: 1400px; margin: 0 auto; padding: 32px 24px 56px; }
 
     /* Masthead */
     header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 20px 32px; }
     .brand-lockup { display: flex; align-items: center; gap: 14px; }
-    .ax-mark { width: 42px; height: 42px; flex-shrink: 0; display: block; }
     h1 {
       font-family: var(--display); font-size: clamp(2rem, 1.5rem + 2vw, 2.75rem);
       line-height: 0.98; font-weight: 800; letter-spacing: 0.22em; text-transform: uppercase;
       display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
     }
-    .ax-x { color: var(--brand-x); }
     .ax-sub-tag {
       font-family: var(--display); font-size: 0.52em; font-weight: 700; letter-spacing: 0.14em;
-      color: var(--accent); border: 1px solid var(--rule-strong); padding: 3px 8px; border-radius: 4px;
+      color: var(--signal); border: 1px solid var(--rule-strong); padding: 3px 8px; border-radius: 4px;
     }
     .sub { margin-top: 8px; color: var(--muted); max-width: 62ch; }
     .sub code { font-family: var(--mono); font-size: 0.9em; color: var(--ink); }
     .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     #updatedAt { font-size: 0.8125rem; color: var(--muted); margin-right: 8px; }
-    #updatedAt.bad { color: var(--fail-ink); }
-    .btn {
-      display: inline-flex; align-items: center; min-height: 40px; padding: 0 14px;
-      background: var(--sheet); border: 1px solid var(--rule); border-radius: 4px;
-      color: var(--ink); font-size: 0.875rem; font-weight: 550; text-decoration: none; white-space: nowrap;
-    }
-    .btn:hover { border-color: var(--rule-strong); }
-    .btn:disabled { color: var(--muted); cursor: progress; }
+    #updatedAt.bad { color: var(--fail); }
 
     .guide {
-      margin-top: 20px; background: var(--sheet); border: 1px solid var(--rule); border-radius: 4px;
+      margin-top: 20px; background: var(--panel); border: 1px solid var(--rule); border-radius: 4px;
     }
     .guide summary {
       padding: 12px 16px; cursor: pointer; font-size: 0.875rem; font-weight: 600;
       display: flex; align-items: center; justify-content: space-between; gap: 12px; list-style: none;
     }
     .guide summary::-webkit-details-marker { display: none; }
-    .guide summary .g-hint { font-size: 0.8125rem; font-weight: 500; color: var(--accent); }
+    .guide summary .g-hint { flex: none; font-size: 0.8125rem; font-weight: 500; color: var(--signal); }
+    .guide summary .g-hint::after { content: "Expand guide"; }
+    .guide[open] summary .g-hint::after { content: "Collapse guide"; }
     .guide[open] summary { border-bottom: 1px solid var(--rule); }
     .guide-grid {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
       gap: 16px; padding: 16px; font-size: 0.84rem; line-height: 1.5; color: var(--muted);
     }
-    .guide-grid h3 {
+    .guide-grid h2 {
       font-family: var(--display); font-size: 1rem; letter-spacing: 0.06em; text-transform: uppercase;
       color: var(--ink); margin-bottom: 6px;
     }
@@ -605,33 +789,15 @@ _INDEX_HTML = """<!doctype html>
       font-size: 0.72rem; font-weight: 500; padding: 1px 7px; border-radius: 3px;
       border: 1px solid var(--rule); background: var(--ground); color: var(--muted);
     }
-    .r-tag.t-FAIL { border-color: color-mix(in srgb, var(--fail) 45%, var(--rule)); color: var(--fail-ink); }
-    .r-tag.t-WARN { border-color: color-mix(in srgb, var(--warn) 45%, var(--rule)); color: var(--warn-ink); }
-    .takeaway {
-      margin-top: 18px; padding: 14px 16px; background: var(--ground);
-      border: 1px solid var(--rule); border-left: 3px solid var(--accent); border-radius: 4px;
-      font-size: 0.875rem; line-height: 1.55;
-    }
-    .takeaway h3 {
-      font-family: var(--display); font-size: 0.95rem; letter-spacing: 0.08em; text-transform: uppercase;
-      color: var(--ink); margin-bottom: 6px;
-    }
-    .takeaway ul { margin: 6px 0 0 18px; padding: 0; color: var(--muted); }
-    .takeaway li { margin-bottom: 4px; }
-    .cat-group { margin-top: 12px; border: 1px solid var(--rule); border-radius: 4px; background: var(--ground); }
-    .cat-group summary {
-      padding: 10px 14px; cursor: pointer; font-size: 0.84rem; font-weight: 600;
-      display: flex; justify-content: space-between; align-items: center; gap: 10px;
-    }
-    .cat-group .cat-list { padding: 0 14px 12px; }
+    .r-tag.t-FAIL { border-color: color-mix(in srgb, var(--fail) 45%, var(--rule)); color: var(--fail); }
+    .r-tag.t-WARN { border-color: color-mix(in srgb, var(--warn) 45%, var(--rule)); color: var(--warn); }
 
     /* Readout band */
-    .band { margin-top: 28px; background: var(--sheet); border-top: 2px solid var(--rule-strong); border-bottom: 1px solid var(--rule); }
+    .band { margin-top: 28px; background: var(--panel); border-top: 2px solid var(--rule-strong); border-bottom: 1px solid var(--rule); }
     .stats { display: grid; grid-template-columns: 1.3fr repeat(6, 1fr); }
     .stat { padding: 14px 18px 16px; border-left: 1px solid var(--rule); }
     .stat:first-child { border-left: 0; }
     .stat dt { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 0.8125rem; white-space: nowrap; }
-    .key { width: 9px; height: 9px; border-radius: 2px; background: var(--c); }
     .stat dd { font-size: 1.75rem; line-height: 1.15; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; margin-top: 2px; }
     .stat dd small { font-size: 0.8125rem; font-weight: 400; color: var(--muted); letter-spacing: 0; }
 
@@ -648,138 +814,92 @@ _INDEX_HTML = """<!doctype html>
                   linear-gradient(var(--rule-strong), var(--rule-strong)) 0 100% / 100% 1px no-repeat;
     }
     /* The full-height column is the hit target; the visible bar is its ::after. */
-    .bars > i { flex: 1 1 0; min-width: 4px; height: 100%; display: flex; align-items: flex-end; justify-content: center; cursor: pointer; }
-    .bars > i::after { content: ""; width: 100%; max-width: 24px; height: var(--h); background: var(--c); border-radius: 3px 3px 0 0; }
-    .bars > i.none::after { height: 5px; background: repeating-linear-gradient(90deg, var(--none) 0 2px, transparent 2px 4px); border-radius: 0; }
-    .bars:hover > i:not(:hover)::after { opacity: 0.4; }
+    .bars > a { flex: 1 1 0; min-width: 4px; height: 100%; display: flex; align-items: flex-end; justify-content: center; }
+    .bars > a:focus-visible { outline-offset: -2px; background: var(--hover); }
+    .bars > a::after { content: ""; width: 100%; max-width: 24px; height: var(--h); background: var(--c); border-radius: 3px 3px 0 0; forced-color-adjust: none; }
+    .bars > a.none::after { height: 5px; background: repeating-linear-gradient(90deg, var(--rule-strong) 0 2px, transparent 2px 4px); border-radius: 0; }
+    .bars:hover > a:not(:hover)::after { opacity: 0.4; }
 
     /* Controls */
     .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 24px 0 12px; }
-    .search, select { height: 40px; background: var(--sheet); border: 1px solid var(--rule); border-radius: 4px; padding: 0 12px; }
+    .search, select { height: 44px; background: var(--panel); border: 1px solid var(--rule-strong); border-radius: 4px; padding: 0 12px; }
     .search { flex: 1 1 280px; min-width: 0; }
     .search::placeholder { color: var(--muted); opacity: 1; }
-    .search:hover, select:hover { border-color: var(--rule-strong); }
+    .search:hover, select:hover { border-color: var(--signal); }
     select { font-size: 0.875rem; }
-    .pills { display: flex; border: 1px solid var(--rule); border-radius: 4px; background: var(--sheet); }
-    .pill { display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 13px; border: 0; border-left: 1px solid var(--rule); background: none; font-size: 0.875rem; font-weight: 550; }
+    .pills { display: flex; border: 1px solid var(--rule-strong); border-radius: 4px; background: var(--panel); }
+    .pill { display: inline-flex; align-items: center; gap: 7px; height: 42px; padding: 0 13px; border: 0; border-left: 1px solid var(--rule); background: none; font-size: 0.875rem; font-weight: 550; }
     .pill:first-child { border-left: 0; border-radius: 3px 0 0 3px; }
     .pill:last-child { border-radius: 0 3px 3px 0; }
-    .pill:hover { background: var(--sheet-hover); }
-    .pill[aria-pressed="true"] { background: var(--ink); color: var(--sheet); }
+    .pill:hover { background: var(--hover); }
+    .pill[aria-pressed="true"] { background: var(--ink); color: var(--panel); }
     .count { font-size: 0.8125rem; color: var(--muted); margin-bottom: 8px; }
 
     /* Ledger */
-    table { width: 100%; border-collapse: collapse; background: var(--sheet); border-top: 2px solid var(--rule-strong); }
+    table { width: 100%; border-collapse: collapse; background: var(--panel); border-top: 2px solid var(--rule-strong); }
     th {
-      position: sticky; top: 0; z-index: 2; background: var(--sheet); text-align: left; vertical-align: top;
+      position: sticky; top: 0; z-index: 2; background: var(--panel); text-align: left; vertical-align: top;
       padding: 10px 12px; font-size: 0.8125rem; font-weight: 600; white-space: nowrap;
       box-shadow: inset 0 -1px var(--rule);
     }
     th small { display: block; font-size: 0.75rem; font-weight: 400; color: var(--muted); }
     .sort { border: 0; background: none; padding: 0; font-weight: 600; text-align: left; }
     .sort:hover { text-decoration: underline; text-underline-offset: 3px; }
-    th[aria-sort] .sort::after { content: " ↓"; color: var(--accent); }
+    th[aria-sort] .sort::after { content: " ↓"; color: var(--signal); }
     th[aria-sort="ascending"] .sort::after { content: " ↑"; }
     td { padding: 11px 12px; border-bottom: 1px solid var(--rule); vertical-align: middle; }
     tbody tr[data-key] { cursor: pointer; }
-    tbody tr[data-key]:hover, tbody tr.lit { background: var(--sheet-hover); }
+    tbody tr[data-key]:hover, tbody tr.lit { background: var(--hover); }
     td.c-repo { width: 30%; }
     td.c-lic { min-width: 112px; }
 
-    .badge {
-      display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px 2px 6px; border-radius: 3px;
-      background: color-mix(in srgb, var(--c) 15%, transparent); color: var(--ci);
-      font-size: 0.8125rem; font-weight: 650; line-height: 1.5; white-space: nowrap;
-    }
-    .badge svg { width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
     .repo { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
-    .repo-name { font-weight: 650; color: var(--ink); text-decoration-color: transparent; overflow-wrap: anywhere; }
-    a.repo-name:hover { color: var(--accent); text-decoration-color: currentColor; }
+    .repo-name { font-weight: 650; color: var(--ink); text-decoration-color: var(--rule-strong); overflow-wrap: anywhere; }
+    .repo-name:hover, tr[data-key]:hover .repo-name { color: var(--signal); text-decoration-color: currentColor; }
     .repo-name span { font-weight: 400; color: var(--muted); }
     .host { font-size: 0.75rem; line-height: 1.5; color: var(--muted); border: 1px solid var(--rule); border-radius: 3px; padding: 0 5px; white-space: nowrap; }
+    a.host { text-decoration: none; }
+    a.host:hover { border-color: var(--signal); color: var(--ink); }
     .meta { font-size: 0.8125rem; color: var(--muted); margin-top: 1px; overflow-wrap: anywhere; }
     .meta .num { font-size: 0.75rem; }
     .meta b { font-weight: 600; }
-    .bad { color: var(--fail-ink); }
-    .iffy { color: var(--warn-ink); }
-    .reloc { display: block; font-size: 0.8125rem; margin-top: 3px; color: var(--warn-ink); overflow-wrap: anywhere; }
+    .bad { color: var(--fail); }
+    .iffy { color: var(--warn); }
+    .reloc { display: block; font-size: 0.8125rem; margin-top: 3px; color: var(--warn); overflow-wrap: anywhere; }
 
     /* Meters. Fidelity and novel code fill from zero because more is better.
        DMCA risk is a needle on the same scale, so a low value never looks like an empty score. */
     .meter { display: grid; grid-template-columns: 3.4em minmax(56px, 1fr); align-items: center; gap: 10px; min-width: 126px; }
     .meter > .num { text-align: right; font-size: 0.875rem; font-weight: 500; }
     .meter > .na { text-align: left; font-size: 0.8125rem; color: var(--muted); grid-column: 1 / -1; padding-left: 1.2em; }
-    .bar { display: block; position: relative; height: 8px; border-radius: 2px; background: var(--track); }
+    .bar { display: block; position: relative; height: 8px; border-radius: 2px; background: var(--well); }
     .bar > i { position: absolute; inset: 0 auto 0 0; width: var(--v); background: var(--c); border-radius: 2px; }
-    .bar.needle { height: 2px; border-radius: 0; background: linear-gradient(90deg, var(--c) var(--v), var(--track) var(--v)); }
+    .bar.needle { height: 2px; border-radius: 0; background: linear-gradient(90deg, var(--c) var(--v), var(--well) var(--v)); }
     .bar.needle > i { inset: -6px auto auto clamp(0px, calc(var(--v) - 2px), calc(100% - 4px)); width: 4px; height: 14px; border-radius: 1px; }
     .state { font-size: 0.875rem; white-space: nowrap; }
     .lic { font-size: 0.8125rem; overflow-wrap: anywhere; }
     .when { font-size: 0.875rem; white-space: nowrap; }
     .when small { display: block; font-size: 0.75rem; color: var(--muted); }
-    .open { display: grid; place-items: center; width: 32px; height: 32px; border: 1px solid transparent; border-radius: 4px; background: none; color: var(--muted); font-size: 1.125rem; line-height: 1; }
-    tr:hover .open { border-color: var(--rule-strong); color: var(--ink); }
     td.empty { padding: 48px 20px; text-align: center; color: var(--muted); }
     td.empty .btn { margin-top: 12px; }
     footer { margin-top: 20px; display: grid; gap: 4px; color: var(--muted); font-size: 0.8125rem; max-width: 90ch; }
 
-    /* Report drawer. A native modal dialog supplies Esc, the focus trap and focus return. */
-    dialog {
-      position: fixed; inset: 0 0 0 auto; width: min(680px, 100vw); height: 100dvh; max-width: none; max-height: none;
-      margin: 0; padding: 0; border: 0; border-left: 1px solid var(--rule); background: var(--sheet); color: var(--ink);
-      overflow-y: auto; overscroll-behavior: contain;
-    }
-    dialog::backdrop { background: var(--scrim); }
-    dialog[open] { animation: slide 0.2s cubic-bezier(0.2, 0.7, 0.2, 1); }
-    @keyframes slide { from { transform: translateX(48px); } }
-    .d-head { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 20px 24px 16px; background: var(--sheet); border-bottom: 1px solid var(--rule); }
-    .d-head h2 { font-size: 1.375rem; line-height: 1.2; font-weight: 650; font-stretch: 108%; letter-spacing: -0.015em; margin-bottom: 8px; overflow-wrap: anywhere; }
-    .d-head h2 a { color: inherit; }
-    .d-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
-    .d-body { padding: 0 24px 40px; }
-    .d-scores { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; padding: 20px 0; }
-    .d-score p { font-size: 0.8125rem; color: var(--muted); }
-    .d-score strong { display: block; font-size: 1.75rem; line-height: 1.3; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; margin-bottom: 8px; }
-    /* Gives the 2px needle track the same 8px footprint as the bars beside it. */
-    .d-score .bar.needle { border-block: 3px solid transparent; height: 8px; background-clip: padding-box; }
-    .d-score .bar.needle > i { top: -6px; }
-    .d-score small { display: block; margin-top: 8px; font-size: 0.8125rem; color: var(--muted); }
-    .facts { display: grid; grid-template-columns: 9rem 1fr; gap: 6px 16px; padding: 16px 0; border-top: 1px solid var(--rule); font-size: 0.875rem; }
-    .facts dt { color: var(--muted); }
-    .facts dd { overflow-wrap: anywhere; }
-    .facts .num { font-size: 0.8125rem; }
-    .sec { border-top: 1px solid var(--rule); padding: 18px 0; }
-    .sec h3 { font-size: 1rem; font-weight: 650; margin-bottom: 10px; }
-    .sec h3 span { font-weight: 400; color: var(--muted); font-size: 0.875rem; margin-left: 6px; }
-    .prose { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 68ch; }
-    .line { list-style: none; display: grid; gap: 10px; }
-    .line li { display: grid; grid-template-columns: 7.5rem 1fr; gap: 0 12px; font-size: 0.875rem; }
-    .line .num { font-size: 0.8125rem; overflow-wrap: anywhere; }
-    .line small { grid-column: 2; font-size: 0.8125rem; color: var(--muted); overflow-wrap: anywhere; }
-    .over { display: grid; grid-template-columns: 1fr 150px; gap: 2px 16px; align-items: center; padding: 8px 0; font-size: 0.875rem; }
-    .over small { display: block; color: var(--muted); font-size: 0.8125rem; overflow-wrap: anywhere; }
-    .finding { display: grid; grid-template-columns: 76px 1fr; gap: 0 12px; padding: 12px 0; border-top: 1px solid var(--rule); }
-    h3 + .finding { border-top: 0; padding-top: 0; }
-    .f-top { display: flex; flex-wrap: wrap; gap: 2px 12px; font-weight: 600; }
-    .f-cost { font-weight: 500; font-size: 0.875rem; color: var(--fail-ink); }
-    .f-loc { font: 400 0.8125rem/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
-    .f-detail { margin-top: 4px; font-size: 0.875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-
     /* Below this width eight columns no longer fit, so each row becomes a card with its
-       three meters side by side. Explicit ARIA roles in the markup keep it a table. */
+       three meters side by side. The header row goes away entirely: its sort buttons would
+       otherwise stay in the tab order unseen, and the Sort menu does the same job.
+       Explicit ARIA roles in the markup keep it a table. */
     @media (max-width: 1080px) {
       .stats { grid-template-columns: repeat(4, 1fr); }
       .stat { border-left: 0; padding-bottom: 8px; }
       table, tbody { display: block; }
-      thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-      tbody tr { display: grid; grid-template-columns: repeat(3, 1fr) 32px; gap: 10px 20px; padding: 16px 18px; border-bottom: 1px solid var(--rule); }
+      thead { display: none; }
+      tbody tr { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 20px; padding: 16px 18px; border-bottom: 1px solid var(--rule); }
       td, td.c-repo { display: block; padding: 0; border: 0; width: auto; min-width: 0; }
-      .c-repo { order: 1; grid-column: 1 / 4; }
-      .c-open { order: 2; }
+      .c-repo { order: 1; grid-column: 1 / -1; }
       .c-verdict { order: 3; }
       .c-state { order: 4; align-self: center; }
-      .c-when { order: 5; grid-column: 3 / 5; align-self: center; }
-      .c-fid { order: 6; } .c-risk { order: 7; } .c-novel { order: 8; grid-column: 3 / 5; }
+      .c-when { order: 5; align-self: center; }
+      .c-fid { order: 6; } .c-risk { order: 7; } .c-novel { order: 8; }
       .c-lic { order: 9; grid-column: 1 / -1; }
       .c-lic::before { content: "License "; color: var(--muted); }
       .c-fid::before, .c-risk::before, .c-novel::before { content: attr(data-label); display: block; font-size: 0.8125rem; color: var(--muted); }
@@ -803,68 +923,61 @@ _INDEX_HTML = """<!doctype html>
       select { flex: 1 1 110px; min-width: 0; padding: 0 8px; }
       #sortBy { flex-basis: 172px; }
       tbody tr { padding: 14px; column-gap: 14px; }
+      .when { white-space: normal; } /* Date over time: one line is wider than a third of the card. */
       .when small { display: none; }
-      .d-head { padding: 16px; } .d-body { padding: 0 16px 32px; }
-      .d-scores { gap: 14px; }
-      .facts { grid-template-columns: 6.5rem 1fr; }
-      .line li { grid-template-columns: 1fr; } .line small { grid-column: 1; }
-      .over { grid-template-columns: 1fr; }
-      .finding { grid-template-columns: 1fr; gap: 6px; }
     }
-    @media (prefers-reduced-motion: reduce) { dialog[open] { animation: none; } }
   </style>
 </head>
 <body>
+  <a class="skip" href="#builds">Skip to builds</a>
   <div class="wrap">
     <header>
       <div>
         <div class="brand-lockup">
-          <svg class="ax-mark" viewBox="0 0 48 48" aria-hidden="true">
-            <path fill="#f59e0b" d="M 24 1 L 44 12 L 24 23 L 4 12 Z" />
-            <path fill="var(--mark-left)" d="M 4 17 L 24 28 L 24 47 L 4 36 Z" />
-            <path fill="var(--mark-right)" d="M 24 28 L 44 17 L 44 36 L 24 47 Z" />
-          </svg>
-          <h1><span>A<span class="ax-x">X</span>ION</span><span class="ax-sub-tag">VALIDATOR</span></h1>
+          <!--MARK_SVG-->
+          <h1 aria-label="AXION Validator"><span>A<span class="ax-x">X</span>ION</span><span class="ax-sub-tag">VALIDATOR</span></h1>
         </div>
         <p class="sub">Automated, open-rubric risk &amp; fidelity checks for every repository run through <code>!validate</code> — including Axion itself. Flags highlight DMCA takedown exposure and lowered visual defaults to protect contributors and inform users.</p>
       </div>
       <div class="actions">
         <span id="updatedAt" role="status">Loading…</span>
         <button class="btn" id="refreshBtn" type="button">Refresh</button>
-        <a class="btn" href="/api/builds" target="_blank" rel="noopener">JSON API</a>
+        <nav aria-label="Data"><a class="btn" href="/api/builds">JSON API</a></nav>
       </div>
     </header>
 
-    <details class="guide">
-      <summary>
-        <span>Why we flag things &amp; past DMCA precedent — how to read these scores</span>
-        <span class="g-hint">Expand guide</span>
-      </summary>
-      <div class="guide-grid">
-        <div>
-          <h3>Why DMCA Risk = 100 Happens</h3>
-          <p>A <strong>FAIL</strong> is a legal-exposure warning, not a judgment of engineering skill. Publishers run automated GitHub sweeps for trademarked game names in repo titles, READMEs, and source files — the same pattern behind <strong>Take-Two's takedowns of re3 / reVC (2021)</strong> and multiple console recomp/mod repos. Shipping proprietary binaries, SDK files, or decryption keys was also the core trigger behind <strong>Nintendo's takedowns of Lockpick_RCM (2023), Yuzu (2024), and Citra</strong>.</p>
-        </div>
-        <div>
-          <h3>Hardware Fidelity (0–100)</h3>
-          <p>Measures the visual quality a <strong>new user gets on first launch</strong>, quoting exact source lines. <strong>100</strong> means native console-equivalent defaults (e.g., 0.67 render scale = 1440p→4K, native textures, RT intact). Deductions flag silent render-scale cuts, dropped mip levels, or forced frame-gen so benchmark claims stay apples-to-apples.</p>
-        </div>
-        <div>
-          <h3>Novel Code % &amp; Clean-Room Hygiene</h3>
-          <p><strong>Novel Code %</strong> compares source files line-by-line against public reference repositories for attribution transparency. <strong>Decode tables</strong> (e.g. <code>bcpack-tables.bin</code>) are marked <strong>WARN (+15)</strong> rather than FAIL to encourage user-supplied local installation instead of tracking Microsoft files in Git.</p>
-        </div>
-      </div>
-    </details>
+    <noscript><p class="count">This ledger needs JavaScript. The same data is available from the <a href="/api/builds">JSON API</a>.</p></noscript>
 
     <main>
+      <details class="guide">
+        <summary>
+          <span>Why we flag things &amp; past DMCA precedent — how to read these scores</span>
+          <span class="g-hint" aria-hidden="true"></span>
+        </summary>
+        <div class="guide-grid">
+          <div>
+            <h2>Why DMCA Risk = 100 Happens</h2>
+            <p>A <strong>FAIL</strong> is a legal-exposure warning, not a judgment of engineering skill. Publishers run automated GitHub sweeps for trademarked game names in repo titles, READMEs, and source files — the same pattern behind <strong>Take-Two's takedowns of re3 / reVC (2021)</strong> and multiple console recomp/mod repos. Shipping proprietary binaries, SDK files, or decryption keys was also the core trigger behind <strong>Nintendo's takedowns of Lockpick_RCM (2023), Yuzu (2024), and Citra</strong>.</p>
+          </div>
+          <div>
+            <h2>Hardware Fidelity (0–100)</h2>
+            <p>Measures the visual quality a <strong>new user gets on first launch</strong>, quoting exact source lines. <strong>100</strong> means native console-equivalent defaults (e.g., 0.67 render scale = 1440p→4K, native textures, RT intact). Deductions flag silent render-scale cuts, dropped mip levels, or forced frame-gen so benchmark claims stay apples-to-apples.</p>
+          </div>
+          <div>
+            <h2>Novel Code % &amp; Clean-Room Hygiene</h2>
+            <p><strong>Novel Code %</strong> compares source files line-by-line against public reference repositories for attribution transparency. <strong>Decode tables</strong> (e.g. <code>bcpack-tables.bin</code>) are marked <strong>WARN (+15)</strong> rather than FAIL to encourage user-supplied local installation instead of tracking Microsoft files in Git.</p>
+          </div>
+        </div>
+      </details>
+
       <section class="band" aria-label="Overview">
         <dl class="stats" id="stats"></dl>
-        <!-- Pointer shortcut only: the ledger below carries the same data for keyboard and screen readers. -->
-        <div class="profile" aria-hidden="true">
-          <div class="profile-head"><span>Fidelity of each listed build</span><span class="readout" id="readout"></span></div>
+        <div class="profile">
+          <div class="profile-head"><span>Fidelity of each listed build</span><span class="readout" id="readout" aria-hidden="true"></span></div>
           <div class="plot">
-            <div class="axis"><span>100</span><span>50</span><span>0</span></div>
-            <div class="bars" id="bars"></div>
+            <div class="axis" aria-hidden="true"><span>100</span><span>50</span><span>0</span></div>
+            <!-- One tab stop for the whole chart; arrow keys move between bars. -->
+            <div class="bars" id="bars" role="group" aria-label="Fidelity chart: one link per build, arrow keys to move"></div>
           </div>
         </div>
       </section>
@@ -895,7 +1008,7 @@ _INDEX_HTML = """<!doctype html>
       </section>
 
       <p class="count" id="count" role="status"></p>
-      <table role="table" aria-label="Validated builds">
+      <table id="builds" tabindex="-1" role="table" aria-label="Validated builds">
         <thead role="rowgroup">
           <tr role="row">
             <th role="columnheader" scope="col">Verdict</th>
@@ -906,74 +1019,43 @@ _INDEX_HTML = """<!doctype html>
             <th role="columnheader" scope="col">License</th>
             <th role="columnheader" scope="col">State</th>
             <th role="columnheader" scope="col" data-sort="validated"><button class="sort" type="button">Validated</button><small>UTC</small></th>
-            <th role="columnheader" scope="col"><span class="sr">Report</span></th>
           </tr>
         </thead>
-        <tbody id="rows" role="rowgroup"><tr><td colspan="9" class="empty">Loading validated builds…</td></tr></tbody>
+        <tbody id="rows" role="rowgroup"><tr role="row"><td role="cell" colspan="8" class="empty">Loading validated builds…</td></tr></tbody>
       </table>
     </main>
 
     <footer>
       <p>Hardware fidelity runs from 0 to 100. DMCA risk runs from 0 (clean-room) to 100 (violation). Novel code is the line-verified share that is original to the repository.</p>
-      <p>Select a row for its findings, codebase overlap and relocation lineage.</p>
+      <p>Open a build for its findings, codebase overlap and relocation lineage.</p>
     </footer>
   </div>
 
-  <dialog id="drawer" aria-labelledby="drawerTitle"><div id="drawerContent"></div></dialog>
-
   <script>
-    // This page lives in a normal (non-raw) Python string, so it must contain no backslashes.
-    // INVARIANT: repository names, notes and findings are untrusted. Every dynamic value that
-    // reaches innerHTML goes through esc(), and every href goes through safeUrl() as well.
-    const $ = (id) => document.getElementById(id);
+    /*JS_SHARED*/
+
     let allEntries = [];
     let activeVerdict = "ALL";
-    let detailRequest = 0; // Drops a slow response when another report was opened meanwhile.
 
-    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-    }[c]));
-    // Escaping alone does not stop a javascript: link, so only http(s) URLs become links.
-    const safeUrl = (u) => /^https?:[/][/]/i.test(u || "") ? u : "";
-
-    const VERDICTS = ["PASS", "WARN", "FAIL"];
-    const STATES = {
-      active: "Active", dmca_removed: "DMCA removed", relocated: "Relocated",
-      archived: "Archived", private: "Private", unreachable: "Unreachable"
-    };
-    const has = (v) => v !== null && v !== undefined;
-    const tone = (v) => "t-" + (VERDICTS.includes(v) ? v : "OTHER");
-    const fidTone = (v) => !has(v) ? "t-OTHER" : v >= 85 ? "t-PASS" : v >= 60 ? "t-WARN" : "t-FAIL";
-    const riskTone = (v) => !has(v) ? "t-OTHER" : v === 0 ? "t-PASS" : v < 35 ? "t-WARN" : "t-FAIL";
-    const stateName = (s) => STATES[s] || s || "Unknown";
     const stateTone = (s) => s === "dmca_removed" ? "bad" : s === "relocated" ? "iffy" : s === "active" ? "" : "muted";
-    const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
-
-    const fmtDate = (ts) => ts ? new Date(ts * 1000).toISOString().replace("T", " ").slice(0, 16) : "";
     const ago = (ts) => {
       const m = Math.max(0, Math.floor((Date.now() / 1000 - ts) / 60));
       return m < 1 ? "just now" : m < 60 ? m + " min ago" : m < 1440 ? Math.floor(m / 60) + " h ago" : plural(Math.floor(m / 1440), "day") + " ago";
     };
+    // Mirrors _report_path() on the server.
+    const reportPath = (key) => "/report/" + String(key || "").split("/").map(encodeURIComponent).join("/");
 
-    // Each verdict has its own shape, so it never depends on colour alone.
-    const ICONS = { PASS: "M2 6.5 5 9.5 10 3", WARN: "M6 2v5M6 10v.01", FAIL: "M3 3l6 6M9 3l-6 6", OTHER: "M3 6h6" };
-    const badge = (v) => `<span class="badge ${tone(v)}"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="${ICONS[v] || ICONS.OTHER}"/></svg>${esc(v === "UNVALIDATED" ? "None" : v)}</span>`;
-
-    const bar = (val, cls, needle) => {
-      const pct = Math.max(0, Math.min(100, Number(val) || 0));
-      return `<span class="bar ${cls}${needle ? " needle" : ""}" style="--v:${pct}%"><i></i></span>`;
-    };
+    const bar = (val, cls, needle) =>
+      `<span class="bar ${cls}${needle ? " needle" : ""}" style="--v:${pct(val)}%"><i></i></span>`;
     const meter = (val, cls, opts = {}) => has(val)
       ? `<div class="meter"><span class="num">${esc(val)}${opts.suffix || ""}</span>${bar(val, cls, opts.needle)}</div>`
       : `<div class="meter"><span class="na" title="${esc(opts.why || "")}">N/A</span></div>`;
     const whyUnscored = (e) => e.is_mod ? "Mods are not scored for fidelity" : (e.fidelity_unverified || "No score recorded");
 
-    const repoName = (e, cls) => {
+    const repoLink = (e) => {
       const name = String(e.display_repo || e.repo_key || "");
       const cut = name.lastIndexOf("/") + 1;
-      const inner = `<span>${esc(name.slice(0, cut))}</span>${esc(name.slice(cut))}`;
-      const url = safeUrl(e.url);
-      return url ? `<a class="${cls}" href="${esc(url)}" target="_blank" rel="noopener">${inner}</a>` : `<span class="${cls}">${inner}</span>`;
+      return `<a class="repo-name" href="${esc(reportPath(e.repo_key))}"><span>${esc(name.slice(0, cut))}</span>${esc(name.slice(cut))}</a>`;
     };
 
     function renderStats(s) {
@@ -1014,7 +1096,7 @@ _INDEX_HTML = """<!doctype html>
         <tr role="row" data-key="${esc(e.repo_key)}">
           <td role="cell" class="c-verdict">${badge(e.verdict)}</td>
           <td role="cell" class="c-repo">
-            <div class="repo">${repoName(e, "repo-name")}<span class="host">${esc(e.host)}</span></div>
+            <div class="repo">${repoLink(e)}${extLink(e.url, esc(e.host || "source") + (safeUrl(e.url) ? '<span aria-hidden="true"> ↗</span>' : ""), "host")}</div>
             <div class="meta"><span class="num">${esc(e.branch || "default")} @ ${esc((e.head_sha || "").slice(0, 10) || "no commit")}</span> · ${esc(plural(e.validation_count || 0, "run"))}${issues ? " · " + issues : ""}</div>
             ${tagsHtml}${reloc}
           </td>
@@ -1024,9 +1106,32 @@ _INDEX_HTML = """<!doctype html>
           <td role="cell" class="c-lic lic${!e.license || e.license === "NONE" ? " muted" : ""}">${esc(!e.license || e.license === "NONE" ? "None" : e.license)}</td>
           <td role="cell" class="c-state state ${stateTone(e.status)}">${esc(stateName(e.status))}</td>
           <td role="cell" class="c-when when">${when}</td>
-          <td role="cell" class="c-open"><button class="open" type="button" aria-haspopup="dialog" aria-label="Open report for ${esc(e.display_repo)}">›</button></td>
         </tr>`;
     }
+
+    const summary = (e) => `${e.display_repo}: ${e.verdict}, fidelity ${e.fidelity ?? "N/A"}, DMCA risk ${e.dmca_risk ?? "N/A"}`;
+
+    // Filters live in the address bar, so Back from a report, a reload and a shared link all keep them.
+    function readFilters() {
+      const p = new URLSearchParams(location.search);
+      const pick = (id, name, fallback) => {
+        const known = Array.from($(id).options).some((o) => o.value === p.get(name));
+        $(id).value = known ? p.get(name) : fallback;
+      };
+      $("search").value = p.get("q") || "";
+      pick("statusFilter", "state", "ALL");
+      pick("sortBy", "sort", "validated");
+      setVerdict(VERDICTS.includes(p.get("verdict")) ? p.get("verdict") : "ALL");
+    }
+    function writeFilters() {
+      const p = new URLSearchParams();
+      if ($("search").value.trim()) p.set("q", $("search").value.trim());
+      if (activeVerdict !== "ALL") p.set("verdict", activeVerdict);
+      if ($("statusFilter").value !== "ALL") p.set("state", $("statusFilter").value);
+      if ($("sortBy").value !== "validated") p.set("sort", $("sortBy").value);
+      history.replaceState(null, "", location.pathname + (String(p) ? "?" + p : ""));
+    }
+    const update = () => { writeFilters(); render(); };
 
     function render() {
       const q = $("search").value.trim().toLowerCase();
@@ -1045,11 +1150,11 @@ _INDEX_HTML = """<!doctype html>
       $("count").textContent = list.length === allEntries.length
         ? plural(list.length, "build") : `${list.length} of ${plural(allEntries.length, "build")}`;
       $("readout").textContent = "";
-      $("bars").innerHTML = list.map((e) =>
-        `<i class="${tone(e.verdict)}${has(e.fidelity) ? "" : " none"}" style="--h:${Math.max(3, Math.min(100, Number(e.fidelity) || 0))}%" data-key="${esc(e.repo_key)}"></i>`).join("");
+      $("bars").innerHTML = list.map((e, i) =>
+        `<a class="${tone(e.verdict)}${has(e.fidelity) ? "" : " none"}" href="${esc(reportPath(e.repo_key))}" tabindex="${i ? -1 : 0}" style="--h:${Math.max(3, pct(e.fidelity))}%" data-key="${esc(e.repo_key)}" aria-label="${esc(summary(e))}"></a>`).join("");
       $("rows").innerHTML = list.map(rowHtml).join("") || (allEntries.length
-        ? '<tr><td colspan="9" class="empty">No builds match these filters.<br><button class="btn" id="clearBtn" type="button">Clear filters</button></td></tr>'
-        : '<tr><td colspan="9" class="empty">No builds yet. Run !validate on a repository to add the first one.</td></tr>');
+        ? '<tr role="row"><td role="cell" colspan="8" class="empty">No builds match these filters.<br><button class="btn" id="clearBtn" type="button">Clear filters</button></td></tr>'
+        : '<tr role="row"><td role="cell" colspan="8" class="empty">No builds yet. Run !validate on a repository to add the first one.</td></tr>');
     }
 
     function setVerdict(v) {
@@ -1057,153 +1162,11 @@ _INDEX_HTML = """<!doctype html>
       $("verdictPills").querySelectorAll(".pill").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.verdict === v)));
     }
 
-    const drawerHead = (title, tags, actions = "") => `
-      <div class="d-head"><div><h2 id="drawerTitle">${title}</h2><div class="d-tags">${tags}</div></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">${actions}<button class="btn" type="button" data-close>Close</button></div></div>`;
-
-    function detailHtml(d) {
-      const rank = (f) => { const i = ["FAIL", "WARN"].indexOf(f.severity); return i < 0 ? 2 : i; };
-      const findings = (d.findings || []).slice().sort((a, b) => rank(a) - rank(b));
-      const total = has(d.findings_count) ? d.findings_count : findings.length;
-      const score = (label, val, cls, opts) => `
-        <div class="d-score"><p>${label}</p><strong>${has(val) ? esc(val) + (opts.suffix || "") : "N/A"}</strong>
-        ${has(val) ? bar(val, cls, opts.needle) : ""}<small>${esc(opts.note)}</small></div>`;
-      const facts = [
-        ["Ledger key", d.repo_key, 1], ["Host", d.host], ["Branch", d.branch || "default", 1], ["Commit", d.head_sha || "Not recorded", 1],
-        ["License", !d.license || d.license === "NONE" ? "None" : d.license],
-        ["Validated", d.last_validated_at ? `${fmtDate(d.last_validated_at)} UTC, ${plural(d.validation_count || 0, "run")}` : "Never"],
-        ["Files", has(d.files_scanned) ? `${d.files_scanned} scanned, ${d.source_files} source` : ""],
-        ["Name scan", d.name_scan_complete === false ? "Partial (some files unreadable)" : ""]
-      ].filter((f) => f[1]);
-      const edge = (label, key, r) => `<li><span class="muted">${label}</span><span class="num">${esc(key)}</span><small>${esc(r.reason)}${r.created_at ? ", " + esc(fmtDate(r.created_at).slice(0, 10)) : ""}</small></li>`;
-      const lineage = (d.relocations_in || []).map((r) => edge("Moved from", r.from_repo_key, r))
-        .concat((d.relocations_out || []).map((r) => edge("Moved to", r.to_repo_key, r))).join("");
-      const overlap = (d.overlap_matches || []).map((o) => `
-        <div class="over"><div><strong>${esc(o.anchor)}</strong><small>${esc(o.repo)}, ${esc(o.shared_files)} of ${esc(o.total_files)} files shared</small></div>${meter(o.shared_pct, "t-NOVEL", { suffix: "%" })}</div>`).join("");
-      const settings = (d.default_settings || []).map((s) => `
-        <div class="finding"><div>${badge(s.points > 0 ? "WARN" : (s.unsettled ? "OTHER" : "PASS"))}</div><div>
-          <div class="f-top"><span>${esc(s.name)}</span>
-            <span class="num">${esc(s.shown)}</span>
-            ${s.points > 0 ? `<span class="f-cost">−${esc(s.points)} fidelity</span>` : ""}
-            ${s.unsettled ? '<span class="muted">Unsettled</span>' : (!s.judged ? '<span class="muted">Unscored</span>' : "")}</div>
-          ${s.location ? `<div class="f-loc">${esc(s.location)}</div>` : ""}
-          ${s.effect ? `<div class="f-detail">${esc(s.effect)}${s.why ? " — " + esc(s.why) : ""}</div>` : ""}
-          ${(s.quotes || []).length ? `<pre class="f-loc" style="margin:6px 0 0;white-space:pre-wrap;overflow-x:auto">${esc(s.quotes.join(String.fromCharCode(10)))}</pre>` : ""}
-        </div></div>`).join("");
-      const caps = (d.security_capabilities || []).map((c) => `
-        <div class="finding"><div>${badge("WARN")}</div><div>
-          <div class="f-top"><span>${esc(c.name)}</span></div>
-          <div class="f-detail">${esc(c.detail)}</div>
-        </div></div>`).join("");
-      const jsonUrl = "/api/builds/detail?key=" + encodeURIComponent(d.repo_key);
-      const actions = `<button class="btn" type="button" data-copy-link="${esc(d.repo_key)}">Copy link</button><a class="btn" href="${esc(jsonUrl)}" target="_blank" rel="noopener">Full JSON</a>`;
-
-      const takeawayPoints = [];
-      if (has(d.fidelity) && d.fidelity >= 95) {
-        takeawayPoints.push(`Strong native visual fidelity (${d.fidelity}/100) — launch defaults stay faithful to console-level rendering.`);
-      } else if (has(d.fidelity)) {
-        takeawayPoints.push(`Hardware fidelity scored ${d.fidelity}/100 because first-launch defaults reduce visual settings (see Launch Default Settings or Findings below for quoted lines).`);
-      }
-      const maxRiskCount = findings.filter((f) => f.max_risk).length;
-      const propBinCount = findings.filter((f) => f.category === "dmca" && f.severity === "FAIL" && !f.max_risk).length;
-      const bcpackCount = findings.filter((f) => f.category === "dmca" && f.severity === "WARN" && String(f.detail || "").toLowerCase().includes("bcpack")).length;
-      const licCount = findings.filter((f) => f.category === "license").length;
-      if (maxRiskCount > 0) {
-        takeawayPoints.push(`DMCA exposure (100): ${plural(maxRiskCount, "reference")} to the commercial title found in repo metadata or source. Publishers automate takedown sweeps on title names (as seen in Take-Two's re3/reVC takedowns). Scrubbing title references from tracked files removes this trigger.`);
-      }
-      if (propBinCount > 0) {
-        takeawayPoints.push(`Tracked proprietary files (${propBinCount}): shipping copyrighted binaries, archives, or keys is the most common DMCA takedown trigger (e.g. Lockpick_RCM, Yuzu). Requiring users to supply files locally eliminates this risk.`);
-      }
-      if (bcpackCount > 0) {
-        takeawayPoints.push(`Decode tables warning: tracked BCPack tables carry Microsoft copyright risk (WARN-only). Switching to a local user-supplied install clears this.`);
-      }
-      if (d.dmca_risk === 0) {
-        takeawayPoints.push("Clean-room DMCA check (0/100): zero commercial title references or proprietary binaries detected.");
-      }
-      if (licCount > 0) {
-        takeawayPoints.push(`License note (${licCount}): standard SPDX license header/file check flagged a warning or conflict.`);
-      }
-
-      const catLabels = {
-        dmca: "DMCA & Legal Exposure",
-        parity: "Hardware Fidelity & Parity",
-        framegen: "Frame-Gen & Upscaling",
-        license: "License Hygiene",
-      };
-      const grouped = new Map();
-      for (const f of findings) {
-        const k = catLabels[f.category] || (f.category ? f.category.toUpperCase() : "General");
-        if (!grouped.has(k)) grouped.set(k, []);
-        grouped.get(k).push(f);
-      }
-      const findingRow = (f) => `
-        <div class="finding"><div>${badge(f.severity)}</div><div>
-          <div class="f-top"><span>${esc(f.category)}</span>
-            ${f.points ? `<span class="f-cost">−${esc(f.points)} fidelity</span>` : ""}
-            ${f.max_risk ? '<span class="f-cost">DMCA trigger (100)</span>' : ""}</div>
-          ${f.location ? `<div class="f-loc">${esc(f.location)}</div>` : ""}
-          ${f.detail ? `<div class="f-detail">${esc(f.detail)}</div>` : ""}
-        </div></div>`;
-      const findingsHtml = grouped.size
-        ? Array.from(grouped.entries()).map(([label, list]) => {
-            const fails = list.filter((x) => x.severity === "FAIL").length;
-            const warns = list.filter((x) => x.severity === "WARN").length;
-            const summaryTxt = [fails ? plural(fails, "fail") : "", warns ? plural(warns, "warn") : ""].filter(Boolean).join(", ");
-            const openAttr = list.length <= 12 ? " open" : "";
-            return `<details class="cat-group"${openAttr}><summary><span>${esc(label)}</span><span class="muted num">${esc(plural(list.length, "item"))}${summaryTxt ? " · " + esc(summaryTxt) : ""}</span></summary><div class="cat-list">${list.map(findingRow).join("")}</div></details>`;
-          }).join("")
-        : '<p class="muted">No detailed findings are stored for this build.</p>';
-
-      return drawerHead(repoName(d, ""), `${badge(d.verdict)}<span class="state ${stateTone(d.status)}">${esc(stateName(d.status))}</span>`, actions) + `
-        <div class="d-body">
-          <div class="d-scores">
-            ${score("Fidelity", d.fidelity, fidTone(d.fidelity), { note: has(d.fidelity) ? "out of 100, higher is better" : whyUnscored(d) })}
-            ${score("DMCA risk", d.dmca_risk, riskTone(d.dmca_risk), { needle: true, note: d.dmca_risk === 0 ? "clean-room" : "out of 100, lower is better" })}
-            ${score("Novel code", d.novel_pct, "t-NOVEL", { suffix: "%", note: "line-verified" })}
-          </div>
-          ${takeawayPoints.length ? `<div class="takeaway"><h3>Plain-English Takeaway</h3><ul>${takeawayPoints.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : ""}
-          <dl class="facts">${facts.map(([k, v, mono]) => `<dt>${k}</dt><dd${mono ? ' class="num"' : ""}>${esc(v)}</dd>`).join("")}</dl>
-          ${d.deep_summary ? `<section class="sec"><h3>Deep analysis summary</h3><p class="prose" style="white-space:pre-wrap">${esc(d.deep_summary)}</p></section>` : ""}
-          ${d.notes ? `<section class="sec"><h3>Notes</h3><p class="prose">${esc(d.notes)}</p></section>` : ""}
-          ${d.remediation ? `<section class="sec"><h3>Remediation</h3><p class="prose" style="white-space:pre-wrap">${esc(d.remediation)}</p></section>` : ""}
-          ${lineage ? `<section class="sec"><h3>Relocation lineage</h3><ul class="line">${lineage}</ul></section>` : ""}
-          ${settings ? `<section class="sec"><h3>Launch default settings<span>${esc(d.default_settings.length)}</span></h3>${settings}</section>` : ""}
-          ${caps ? `<section class="sec"><h3>Security capabilities<span>${esc(d.security_capabilities.length)}</span></h3>${caps}</section>` : ""}
-          ${overlap ? `<section class="sec"><h3>Codebase overlap<span>${esc(d.overlap_matches.length)}</span></h3>${overlap}</section>` : ""}
-          <section class="sec"><h3>Full findings<span>${esc(total)}</span></h3>${findingsHtml}</section>
-        </div>`;
-    }
-
-    const reportPath = (key) => "/report/" + String(key || "").split("/").map(encodeURIComponent).join("/");
-
-    async function openDetail(key) {
-      const ticket = ++detailRequest;
-      const entry = allEntries.find((e) => e.repo_key === key);
-      const title = esc(entry ? entry.display_repo : key);
-      const show = (html) => { $("drawerContent").innerHTML = html; };
-      history.replaceState(null, "", reportPath(key));
-      show(drawerHead(title, '<span class="muted">Loading full report…</span>'));
-      if (!$("drawer").open) $("drawer").showModal();
-      $("drawer").scrollTop = 0;
-      try {
-        const res = await fetch("/api/builds/detail?key=" + encodeURIComponent(key));
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        const d = await res.json();
-        if (ticket !== detailRequest) return;
-        show(detailHtml(d));
-      } catch (err) {
-        if (ticket !== detailRequest) return;
-        show(drawerHead(title, `<span class="bad">Could not load this report (${esc(err.message)}). Close it and try again.</span>`));
-      }
-      // Replacing the content removed the focused button; put focus back inside the dialog.
-      const close = $("drawerContent").querySelector("[data-close]");
-      if ($("drawer").open && close) close.focus({ preventScroll: true });
-    }
-
     async function loadBuilds() {
       const btn = $("refreshBtn");
       const status = $("updatedAt");
       btn.disabled = true;
+      $("builds").setAttribute("aria-busy", "true");
       try {
         const res = await fetch("/api/builds");
         if (!res.ok) throw new Error("HTTP " + res.status);
@@ -1217,76 +1180,583 @@ _INDEX_HTML = """<!doctype html>
         // A failed refresh keeps the last good ledger on screen.
         status.className = "bad";
         status.textContent = "Could not load builds (" + err.message + "). Try Refresh.";
-        if (!allEntries.length) $("rows").innerHTML = '<tr><td colspan="9" class="empty">Builds could not be loaded.</td></tr>';
+        if (!allEntries.length) $("rows").innerHTML = '<tr role="row"><td role="cell" colspan="8" class="empty">Builds could not be loaded.</td></tr>';
       } finally {
         btn.disabled = false;
+        $("builds").removeAttribute("aria-busy");
       }
     }
 
-    $("search").addEventListener("input", render);
-    $("statusFilter").addEventListener("change", render);
-    $("sortBy").addEventListener("change", render);
+    $("search").addEventListener("input", debounce(update, 120));
+    $("statusFilter").addEventListener("change", update);
+    $("sortBy").addEventListener("change", update);
     $("refreshBtn").addEventListener("click", loadBuilds);
     $("verdictPills").addEventListener("click", (ev) => {
       const pill = ev.target.closest(".pill");
-      if (pill) { setVerdict(pill.dataset.verdict); render(); }
+      if (pill) { setVerdict(pill.dataset.verdict); update(); }
     });
     document.querySelector("thead").addEventListener("click", (ev) => {
       const th = ev.target.closest(".sort") && ev.target.closest("th");
-      if (th) { $("sortBy").value = th.dataset.sort; render(); }
+      if (th) { $("sortBy").value = th.dataset.sort; update(); }
     });
+
+    // The repository name is a real link and serves the keyboard. The rest of the row is a larger
+    // pointer target for it, so it has to honour the same new-tab gestures as a link.
+    const rowAt = (ev) => ev.target.closest("a, button") ? null : ev.target.closest("tr[data-key]");
+    const openTab = (path) => window.open(path, "_blank", "noopener");
     $("rows").addEventListener("click", (ev) => {
       if (ev.target.id === "clearBtn") {
-        $("search").value = ""; $("statusFilter").value = "ALL"; setVerdict("ALL"); render(); $("search").focus();
+        $("search").value = ""; $("statusFilter").value = "ALL"; setVerdict("ALL"); update(); $("search").focus();
         return;
       }
-      // Repository links go to the host; dragging to select a commit must not open the report.
-      if (ev.target.closest("a") || String(getSelection())) return;
-      const tr = ev.target.closest("tr[data-key]");
-      if (tr) openDetail(tr.dataset.key);
+      const tr = rowAt(ev);
+      if (!tr || String(getSelection())) return; // Dragging to select a commit must not navigate.
+      const path = reportPath(tr.dataset.key);
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey) openTab(path);
+      else location.assign(path);
     });
-    $("bars").addEventListener("click", (ev) => {
-      const b = ev.target.closest("[data-key]");
-      if (b) openDetail(b.dataset.key);
+    // Middle click: stop autoscroll on press, then open the tab on release.
+    $("rows").addEventListener("mousedown", (ev) => { if (ev.button === 1 && rowAt(ev)) ev.preventDefault(); });
+    $("rows").addEventListener("auxclick", (ev) => {
+      const tr = ev.button === 1 && rowAt(ev);
+      if (tr) openTab(reportPath(tr.dataset.key));
     });
+
     const light = (key) => {
       document.querySelectorAll("tr.lit").forEach((tr) => tr.classList.remove("lit"));
       const e = key && allEntries.find((x) => x.repo_key === key);
-      $("readout").textContent = e ? `${e.display_repo}: ${e.verdict}, fidelity ${e.fidelity ?? "N/A"}, DMCA risk ${e.dmca_risk ?? "N/A"}` : "";
+      $("readout").textContent = e ? summary(e) : "";
       if (e) $("rows").querySelector(`tr[data-key="${CSS.escape(key)}"]`)?.classList.add("lit");
     };
-    $("bars").addEventListener("mouseover", (ev) => light(ev.target.closest("[data-key]")?.dataset.key));
+    const lightFrom = (ev) => light(ev.target.closest("[data-key]")?.dataset.key);
+    $("bars").addEventListener("mouseover", lightFrom);
     $("bars").addEventListener("mouseleave", () => light(null));
-    // The dialog's content fills it, so a click that lands on the dialog itself is the backdrop,
-    // except below short content, where the pointer is still inside its box.
-    $("drawer").addEventListener("click", (ev) => {
-      const copyBtn = ev.target.closest("[data-copy-link]");
-      if (copyBtn) {
-        const url = location.origin + reportPath(copyBtn.dataset.copyLink);
-        navigator.clipboard?.writeText(url).then(() => { copyBtn.textContent = "Copied"; setTimeout(() => { copyBtn.textContent = "Copy link"; }, 1400); });
-        return;
-      }
-      const outside = ev.target === ev.currentTarget && ev.clientX < ev.currentTarget.getBoundingClientRect().left;
-      if (outside || ev.target.closest("[data-close]")) ev.currentTarget.close();
-    });
-    $("drawer").addEventListener("close", () => {
-      detailRequest++;
-      if (location.pathname.startsWith("/report/") || location.hash.startsWith("#build=")) history.replaceState(null, "", "/");
+    $("bars").addEventListener("focusin", lightFrom);
+    $("bars").addEventListener("focusout", () => light(null));
+    $("bars").addEventListener("keydown", (ev) => {
+      const bars = Array.from($("bars").children);
+      const at = bars.indexOf(document.activeElement);
+      const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: bars.length - 1 }[ev.key];
+      // A held Alt or Ctrl belongs to the browser: Alt+Left is Back.
+      if (at < 0 || to === undefined || !bars[to] || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      ev.preventDefault();
+      bars[at].tabIndex = -1;
+      bars[to].tabIndex = 0;
+      bars[to].focus();
     });
 
-    loadBuilds().then(() => {
-      const initialMeta = document.querySelector('meta[name="axion-initial-build"]')?.getAttribute("content") || "";
-      if (initialMeta) {
-        openDetail(initialMeta);
-      } else if (location.pathname.startsWith("/report/")) {
-        const key = decodeURIComponent(location.pathname.slice(8)).split("/").filter(Boolean).join("/");
-        if (key) openDetail(key);
-      } else if (location.hash.startsWith("#build=")) {
-        const key = decodeURIComponent(location.hash.slice(7));
-        if (key) openDetail(key);
-      }
-    });
+    // Links posted before reports had their own page used /#build=<key>.
+    if (location.hash.startsWith("#build=")) {
+      try { location.replace(reportPath(decodeURIComponent(location.hash.slice(7)))); } catch { /* Malformed escape: show the ledger. */ }
+    }
+    readFilters();
+    loadBuilds();
   </script>
 </body>
 </html>
-"""
+""")
+
+
+_REPORT_HTML = _compose(r"""<!doctype html>
+<html lang="en">
+<head>
+  <!--HEAD_SHARED-->
+  <title>__PAGE_TITLE__</title>
+  <meta name="description" content="__PAGE_DESC__" />
+  <link rel="canonical" href="__PAGE_URL__" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="AXION Validator" />
+  <meta property="og:title" content="__PAGE_TITLE__" />
+  <meta property="og:description" content="__PAGE_DESC__" />
+  <meta property="og:url" content="__PAGE_URL__" />
+  <meta name="twitter:card" content="summary" />
+  <style>
+    /*CSS_SHARED*/
+
+    a { color: var(--novel); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+    h1, h2 { font-family: var(--display); font-weight: 800; }
+    ul, ol { margin: 0; padding-left: 20px; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 28px 24px 56px; }
+
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
+      padding-bottom: 18px; border-bottom: 1px solid var(--rule); margin-bottom: 24px;
+    }
+    .brand-mini { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; color: var(--ink); text-decoration: none; }
+    .brand-mini .ax-mark { width: 28px; height: 28px; }
+    .brand-mini .word { font-family: var(--display); font-size: 1.35rem; font-weight: 800; letter-spacing: 0.22em; }
+
+    .hero { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px 24px; margin-bottom: 24px; }
+    .hero > div:first-child { flex: 1 1 320px; min-width: 0; }
+    .hero h1 { margin: 0; font-size: clamp(1.9rem, 1.4rem + 1.8vw, 2.6rem); letter-spacing: 0.03em; line-height: 1.05; overflow-wrap: anywhere; }
+    .hero h1 a { color: var(--ink); text-decoration-color: var(--rule-strong); }
+    .hero h1 a:hover { color: var(--signal); }
+    .hero-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip {
+      font: 600 0.76rem/1.4 var(--mono); padding: 3px 8px; border-radius: 4px; overflow-wrap: anywhere;
+      border: 1px solid var(--rule); background: var(--panel); color: var(--muted);
+    }
+
+    .scores { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 22px; }
+    .score-card { background: var(--panel); border: 1px solid var(--rule); border-top: 2px solid var(--rule-strong); padding: 18px 20px; }
+    .score-card h2 { margin: 0; font: 600 0.78rem/1.5 var(--sans); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .score-card .val { margin: 6px 0 10px; font-family: var(--display); font-size: 2.3rem; font-weight: 800; line-height: 1.1; color: var(--c); }
+    .score-card .val.na { color: var(--muted); }
+    .score-card .note { margin: 10px 0 0; font-size: 0.8125rem; color: var(--muted); }
+    .track { position: relative; height: 8px; background: var(--well); border: 1px solid var(--rule); border-radius: 3px; }
+    .track i { display: block; height: 100%; width: var(--v); background: var(--c); border-radius: 2px; }
+    /* Risk is a needle, not a fill: a low value must not look like an empty score. */
+    .track.needle i { position: absolute; top: -4px; left: clamp(0px, calc(var(--v) - 2px), calc(100% - 4px)); width: 4px; height: 14px; box-shadow: 0 0 0 2px var(--panel); }
+
+    .takeaway { background: var(--panel); border: 1px solid var(--rule); border-left: 4px solid var(--signal); padding: 18px 22px; margin-bottom: 24px; }
+    .takeaway h2 { margin: 0 0 10px; font-size: 1.25rem; letter-spacing: 0.08em; text-transform: uppercase; }
+    .takeaway ul { color: var(--muted); max-width: 90ch; }
+    .takeaway li { margin-bottom: 6px; }
+    .takeaway strong { color: var(--ink); }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
+    .panel { min-width: 0; background: var(--panel); border: 1px solid var(--rule); padding: 20px 22px; margin-bottom: 22px; }
+    .panel h2 {
+      margin: 0 0 14px; font-size: 1.3rem; letter-spacing: 0.07em; text-transform: uppercase;
+      display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+      padding-bottom: 10px; border-bottom: 1px solid var(--rule);
+    }
+    .panel h2 .cnt { font-family: var(--mono); font-size: 0.85rem; font-weight: 600; color: var(--muted); }
+    .panel > p { margin: 0; }
+    .facts { display: grid; grid-template-columns: 130px 1fr; gap: 8px 14px; margin: 0; font-size: 0.88rem; }
+    .facts dt { color: var(--muted); }
+    .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .lineage { margin-bottom: 12px; color: var(--muted); overflow-wrap: anywhere; }
+
+    /* Formatted Markdown prose */
+    .md { max-width: 80ch; color: var(--muted); line-height: 1.6; overflow-wrap: anywhere; }
+    .md > :first-child { margin-top: 0; }
+    .md > :last-child { margin-bottom: 0; }
+    .md h3, .md h4 { margin: 18px 0 8px; font-family: var(--display); letter-spacing: 0.05em; color: var(--ink); }
+    .md h3 { font-size: 1.15rem; text-transform: uppercase; }
+    .md h4 { font-size: 1.05rem; }
+    .md p { margin: 0 0 10px; white-space: pre-line; } /* Chat-style text: a single newline is a line break. */
+    .md strong { color: var(--ink); }
+    .md ul, .md ol { margin: 6px 0 12px; }
+    .md li { margin-bottom: 8px; white-space: pre-line; }
+    .md li > :is(p, pre):last-child { margin-bottom: 0; }
+    .md blockquote { margin: 0 0 12px; padding-left: 14px; border-left: 2px solid var(--rule-strong); }
+    .md hr { border: 0; border-top: 1px solid var(--rule); margin: 16px 0; }
+    .md code, .item-detail code {
+      background: var(--well); border: 1px solid var(--rule); padding: 1px 5px; border-radius: 3px;
+      font-size: 0.84em; color: var(--ink);
+    }
+    .md pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+
+    .over-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 10px 0; border-bottom: 1px solid var(--rule); }
+    .over-row:last-child { border-bottom: 0; }
+    .over-row b { color: var(--novel); }
+    .item-card {
+      background: var(--well); border: 1px solid var(--rule); padding: 12px 14px; margin-bottom: 10px; border-radius: 4px;
+    }
+    .item-card:last-child { margin-bottom: 0; }
+    .item-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-weight: 600; font-size: 0.88rem; }
+    .item-loc { font-family: var(--mono); font-size: 0.78rem; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
+    .item-detail { margin-top: 6px; font-size: 0.88rem; color: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
+    .quote-box {
+      margin: 8px 0 12px; padding: 10px 12px; background: var(--ground); border: 1px solid var(--rule);
+      border-radius: 4px; font-size: 0.78rem; line-height: 1.55; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .item-card .quote-box { margin-bottom: 0; }
+    .cost { color: var(--fail); font-family: var(--mono); font-size: 0.78rem; }
+
+    .filter { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 14px; }
+    .filter input {
+      flex: 0 1 340px; min-width: 0; min-height: 44px; padding: 0 12px; border-radius: 4px;
+      border: 1px solid var(--rule-strong); background: var(--ground); font-size: 0.875rem;
+    }
+    .filter input::placeholder { color: var(--muted); opacity: 1; }
+    .filter p { margin: 0; font-size: 0.8125rem; color: var(--muted); }
+    .cat-group { border: 1px solid var(--rule); border-radius: 4px; background: var(--ground); margin-bottom: 12px; }
+    .cat-group summary { padding: 12px 16px; cursor: pointer; font-weight: 600; font-size: 0.9rem; }
+    .cat-group summary span { margin-left: 8px; font-weight: 400; font-size: 0.8125rem; color: var(--muted); }
+    .cat-list { padding: 0 14px 14px; }
+    .more { width: 100%; margin-top: 10px; }
+    .site-foot { padding-top: 18px; border-top: 1px solid var(--rule); font-size: 0.8125rem; color: var(--muted); }
+    .site-foot p { margin: 0; max-width: 90ch; }
+
+    @media (max-width: 780px) {
+      .grid-2 { grid-template-columns: 1fr; }
+      .wrap { padding: 20px 16px 40px; }
+    }
+    @media (max-width: 600px) {
+      .scores { grid-template-columns: 1fr; gap: 10px; }
+      .score-card { padding: 14px 16px; }
+      .panel, .takeaway { padding: 16px; }
+      .facts { grid-template-columns: 100px 1fr; }
+      .filter input { flex-basis: 100%; font-size: 1rem; } /* 16px stops iOS zooming the page on focus. */
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#app">Skip to report</a>
+  <div class="wrap">
+    <header>
+      <nav class="topbar" aria-label="Site">
+        <a class="btn" href="/">← All Validated Builds</a>
+        <a class="brand-mini" href="/" aria-label="AXION Validator home">
+          <!--MARK_SVG-->
+          <span class="word">A<span class="ax-x">X</span>ION</span>
+        </a>
+      </nav>
+    </header>
+    <main id="app" tabindex="-1">
+      <noscript><h1>__PAGE_TITLE__</h1><p>__PAGE_DESC__</p><p>The full report needs JavaScript.</p></noscript>
+    </main>
+    <footer class="site-foot">
+      <p>Automated, open-rubric check. A FAIL is a legal-exposure warning, not a judgment of engineering skill.</p>
+    </footer>
+  </div>
+
+  <script id="reportData" type="application/json">__REPORT_JSON__</script>
+  <script>
+    /*JS_SHARED*/
+
+    // Inline formatting. Works on raw text and escapes each literal run, so markup only ever comes
+    // from here. `prose: false` is for machine-written text, where `**/*.dll` is a path, not bold.
+    // No regex lookbehind: Safari before 16.4 rejects it as a syntax error and the page stays blank.
+    function inlineMd(text, { prose = true, links = true } = {}) {
+      const src = String(text ?? "");
+      const token = /\\([\\`*_\[\]#>-])|(`+)([^`]|[^`][^]{0,2000}?[^`])\2(?!`)|\[([^\]\n]+)\]\(<?([^\s()<>]*(?:\([^\s()]*\)[^\s()<>]*)*)>?(?:\s+"[^"\n]*")?\)|(https?:\/\/[^\s<>"'`*]+)|(\*\*|__)(?=\S)([^]{0,2000}?[^\s\\])\7(?!\*)|([*_])(?=[^\s*_])([^]{0,2000}?[^\s\\])\9/g;
+      let out = "", at = 0, m;
+      while ((m = token.exec(src))) {
+        const [all, escaped, , code, label, target, bare, , strong, , em] = m;
+        const before = src.charAt(m.index - 1);
+        const after = src.slice(m.index + all.length, m.index + all.length + 2);
+        const literal = () => { token.lastIndex = m.index + 1; };
+        const plainMd = escaped !== undefined || label !== undefined || strong !== undefined || em !== undefined;
+        if (!prose && plainMd) { literal(); continue; }
+        // Underscores and stars inside names (snake_case, __init__.py, 2*3*4) are not emphasis.
+        if ((strong !== undefined || em !== undefined) && (/\w/.test(before) || /^(\w|[./(]\w|\(\))/.test(after))
+          && (all[0] === "_" || em !== undefined)) { literal(); continue; }
+        let html, end = m.index + all.length;
+        if (escaped !== undefined) html = esc(escaped);
+        else if (code !== undefined) html = `<code>${esc(/^ .*\S.* $/.test(code) ? code.slice(1, -1) : code)}</code>`;
+        else if (label !== undefined) {
+          const inner = inlineMd(label, { prose, links: false });
+          html = links && safeUrl(target) ? extLink(target, inner) : inner;
+        } else if (bare !== undefined) {
+          // Sentence punctuation after a URL is not part of it.
+          const url = bare.replace(/[.,;:!?)\]]+$/, "");
+          end = m.index + url.length;
+          html = links ? extLink(url, esc(url)) : esc(url);
+        } else if (strong !== undefined) html = `<strong>${inlineMd(strong, { prose, links })}</strong>`;
+        else html = `<em>${inlineMd(em, { prose, links })}</em>`;
+        out += esc(src.slice(at, m.index)) + html;
+        at = token.lastIndex = end;
+      }
+      return out + esc(src.slice(at));
+    }
+
+    // Block formatting: fences, headings, rules, quotes, nested lists and paragraphs.
+    const ITEM = /^(\s*)([-*+](?=\s)|•|\d{1,9}[.)](?=\s))\s*(.*)$/;
+    const FENCE = /^\s*(`{3,}|~{3,})[^`]*$/;
+    const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)[\s#]*$/;
+    const HR = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
+    const QUOTE = /^\s*>\s?/;
+    const startsBlock = (l) => [ITEM, FENCE, HEADING, HR, QUOTE].some((re) => re.test(l));
+    const indentOf = (l) => l.length - l.trimStart().length;
+
+    function mdBlocks(lines, depth = 0) {
+      const out = [];
+      const nested = depth < 6; // Bounds the recursion on hostile input such as ">>>>>>>>".
+      let i = 0;
+      while (i < lines.length) {
+        const line = lines[i];
+        let m;
+        if (!line.trim()) { i++; continue; }
+        if ((m = FENCE.exec(line))) {
+          const mark = m[1], pad = indentOf(line), code = [];
+          const closes = (l) => { const t = l.trim(); return t.length >= mark.length && t === mark[0].repeat(t.length); };
+          for (i++; i < lines.length && !closes(lines[i]); i++) code.push(lines[i].slice(Math.min(pad, indentOf(lines[i]))));
+          i++;
+          out.push(`<pre class="quote-box"><code>${esc(code.join("\n"))}</code></pre>`);
+        } else if ((m = HEADING.exec(line))) {
+          const tag = m[1].length < 3 ? "h3" : "h4"; // The panel title above is the h2.
+          out.push(`<${tag}>${inlineMd(m[2])}</${tag}>`);
+          i++;
+        } else if (HR.test(line)) {
+          out.push("<hr>");
+          i++;
+        } else if (nested && QUOTE.test(line)) {
+          const inner = [];
+          for (; i < lines.length && QUOTE.test(lines[i]); i++) inner.push(lines[i].replace(QUOTE, ""));
+          out.push(`<blockquote>${mdBlocks(inner, depth + 1)}</blockquote>`);
+        } else if (nested && (m = ITEM.exec(line))) {
+          const base = m[1].length, ordered = /\d/.test(m[2]), items = [];
+          const sibling = (l) => { const x = ITEM.exec(l); return x && x[1].length <= base + 1 && /\d/.test(x[2]) === ordered && !HR.test(l) ? x : null; };
+          while (i < lines.length) {
+            const cur = lines[i], x = sibling(cur);
+            if (x) items.push([x[3]]);
+            else if (!cur.trim()) {
+              // A blank line ends the list unless another item or an indented continuation follows.
+              const next = lines.slice(i + 1).find((l) => l.trim());
+              if (next === undefined || !(sibling(next) || indentOf(next) > base + 1)) break;
+              items[items.length - 1].push("");
+            } else if (indentOf(cur) > base + 1) items[items.length - 1].push(cur.slice(Math.min(indentOf(cur), base + 2)));
+            else if (lines[i - 1].trim() && !startsBlock(cur)) items[items.length - 1].push(cur.trim());
+            else break;
+            i++;
+          }
+          const start = parseInt(m[2], 10);
+          const open = ordered ? (start === 1 ? "<ol>" : `<ol start="${start}">`) : "<ul>";
+          // A lone paragraph needs no <p> of its own inside the item.
+          const body = items.map((it) => mdBlocks(it, depth + 1).replace(/^<p>([^]*?)<\/p>/, "$1"));
+          out.push(`${open}${body.map((b) => `<li>${b}</li>`).join("")}${ordered ? "</ol>" : "</ul>"}`);
+        } else {
+          const para = [line.trim()];
+          for (i++; i < lines.length && lines[i].trim() && !startsBlock(lines[i]); i++) para.push(lines[i].trim());
+          out.push(`<p>${inlineMd(para.join("\n"))}</p>`);
+        }
+      }
+      return out.join("");
+    }
+    const mdToHtml = (raw) => `<div class="md">${mdBlocks(String(raw ?? "").replace(/\r\n?/g, "\n").replace(/\t/g, "    ").split("\n"))}</div>`;
+
+    const CATEGORIES = {
+      dmca: "DMCA & Legal Exposure", parity: "Hardware Fidelity & Parity",
+      framegen: "Frame-Gen & Upscaling", license: "License Hygiene", security: "Security & Trust"
+    };
+    const PAGE_SIZE = 50; // Findings added to the page at a time; some builds have several hundred.
+
+    // `lead` and `body` are escaped here, so callers pass plain text.
+    function takeaways(d, findings) {
+      const points = [];
+      const add = (lead, body) => points.push(`<li><strong>${esc(lead)}:</strong> ${esc(body)}</li>`);
+      const count = (test) => findings.filter(test).length;
+      const named = count((f) => f.max_risk);
+      const files = count((f) => f.category === "dmca" && f.severity === "FAIL" && !f.max_risk);
+      const tables = count((f) => f.category === "dmca" && f.severity === "WARN" && String(f.detail ?? "").toLowerCase().includes("bcpack"));
+      const licences = count((f) => f.category === "license");
+      if (has(d.fidelity) && d.fidelity >= 95) add(`Native visual fidelity (${d.fidelity}/100)`, "First-launch defaults stay faithful to console-level rendering.");
+      else if (has(d.fidelity)) add(`Reduced default fidelity (${d.fidelity}/100)`, "First-launch settings lower visual quality — see Launch Default Settings or Findings below for quoted source lines.");
+      if (named) add("DMCA takedown exposure (100)", `${plural(named, "reference")} to the commercial title found in repo metadata or source. Publishers automate GitHub takedown sweeps on title names (as seen in Take-Two's re3/reVC takedowns). Scrubbing title references from tracked files clears this trigger.`);
+      if (files) add(`Tracked proprietary files (${files})`, "Shipping copyrighted binaries, archives, or keys is the most common DMCA takedown trigger (e.g. Lockpick_RCM, Yuzu). Requiring users to supply files locally eliminates this risk.");
+      if (tables) add("Decode tables notice (WARN)", "Tracked BCPack tables carry Microsoft copyright risk. Switching to a user-supplied local install clears this warning.");
+      if (d.dmca_risk === 0) add("Clean-room DMCA hygiene (0/100)", "Zero commercial title references or proprietary binaries detected.");
+      if (licences) add(`License check (${licences})`, "Standard SPDX license file or dependency check raised a notice.");
+      return points.join("");
+    }
+
+    const scoreCard = (label, val, cls, unit, note, needle) => `
+      <div class="score-card ${cls}">
+        <h2>${esc(label)}</h2>
+        <p class="val${has(val) ? "" : " na"}">${has(val) ? esc(val) + unit : "N/A"}</p>
+        ${has(val) ? `<div class="track${needle ? " needle" : ""}" style="--v:${pct(val)}%" aria-hidden="true"><i></i></div>` : ""}
+        <p class="note">${esc(note)}</p>
+      </div>`;
+    const panel = (title, body, count) => body
+      ? `<section class="panel"><h2>${esc(title)}${has(count) ? ` <span class="cnt">${esc(count)}</span>` : ""}</h2>${body}</section>` : "";
+
+    function reportHtml(d, findings) {
+      const facts = [
+        ["Ledger key", d.repo_key, 1],
+        ["Host", d.host, 1],
+        ["Branch", d.branch || "default", 1],
+        ["Commit", d.head_sha || "Not recorded", 1],
+        ["License", !d.license || d.license === "NONE" ? "None detected" : d.license, 1],
+        ["Validated", d.last_validated_at ? `${fmtDate(d.last_validated_at)} UTC (${plural(d.validation_count || 0, "run")})` : "Never"],
+        ["Files", has(d.files_scanned) ? `${d.files_scanned} scanned · ${d.source_files} source` : "Not recorded", 1],
+        ["Name scan", d.name_scan_complete === false ? "Partial (some files unreadable)" : ""]
+      ].filter((f) => f[1]);
+      const move = (word, key, r) => `<li>${word} <code>${esc(key)}</code> (${esc(r.reason)}${r.created_at ? ", " + esc(fmtDate(r.created_at).slice(0, 10)) : ""})</li>`;
+      const lineage = (d.relocations_in || []).map((r) => move("Moved from", r.from_repo_key, r))
+        .concat((d.relocations_out || []).map((r) => move("Moved to", r.to_repo_key, r))).join("");
+      const overlap = (d.overlap_matches || []).map((o) => `
+        <div class="over-row">
+          <div><strong>${esc(o.anchor)}</strong><div class="item-loc">${esc(o.repo)} · ${esc(o.shared_files)}/${esc(o.total_files)} files</div></div>
+          <b class="num">${esc(o.shared_pct)}%</b>
+        </div>`).join("");
+      const settings = (d.default_settings || []).map((s) => `
+        <div class="item-card">
+          <div class="item-top">
+            ${badge(s.points > 0 ? "WARN" : (s.unsettled ? "OTHER" : "PASS"))}
+            <span>${esc(s.name)}</span>
+            <code class="chip">${esc(s.shown)}</code>
+            ${s.points > 0 ? `<span class="cost">−${esc(s.points)} fidelity</span>` : ""}
+            ${s.unsettled ? '<span class="chip">Unsettled</span>' : (!s.judged ? '<span class="chip">Unscored</span>' : "")}
+          </div>
+          ${s.location ? `<div class="item-loc">${esc(s.location)}</div>` : ""}
+          ${s.effect || s.why ? `<div class="item-detail">${[s.effect, s.why].filter(Boolean).map((t) => inlineMd(t, { prose: false })).join(" — ")}</div>` : ""}
+          ${(s.quotes || []).length ? `<pre class="quote-box">${esc(s.quotes.join("\n"))}</pre>` : ""}
+        </div>`).join("");
+      const caps = (d.security_capabilities || []).map((c) => `
+        <div class="item-card">
+          <div class="item-top">${badge("WARN")}<span>${esc(c.name)}</span></div>
+          <div class="item-detail">${inlineMd(c.detail, { prose: false })}</div>
+        </div>`).join("");
+      const points = takeaways(d, findings);
+      const jsonUrl = "/api/builds/detail?key=" + encodeURIComponent(d.repo_key || "");
+      return `
+        <div class="hero">
+          <div>
+            <h1>${extLink(d.url, esc(d.display_repo || d.repo_key))}</h1>
+            <div class="hero-meta">
+              ${badge(d.verdict)}
+              <span class="chip">State: ${esc(stateName(d.status))}</span>
+              ${d.host ? `<span class="chip">${esc(d.host)}</span>` : ""}
+              ${d.is_mod ? '<span class="chip">Mod</span>' : ""}
+            </div>
+          </div>
+          <div class="hero-actions">
+            <button class="btn" id="copyBtn" type="button">Copy link</button>
+            <a class="btn" href="${esc(jsonUrl)}">Full JSON</a>
+            <span class="sr" id="copyStatus" role="status"></span>
+          </div>
+        </div>
+
+        <section class="scores" aria-label="Scores">
+          ${scoreCard("Hardware Fidelity", d.fidelity, fidTone(d.fidelity), "/100",
+            has(d.fidelity) ? "Higher is closer to native console defaults" : d.is_mod ? "Mods are not scored for fidelity" : d.fidelity_unverified || "No score recorded")}
+          ${scoreCard("DMCA Risk", d.dmca_risk, riskTone(d.dmca_risk), "/100",
+            !has(d.dmca_risk) ? "No score recorded" : d.dmca_risk === 0 ? "Clean-room (0 risk)" : "Lower is safer — 100 = active takedown trigger", true)}
+          ${scoreCard("Novel Code", d.novel_pct, "t-NOVEL", "%",
+            has(d.novel_pct) ? "Line-verified against public reference anchors" : "No score recorded")}
+        </section>
+
+        ${points ? `<section class="takeaway"><h2>Plain-English Takeaway</h2><ul>${points}</ul></section>` : ""}
+
+        <div class="grid-2">
+          ${panel("Build Metadata", `<dl class="facts">${facts.map(([k, v, mono]) => `<dt>${esc(k)}</dt><dd${mono ? ' class="num"' : ""}>${esc(v)}</dd>`).join("")}</dl>`)}
+          ${panel("Overlap & Lineage", (lineage ? `<ul class="lineage">${lineage}</ul>` : "")
+            + (overlap || '<p class="muted">No shared-codebase overlap recorded.</p>'))}
+        </div>
+
+        ${d.deep_summary ? panel("Deep Analysis Summary", mdToHtml(d.deep_summary)) : ""}
+        ${d.notes ? panel("Ledger Notes", mdToHtml(d.notes)) : ""}
+        ${d.remediation ? panel("Remediation", mdToHtml(d.remediation)) : ""}
+        ${panel("Launch Default Settings", settings, (d.default_settings || []).length)}
+        ${panel("Security Capabilities", caps, (d.security_capabilities || []).length)}
+        ${panel("Full Findings", `
+          ${findings.length > 8 ? `<div class="filter">
+            <input id="fSearch" type="search" aria-label="Filter findings" placeholder="Filter by file path, rule or detail" autocomplete="off" spellcheck="false" />
+            <p id="fCount" role="status"></p></div>` : ""}
+          <div id="findingsMount"></div>`, findings.length)}`;
+    }
+
+    const findingCard = (f) => `
+      <div class="item-card" tabindex="-1">
+        <div class="item-top">
+          ${badge(f.severity)}
+          <span>${esc(f.category)}</span>
+          ${f.points ? `<span class="cost">−${esc(f.points)} fidelity</span>` : ""}
+          ${f.max_risk ? '<span class="cost">DMCA trigger (100)</span>' : ""}
+        </div>
+        ${f.location ? `<div class="item-loc">${esc(f.location)}</div>` : ""}
+        ${f.detail ? `<div class="item-detail">${inlineMd(f.detail, { prose: false })}</div>` : ""}
+      </div>`;
+
+    function mountFindings(all) {
+      const mount = $("findingsMount");
+      const search = $("fSearch");
+      let groups = [];
+
+      // Cards enter the page only when their group is open, one page at a time.
+      function fill(box) {
+        const { list } = groups[box.dataset.group];
+        const holder = box.querySelector(".cat-list");
+        const from = holder.querySelectorAll(".item-card").length;
+        holder.querySelector(".more")?.remove();
+        holder.insertAdjacentHTML("beforeend", list.slice(from, from + PAGE_SIZE).map(findingCard).join(""));
+        const left = list.length - from - PAGE_SIZE;
+        if (left > 0) holder.insertAdjacentHTML("beforeend", `<button class="btn more" type="button">Show ${Math.min(left, PAGE_SIZE)} more (${left} left)</button>`);
+        return holder.querySelectorAll(".item-card")[from];
+      }
+
+      function draw() {
+        const term = search ? search.value.trim().toLowerCase() : "";
+        const shown = term
+          ? all.filter((f) => [f.category, f.severity, f.location, f.detail].join(" ").toLowerCase().includes(term)) : all;
+        const byLabel = new Map();
+        for (const f of shown) {
+          const label = Object.hasOwn(CATEGORIES, f.category) ? CATEGORIES[f.category] : f.category || "General";
+          if (!byLabel.has(label)) byLabel.set(label, []);
+          byLabel.get(label).push(f);
+        }
+        groups = Array.from(byLabel, ([label, list]) => ({ label, list }));
+        if (search) $("fCount").textContent = term ? `${shown.length} of ${plural(all.length, "finding")}` : "";
+        mount.innerHTML = groups.map(({ label, list }, n) => {
+          const tally = (sev) => list.filter((f) => f.severity === sev).length;
+          const parts = [plural(list.length, "item"), tally("FAIL") && plural(tally("FAIL"), "fail"), tally("WARN") && plural(tally("WARN"), "warn")];
+          return `<details class="cat-group" data-group="${n}"${term || list.length <= 20 ? " open" : ""}>
+            <summary>${esc(label)}<span class="num">${esc(parts.filter(Boolean).join(" · "))}</span></summary><div class="cat-list"></div></details>`;
+        }).join("") || `<p class="muted">${all.length ? "No findings match your filter." : "No findings recorded for this build."}</p>`;
+        mount.querySelectorAll("details[open]").forEach(fill);
+      }
+
+      // "toggle" does not bubble, so it is caught on the way down.
+      mount.addEventListener("toggle", (ev) => {
+        if (ev.target.open && !ev.target.querySelector(".item-card")) fill(ev.target);
+      }, true);
+      mount.addEventListener("click", (ev) => {
+        // The pressed button is gone afterwards, so keyboard focus moves to the first new card.
+        if (ev.target.closest(".more")) fill(ev.target.closest("details"))?.focus();
+      });
+      search?.addEventListener("input", debounce(draw, 120));
+      draw();
+    }
+
+    async function copyLink() {
+      let text = "Copied";
+      // The clipboard is missing on plain http and may be refused; say so instead of doing nothing.
+      try { await navigator.clipboard.writeText(location.origin + location.pathname); } catch { text = "Copy failed"; }
+      $("copyBtn").textContent = text;
+      $("copyStatus").textContent = text;
+      setTimeout(() => { $("copyBtn").textContent = "Copy link"; $("copyStatus").textContent = ""; }, 1600);
+    }
+
+    try {
+      const d = JSON.parse($("reportData").textContent);
+      const rank = (f) => f.severity === "FAIL" ? 0 : f.severity === "WARN" ? 1 : 2;
+      const findings = (d.findings || []).slice().sort((a, b) => rank(a) - rank(b));
+      $("app").innerHTML = reportHtml(d, findings);
+      mountFindings(findings);
+      $("copyBtn").addEventListener("click", copyLink);
+    } catch (err) {
+      console.error(err);
+      $("app").innerHTML = '<div role="alert"><h1>This report could not be displayed</h1><p>Reload the page, or go back to all validated builds.</p></div>';
+    }
+  </script>
+</body>
+</html>
+""")
+
+
+_NOT_FOUND_HTML = _compose(r"""<!doctype html>
+<html lang="en">
+<head>
+  <!--HEAD_SHARED-->
+  <title>AXION Validator — __HEADING__</title>
+  <meta name="robots" content="noindex" />
+  <style>
+    /*CSS_SHARED*/
+
+    main { max-width: 640px; margin: 0 auto; padding: 18vh 24px 56px; }
+    h1 { margin: 24px 0 8px; font: 800 clamp(2rem, 1.5rem + 2vw, 2.75rem)/1.05 var(--display); letter-spacing: 0.03em; }
+    p { margin: 0 0 14px; color: var(--muted); }
+    .subject { font-family: var(--mono); font-size: 0.875rem; color: var(--ink); overflow-wrap: anywhere; }
+    .btn { margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <main>
+    <!--MARK_SVG-->
+    <h1>__HEADING__</h1>
+    <p class="subject">__SUBJECT__</p>
+    <p>__MESSAGE__</p>
+    <a class="btn" href="/">← All Validated Builds</a>
+  </main>
+</body>
+</html>
+""")
+
+
+_INDEX_CSP = _csp_for(_INDEX_HTML)
+_REPORT_CSP = _csp_for(_REPORT_HTML)
+_NOT_FOUND_CSP = _csp_for(_NOT_FOUND_HTML)
