@@ -148,10 +148,78 @@ class MemoryStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_repo_relocations_to ON repo_relocations (to_repo_key)"
         )
+        # Durable queue of in-flight `!validate` placeholder messages so a container restart
+        # automatically resumes and replaces them instead of leaving stranded "Checking..." text.
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_validations (
+                message_id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                guild_id TEXT NOT NULL DEFAULT '',
+                repo_spec TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT '',
+                dev_mode INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
         self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
+
+    # --- Durable In-Flight Validation Recovery ---
+
+    def add_pending_validation(
+        self,
+        *,
+        message_id: str,
+        channel_id: str,
+        guild_id: str,
+        repo_spec: str,
+        mode: str = "",
+        dev_mode: bool = False,
+    ) -> None:
+        """Record an in-flight `!validate` placeholder so restarts can finish replacing it."""
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO pending_validations
+                (message_id, channel_id, guild_id, repo_spec, mode, dev_mode, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (message_id, channel_id, guild_id or "", repo_spec, mode or "", int(bool(dev_mode)), int(time.time())),
+        )
+        self._conn.commit()
+
+    def remove_pending_validation(self, message_id: str) -> None:
+        """Clear a completed or abandoned pending validation row."""
+        self._conn.execute("DELETE FROM pending_validations WHERE message_id = ?", (message_id,))
+        self._conn.commit()
+
+    def list_pending_validations(self, *, max_age_secs: int = 3600) -> list[dict[str, Any]]:
+        """Return recent pending validations (pruning stale entries older than `max_age_secs`)."""
+        cutoff = int(time.time()) - max_age_secs
+        self._conn.execute("DELETE FROM pending_validations WHERE created_at < ?", (cutoff,))
+        self._conn.commit()
+        rows = self._conn.execute(
+            """
+            SELECT message_id, channel_id, guild_id, repo_spec, mode, dev_mode, created_at
+            FROM pending_validations
+            ORDER BY created_at ASC
+            """
+        ).fetchall()
+        return [
+            {
+                "message_id": str(r[0]),
+                "channel_id": str(r[1]),
+                "guild_id": str(r[2]),
+                "repo_spec": str(r[3]),
+                "mode": str(r[4]),
+                "dev_mode": bool(r[5]),
+                "created_at": int(r[6]),
+            }
+            for r in rows
+        ]
 
     # --- Conversation Continuity ---
 

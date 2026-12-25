@@ -681,65 +681,30 @@ class AxionBot:
                     f"Checking `{val_repo}`. This can take several minutes; the result will replace this message.",
                     reply_to_message_id=message_id,
                 )
-                report = await self.validator.validate(
-                    val_repo,
-                    channel_id=channel_id,
-                    deep=True,
-                    deepseek=self.deepseek,
-                    extra_anchors=self.memory.list_anchors(),
-                    mode=val_mode,
-                    allow_mod_scans=(is_dm or guild_id not in self.cfg.mod_scans_disabled_guild_ids),
-                    dev_mode=is_dev,
-                )
-                # Surface cross-repo relocation lineage (e.g. DMCA takedown -> new host) on cards.
-                repo_key, display_repo, norm_host, norm_url = canonical_key_from_parts(report.host, report.repo, report.url)
-                preds, succs = self.memory.get_repo_lineage(repo_key)
-                if report.error:
-                    existing_entry = self.memory.get_ledger_entry(repo_key)
-                    if existing_entry and existing_entry.status == "active" and "not found" in report.error.lower():
-                        self.memory.set_ledger_status(
-                            repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
-                            status="unreachable",
-                        )
-                    if succs:
-                        rel_lines = ", ".join(
-                            f"`{e.to_repo_key}` ({e.reason})" for e, _ in succs[:3]
-                        )
-                        report.error = f"{report.error}\n\n**Relocated →** {rel_lines}"
-                # Shown as it is, also for our own repositories: editing a result would defeat its purpose.
-                # When the public web dashboard URL is configured (default https://builds.dumawtf.com),
-                # send only a brief overview card with a direct link to the exact full audit report page
-                # instead of spawning a multi-message thread in chat.
-                from bot.web_dashboard import build_report_url
-
-                public_base = os.environ.get("WEB_DASHBOARD_PUBLIC_URL", "https://builds.dumawtf.com").strip()
-                report_url = build_report_url(public_base, repo_key) if (public_base and not report.error) else ""
-                details = [] if report_url else (format_validation_details(report) if not report.error else [])
-                threaded = False
-                if waiting and not is_dm and not report.error and not report_url:
-                    thread = await self.fluxer.start_thread(channel_id, str(waiting["id"]), f"Full report: {report.repo}")
-                    if thread:
-                        threaded = True
-                        for part in details:
-                            threaded = bool(await self.fluxer.send_message(thread, "", embeds=[part])) and threaded
-                if report_url:
-                    card = format_validation_short(report, threaded=False, report_url=report_url)
-                else:
-                    card = format_validation_short(report) if threaded else format_validation_embed(report)
-                if not report.error and (preds or succs) and isinstance(card.get("fields"), list):
-                    lineage_parts: list[str] = []
-                    if preds:
-                        lineage_parts.append("Prior: " + ", ".join(f"`{e.from_repo_key}` ({e.reason})" for e, _ in preds[:3]))
-                    if succs:
-                        lineage_parts.append("Moved → " + ", ".join(f"`{e.to_repo_key}` ({e.reason})" for e, _ in succs[:3]))
-                    card["fields"].append({"name": "Cross-Repo Lineage", "value": "\n".join(lineage_parts)[:1024], "inline": False})
-                below = []
-                if not report_url and not fits_one_card(card):
-                    card, below = format_validation_short(report, threaded=False), details
-                if not (waiting and await self.fluxer.replace_with_card(channel_id, str(waiting["id"]), card)):
-                    await self.fluxer.send_message(channel_id, "", embeds=[card], reply_to_message_id=message_id)
-                for part in below:
-                    await self.fluxer.send_message(channel_id, "", embeds=[part])
+                waiting_id = str(waiting["id"]) if waiting and waiting.get("id") else ""
+                if waiting_id:
+                    self.memory.add_pending_validation(
+                        message_id=waiting_id,
+                        channel_id=channel_id,
+                        guild_id=guild_id,
+                        repo_spec=val_repo,
+                        mode=val_mode or "",
+                        dev_mode=is_dev,
+                    )
+                try:
+                    await self._complete_validation(
+                        channel_id=channel_id,
+                        guild_id=guild_id,
+                        is_dm=is_dm,
+                        val_repo=val_repo,
+                        val_mode=val_mode,
+                        is_dev=is_dev,
+                        waiting_id=waiting_id,
+                        reply_to_message_id=message_id,
+                    )
+                finally:
+                    if waiting_id:
+                        self.memory.remove_pending_validation(waiting_id)
                 return
 
         if is_external_guild:
@@ -1065,6 +1030,114 @@ class AxionBot:
         if ctx.pending and sent:
             self._pending[(channel_id, author_id)] = Pending(ctx.pending, int(sent["id"]), tier, time.time() + CONFIRM_SECS, ctx.read_outside_text)
 
+    async def _complete_validation(
+        self,
+        *,
+        channel_id: str,
+        guild_id: str,
+        is_dm: bool,
+        val_repo: str,
+        val_mode: str | None,
+        is_dev: bool,
+        waiting_id: str,
+        reply_to_message_id: str | None = None,
+    ) -> None:
+        """Run repository validation and replace the placeholder message with the result card."""
+        report = await self.validator.validate(
+            val_repo,
+            channel_id=channel_id,
+            deep=True,
+            deepseek=self.deepseek,
+            extra_anchors=self.memory.list_anchors(),
+            mode=val_mode or None,
+            allow_mod_scans=(is_dm or guild_id not in self.cfg.mod_scans_disabled_guild_ids),
+            dev_mode=is_dev,
+        )
+        # Surface cross-repo relocation lineage (e.g. DMCA takedown -> new host) on cards.
+        repo_key, display_repo, norm_host, norm_url = canonical_key_from_parts(report.host, report.repo, report.url)
+        preds, succs = self.memory.get_repo_lineage(repo_key)
+        if report.error:
+            existing_entry = self.memory.get_ledger_entry(repo_key)
+            if existing_entry and existing_entry.status == "active" and "not found" in report.error.lower():
+                self.memory.set_ledger_status(
+                    repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
+                    status="unreachable",
+                )
+            if succs:
+                rel_lines = ", ".join(
+                    f"`{e.to_repo_key}` ({e.reason})" for e, _ in succs[:3]
+                )
+                report.error = f"{report.error}\n\n**Relocated →** {rel_lines}"
+        # Shown as it is, also for our own repositories: editing a result would defeat its purpose.
+        # When the public web dashboard URL is configured (default https://builds.dumawtf.com),
+        # send only a brief overview card with a direct link to the exact full audit report page
+        # instead of spawning a multi-message thread in chat.
+        from bot.web_dashboard import build_report_url
+
+        public_base = os.environ.get("WEB_DASHBOARD_PUBLIC_URL", "https://builds.dumawtf.com").strip()
+        report_url = build_report_url(public_base, repo_key) if (public_base and not report.error) else ""
+        details = [] if report_url else (format_validation_details(report) if not report.error else [])
+        threaded = False
+        if waiting_id and not is_dm and not report.error and not report_url:
+            thread = await self.fluxer.start_thread(channel_id, waiting_id, f"Full report: {report.repo}")
+            if thread:
+                threaded = True
+                for part in details:
+                    threaded = bool(await self.fluxer.send_message(thread, "", embeds=[part])) and threaded
+        if report_url:
+            card = format_validation_short(report, threaded=False, report_url=report_url)
+        else:
+            card = format_validation_short(report) if threaded else format_validation_embed(report)
+        if not report.error and (preds or succs) and isinstance(card.get("fields"), list):
+            lineage_parts: list[str] = []
+            if preds:
+                lineage_parts.append("Prior: " + ", ".join(f"`{e.from_repo_key}` ({e.reason})" for e, _ in preds[:3]))
+            if succs:
+                lineage_parts.append("Moved → " + ", ".join(f"`{e.to_repo_key}` ({e.reason})" for e, _ in succs[:3]))
+            card["fields"].append({"name": "Cross-Repo Lineage", "value": "\n".join(lineage_parts)[:1024], "inline": False})
+        below = []
+        if not report_url and not fits_one_card(card):
+            card, below = format_validation_short(report, threaded=False), details
+        if not (waiting_id and await self.fluxer.replace_with_card(channel_id, waiting_id, card)):
+            await self.fluxer.send_message(channel_id, "", embeds=[card], reply_to_message_id=reply_to_message_id)
+        for part in below:
+            await self.fluxer.send_message(channel_id, "", embeds=[part])
+
+    async def resume_pending_validations(self) -> None:
+        """Resume any `!validate` placeholders interrupted by a container restart."""
+        # Optional one-shot recovery via `RESUME_VALIDATION_ONCE=guild_id:channel_id:message_id:repo_spec`
+        once = os.environ.get("RESUME_VALIDATION_ONCE", "").strip()
+        if once:
+            parts = once.split(":", 3)
+            if len(parts) == 4:
+                g_id, c_id, m_id, spec = parts
+                done_key = f"resumed_once:{m_id}"
+                if not self.memory.get_memory("system", done_key):
+                    self.memory.add_pending_validation(
+                        message_id=m_id, channel_id=c_id, guild_id=g_id, repo_spec=spec
+                    )
+                    self.memory.set_memory("system", done_key, "1", "system")
+
+        pending = self.memory.list_pending_validations()
+        if not pending:
+            return
+        logger.info("Resuming %d interrupted validation(s) from prior run", len(pending))
+        for item in pending:
+            try:
+                await self._complete_validation(
+                    channel_id=item["channel_id"],
+                    guild_id=item["guild_id"],
+                    is_dm=not bool(item["guild_id"]),
+                    val_repo=item["repo_spec"],
+                    val_mode=item["mode"] or None,
+                    is_dev=item["dev_mode"],
+                    waiting_id=item["message_id"],
+                )
+            except Exception:
+                logger.exception("Failed to resume validation for %s (msg=%s)", item["repo_spec"], item["message_id"])
+            finally:
+                self.memory.remove_pending_validation(item["message_id"])
+
 
 async def _amain() -> None:
     cfg = Config.from_env()
@@ -1095,9 +1168,11 @@ async def _amain() -> None:
     if os.environ.get("WEB_DASHBOARD_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
         web_server = await start_web_dashboard(bot.memory)
 
+    resume_task = asyncio.create_task(bot.resume_pending_validations())
     gw_task = asyncio.create_task(bot.fluxer.run_gateway(bot.handle_event))
     stop_task = asyncio.create_task(stop_event.wait())
     done, pending = await asyncio.wait({gw_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+    resume_task.cancel()
     for task in pending:
         task.cancel()
     if web_server is not None:
