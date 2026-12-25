@@ -1105,38 +1105,40 @@ class AxionBot:
 
     async def resume_pending_validations(self) -> None:
         """Resume any `!validate` placeholders interrupted by a container restart."""
-        # Optional one-shot recovery via `RESUME_VALIDATION_ONCE=guild_id:channel_id:message_id:repo_spec`
-        once = os.environ.get("RESUME_VALIDATION_ONCE", "").strip()
-        if once:
-            parts = once.split(":", 3)
-            if len(parts) == 4:
-                g_id, c_id, m_id, spec = parts
-                done_key = f"resumed_once:{m_id}"
-                if not self.memory.get_memory("system", done_key):
-                    self.memory.add_pending_validation(
-                        message_id=m_id, channel_id=c_id, guild_id=g_id, repo_spec=spec
-                    )
-                    self.memory.set_memory("system", done_key, "1", "system")
+        try:
+            # Optional one-shot recovery via `RESUME_VALIDATION_ONCE=guild_id:channel_id:message_id:repo_spec`
+            once = os.environ.get("RESUME_VALIDATION_ONCE", "").strip()
+            if once:
+                parts = once.split(":", 3)
+                if len(parts) == 4:
+                    g_id, c_id, m_id, spec = parts
+                    if self.memory.claim_resumed_once(m_id):
+                        self.memory.add_pending_validation(
+                            message_id=m_id, channel_id=c_id, guild_id=g_id, repo_spec=spec
+                        )
 
-        pending = self.memory.list_pending_validations()
-        if not pending:
-            return
-        logger.info("Resuming %d interrupted validation(s) from prior run", len(pending))
-        for item in pending:
-            try:
-                await self._complete_validation(
-                    channel_id=item["channel_id"],
-                    guild_id=item["guild_id"],
-                    is_dm=not bool(item["guild_id"]),
-                    val_repo=item["repo_spec"],
-                    val_mode=item["mode"] or None,
-                    is_dev=item["dev_mode"],
-                    waiting_id=item["message_id"],
-                )
-            except Exception:
-                logger.exception("Failed to resume validation for %s (msg=%s)", item["repo_spec"], item["message_id"])
-            finally:
-                self.memory.remove_pending_validation(item["message_id"])
+            pending = self.memory.list_pending_validations()
+            if not pending:
+                return
+            logger.info("Resuming %d interrupted validation(s) from prior run", len(pending))
+            for item in pending:
+                try:
+                    await self._complete_validation(
+                        channel_id=item["channel_id"],
+                        guild_id=item["guild_id"],
+                        is_dm=not bool(item["guild_id"]),
+                        val_repo=item["repo_spec"],
+                        val_mode=item["mode"] or None,
+                        is_dev=item["dev_mode"],
+                        waiting_id=item["message_id"],
+                    )
+                    logger.info("Resumed validation complete for %s (msg=%s)", item["repo_spec"], item["message_id"])
+                except Exception:
+                    logger.exception("Failed to resume validation for %s (msg=%s)", item["repo_spec"], item["message_id"])
+                finally:
+                    self.memory.remove_pending_validation(item["message_id"])
+        except Exception:
+            logger.exception("resume_pending_validations failed")
 
 
 async def _amain() -> None:

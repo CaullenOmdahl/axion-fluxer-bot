@@ -191,6 +191,18 @@ class MemoryStore:
         )
         self._conn.commit()
 
+    def claim_resumed_once(self, message_id: str) -> bool:
+        """Atomically record a one-shot recovery marker; returns True only on the first call."""
+        cur = self._conn.execute(
+            """
+            INSERT OR IGNORE INTO memories (scope, key, content, author_id, updated_at)
+            VALUES ('system', ?, '1', 'system', ?)
+            """,
+            (f"resumed_once:{message_id}", int(time.time())),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
     def remove_pending_validation(self, message_id: str) -> None:
         """Clear a completed or abandoned pending validation row."""
         self._conn.execute("DELETE FROM pending_validations WHERE message_id = ?", (message_id,))
