@@ -69,7 +69,7 @@ def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
                 "max_risk": bool(f.max_risk),
                 "points": f.points,
             }
-            for f in report.findings[:100]
+            for f in report.findings
         ]
         overlap = [
             {
@@ -79,8 +79,28 @@ def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
                 "total_files": int(m[3]),
                 "shared_pct": round(float(m[4]), 1),
             }
-            for m in (report.overlap_matches or [])[:10]
+            for m in (report.overlap_matches or [])
             if len(m) >= 5
+        ]
+        default_settings_list = [
+            {
+                "kind": s.kind,
+                "name": s.name,
+                "shown": s.shown,
+                "effect": s.effect,
+                "points": s.points,
+                "location": s.location,
+                "why": s.why,
+                "unsettled": bool(s.unsettled),
+                "judged": bool(s.judged),
+                "quotes": list(s.quotes or []),
+            }
+            for s in (report.default_settings or [])
+        ]
+        security_caps = [
+            {"name": str(c[0]), "detail": str(c[1])}
+            for c in (report.security_capabilities or [])
+            if len(c) >= 2
         ]
         out[norm_key] = {
             "files_scanned": report.files_scanned,
@@ -90,11 +110,15 @@ def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
             "dev_mode": report.dev_mode,
             "fidelity_unverified": report.fidelity_unverified,
             "name_scan_complete": report.name_scan_complete,
+            "settings_attempted": report.settings_attempted,
             "findings_count": len(report.findings),
             "fail_count": sum(1 for f in report.findings if f.severity == "FAIL"),
             "warn_count": sum(1 for f in report.findings if f.severity == "WARN"),
             "findings": findings,
             "overlap_matches": overlap,
+            "default_settings": default_settings_list,
+            "security_capabilities": security_caps,
+            "remediation": report.remediation,
             "deep_summary": report.deep_summary,
             "stored_at": int(stored_at),
             "cached_branch": branch or report.default_branch,
@@ -180,6 +204,12 @@ def build_dashboard_payload(memory: Any, *, include_findings: bool = False) -> d
             if include_findings:
                 item["findings"] = cached["findings"]
                 item["deep_summary"] = cached["deep_summary"]
+                item["default_settings"] = cached["default_settings"]
+                item["settings_attempted"] = cached["settings_attempted"]
+                item["security_capabilities"] = cached["security_capabilities"]
+                item["remediation"] = cached["remediation"]
+                item["name_scan_complete"] = cached["name_scan_complete"]
+                item["dev_mode"] = cached["dev_mode"]
         items.append(item)
 
     return {
@@ -336,411 +366,685 @@ async def start_web_dashboard(
     return server
 
 
+# Must stay free of backslashes: this is a normal string, so Python would rewrite them.
 _INDEX_HTML = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <title>Axion Validator — Validated Builds</title>
+  <meta name="description" content="Public ledger of every repository checked by the Axion Validator: verdict, hardware fidelity, DMCA risk and novel code." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..700&amp;family=Spline+Sans+Mono:wght@400;500;600&amp;display=swap" />
   <style>
+    /* Layout idea: an inspection sheet. One ruled readout band, one bar per build,
+       then a ledger whose score columns share a 0-100 scale so they read vertically.
+       INVARIANT: --pass/--warn/--fail/--novel are checked for colour-blind separation
+       on --sheet in both themes. Re-validate all four before changing any of them. */
     :root {
-      --bg: #0b0d12;
-      --panel: #131720;
-      --panel-hover: #1a202d;
-      --border: #242c3d;
-      --ink: #eef2f8;
-      --muted: #8b96ab;
-      --amber: #f59e0b;
-      --green: #22c55e;
-      --red: #ef4444;
-      --blue: #38bdf8;
-      --purple: #a78bfa;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color-scheme: light;
+      --ground: #e9edf0;
+      --sheet: #f8fafb;
+      --sheet-hover: #eef3f6;
+      --rule: #cfd8de;
+      --rule-strong: #17232c;
+      --track: #dde4e9;
+      --ink: #17232c;
+      --muted: #536570;
+      --accent: #2f52b8;
+      --pass: #0b8f7a;  --pass-ink: #066353;
+      --warn: #b98900;  --warn-ink: #725300;
+      --fail: #c4283c;  --fail-ink: #a81c30;
+      --novel: #3d62c9;
+      --none: #8896a0;
+      --scrim: rgba(15, 25, 33, 0.45);
+      --sans: Archivo, "Helvetica Neue", Arial, sans-serif;
+      --mono: "Spline Sans Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        --ground: #10171c;
+        --sheet: #182027;
+        --sheet-hover: #202a32;
+        --rule: #2d3942;
+        --rule-strong: #93a4af;
+        --track: #2c3841;
+        --ink: #e6edf1;
+        --muted: #9aabb6;
+        --accent: #9db4f5;
+        --pass: #2aa893;  --pass-ink: #5fd0bd;
+        --warn: #c19416;  --warn-ink: #e4bd52;
+        --fail: #e0485f;  --fail-ink: #ff8b9a;
+        --novel: #6f8fe8;
+        --none: #74848f;
+        --scrim: rgba(4, 8, 11, 0.65);
+      }
+    }
+
     * { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; }
+    /* The page behind an open report must not scroll with it. */
+    html:has(dialog[open]) { overflow: hidden; }
     body {
-      margin: 0;
-      background: radial-gradient(circle at 15% 0%, #151c2c 0%, var(--bg) 55%);
-      color: var(--ink);
-      font-family: var(--sans);
-      min-height: 100vh;
+      margin: 0; min-height: 100vh; background: var(--ground); color: var(--ink);
+      font: 400 0.9375rem/1.5 var(--sans);
     }
-    a { color: var(--blue); text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    .wrap { max-width: 1280px; margin: 0 auto; padding: 28px 20px 64px; }
-    header {
-      display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
-      gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 18px; margin-bottom: 22px;
+    a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+    button, input, select { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    h1, h2, h3, p, dl, dd, ul { margin: 0; padding: 0; }
+    .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    .muted { color: var(--muted); }
+    .sr {
+      position: absolute; width: 1px; height: 1px; overflow: hidden;
+      clip-path: inset(50%); white-space: nowrap;
     }
-    .brand { display: flex; align-items: center; gap: 12px; }
-    .dot {
-      width: 12px; height: 12px; border-radius: 50%; background: var(--amber);
-      box-shadow: 0 0 14px rgba(245, 158, 11, 0.7);
+    /* Colour hooks: one class sets both the mark colour and its readable text colour. */
+    .t-PASS { --c: var(--pass); --ci: var(--pass-ink); }
+    .t-WARN { --c: var(--warn); --ci: var(--warn-ink); }
+    .t-FAIL { --c: var(--fail); --ci: var(--fail-ink); }
+    .t-NOVEL { --c: var(--novel); --ci: var(--ink); }
+    .t-OTHER { --c: var(--none); --ci: var(--muted); }
+
+    .wrap { max-width: 1400px; margin: 0 auto; padding: 32px 24px 56px; }
+
+    /* Masthead */
+    header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 20px 32px; }
+    h1 {
+      font-size: clamp(1.75rem, 1.2rem + 2vw, 2.5rem); line-height: 1.05; font-weight: 650;
+      font-stretch: 118%; letter-spacing: -0.025em; text-wrap: balance;
     }
-    h1 { margin: 0; font-size: 1.55rem; letter-spacing: -0.02em; }
-    .sub { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
-    .hdr-actions { display: flex; align-items: center; gap: 10px; font-size: 0.85rem; }
+    .sub { margin-top: 8px; color: var(--muted); max-width: 62ch; }
+    .sub code { font-family: var(--mono); font-size: 0.9em; color: var(--ink); }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    #updatedAt { font-size: 0.8125rem; color: var(--muted); margin-right: 8px; }
+    #updatedAt.bad { color: var(--fail-ink); }
     .btn {
-      background: var(--panel); color: var(--ink); border: 1px solid var(--border);
-      padding: 8px 14px; border-radius: 999px; cursor: pointer; font-size: 0.85rem;
-      font-weight: 500; transition: background 0.15s, border-color 0.15s;
+      display: inline-flex; align-items: center; min-height: 40px; padding: 0 14px;
+      background: var(--sheet); border: 1px solid var(--rule); border-radius: 4px;
+      color: var(--ink); font-size: 0.875rem; font-weight: 550; text-decoration: none; white-space: nowrap;
     }
-    .btn:hover { background: var(--panel-hover); border-color: var(--amber); }
-    .stats {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-      gap: 12px; margin-bottom: 22px;
+    .btn:hover { border-color: var(--rule-strong); }
+    .btn:disabled { color: var(--muted); cursor: progress; }
+
+    /* Readout band */
+    .band { margin-top: 28px; background: var(--sheet); border-top: 2px solid var(--rule-strong); border-bottom: 1px solid var(--rule); }
+    .stats { display: grid; grid-template-columns: 1.3fr repeat(6, 1fr); }
+    .stat { padding: 14px 18px 16px; border-left: 1px solid var(--rule); }
+    .stat:first-child { border-left: 0; }
+    .stat dt { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 0.8125rem; white-space: nowrap; }
+    .key { width: 9px; height: 9px; border-radius: 2px; background: var(--c); }
+    .stat dd { font-size: 1.75rem; line-height: 1.15; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; margin-top: 2px; }
+    .stat dd small { font-size: 0.8125rem; font-weight: 400; color: var(--muted); letter-spacing: 0; }
+
+    /* Fidelity profile: one bar per listed build, same order as the ledger below. */
+    .profile { border-top: 1px solid var(--rule); padding: 12px 18px 14px; }
+    .profile-head { display: flex; justify-content: space-between; gap: 4px 20px; flex-wrap: wrap; font-size: 0.8125rem; min-height: 1.5em; }
+    .readout { color: var(--muted); overflow-wrap: anywhere; }
+    .plot { display: grid; grid-template-columns: auto 1fr; gap: 0 10px; margin-top: 10px; }
+    .axis { display: flex; flex-direction: column; justify-content: space-between; height: 76px; margin: -6px 0; text-align: right; font: 400 0.6875rem/12px var(--mono); color: var(--muted); }
+    .bars {
+      display: flex; align-items: flex-end; gap: 2px; height: 64px; overflow-x: auto; overflow-y: hidden;
+      background: linear-gradient(var(--rule), var(--rule)) 0 0 / 100% 1px no-repeat,
+                  linear-gradient(var(--rule), var(--rule)) 0 50% / 100% 1px no-repeat,
+                  linear-gradient(var(--rule-strong), var(--rule-strong)) 0 100% / 100% 1px no-repeat;
     }
-    .stat {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-      padding: 14px 16px;
-    }
-    .stat-label { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; }
-    .stat-val { font-size: 1.55rem; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
-    .c-green { color: var(--green); }
-    .c-amber { color: var(--amber); }
-    .c-red { color: var(--red); }
-    .c-blue { color: var(--blue); }
-    .controls {
-      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
-      margin-bottom: 16px;
-    }
-    .search {
-      flex: 1 1 260px; background: var(--panel); border: 1px solid var(--border);
-      color: var(--ink); padding: 10px 14px; border-radius: 10px; font-size: 0.9rem;
-      outline: none;
-    }
-    .search:focus { border-color: var(--amber); }
-    select {
-      background: var(--panel); border: 1px solid var(--border); color: var(--ink);
-      padding: 10px 12px; border-radius: 10px; font-size: 0.85rem; outline: none;
-    }
-    .pills { display: flex; flex-wrap: wrap; gap: 6px; }
-    .pill {
-      background: var(--panel); border: 1px solid var(--border); color: var(--muted);
-      padding: 6px 12px; border-radius: 999px; font-size: 0.8rem; cursor: pointer;
-    }
-    .pill.active { background: rgba(245, 158, 11, 0.16); border-color: var(--amber); color: var(--ink); }
-    .table-wrap {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
-      overflow-x: auto;
-    }
-    table { width: 100%; border-collapse: collapse; min-width: 860px; }
+    /* The full-height column is the hit target; the visible bar is its ::after. */
+    .bars > i { flex: 1 1 0; min-width: 4px; height: 100%; display: flex; align-items: flex-end; justify-content: center; cursor: pointer; }
+    .bars > i::after { content: ""; width: 100%; max-width: 24px; height: var(--h); background: var(--c); border-radius: 3px 3px 0 0; }
+    .bars > i.none::after { height: 5px; background: repeating-linear-gradient(90deg, var(--none) 0 2px, transparent 2px 4px); border-radius: 0; }
+    .bars:hover > i:not(:hover)::after { opacity: 0.4; }
+
+    /* Controls */
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 24px 0 12px; }
+    .search, select { height: 40px; background: var(--sheet); border: 1px solid var(--rule); border-radius: 4px; padding: 0 12px; }
+    .search { flex: 1 1 280px; min-width: 0; }
+    .search::placeholder { color: var(--muted); opacity: 1; }
+    .search:hover, select:hover { border-color: var(--rule-strong); }
+    select { font-size: 0.875rem; }
+    .pills { display: flex; border: 1px solid var(--rule); border-radius: 4px; background: var(--sheet); }
+    .pill { display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 13px; border: 0; border-left: 1px solid var(--rule); background: none; font-size: 0.875rem; font-weight: 550; }
+    .pill:first-child { border-left: 0; border-radius: 3px 0 0 3px; }
+    .pill:last-child { border-radius: 0 3px 3px 0; }
+    .pill:hover { background: var(--sheet-hover); }
+    .pill[aria-pressed="true"] { background: var(--ink); color: var(--sheet); }
+    .count { font-size: 0.8125rem; color: var(--muted); margin-bottom: 8px; }
+
+    /* Ledger */
+    table { width: 100%; border-collapse: collapse; background: var(--sheet); border-top: 2px solid var(--rule-strong); }
     th {
-      text-align: left; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.06em;
-      color: var(--muted); padding: 12px 14px; border-bottom: 1px solid var(--border);
-      white-space: nowrap;
+      position: sticky; top: 0; z-index: 2; background: var(--sheet); text-align: left; vertical-align: top;
+      padding: 10px 12px; font-size: 0.8125rem; font-weight: 600; white-space: nowrap;
+      box-shadow: inset 0 -1px var(--rule);
     }
-    td {
-      padding: 12px 14px; border-bottom: 1px solid rgba(36, 44, 61, 0.65);
-      vertical-align: middle; font-size: 0.88rem;
-    }
-    tbody tr { cursor: pointer; transition: background 0.12s; }
-    tbody tr:hover { background: var(--panel-hover); }
-    tbody tr:last-child td { border-bottom: none; }
-    .repo-name { font-weight: 600; color: var(--ink); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .repo-meta { color: var(--muted); font-size: 0.76rem; font-family: var(--mono); margin-top: 3px; }
-    .reloc-note { color: var(--amber); font-size: 0.75rem; margin-top: 4px; font-family: var(--mono); }
+    th small { display: block; font-size: 0.75rem; font-weight: 400; color: var(--muted); }
+    .sort { border: 0; background: none; padding: 0; font-weight: 600; text-align: left; }
+    .sort:hover { text-decoration: underline; text-underline-offset: 3px; }
+    th[aria-sort] .sort::after { content: " ↓"; color: var(--accent); }
+    th[aria-sort="ascending"] .sort::after { content: " ↑"; }
+    td { padding: 11px 12px; border-bottom: 1px solid var(--rule); vertical-align: middle; }
+    tbody tr[data-key] { cursor: pointer; }
+    tbody tr[data-key]:hover, tbody tr.lit { background: var(--sheet-hover); }
+    td.c-repo { width: 30%; }
+    td.c-lic { min-width: 112px; }
+
     .badge {
-      display: inline-block; padding: 3px 9px; border-radius: 999px;
-      font-size: 0.72rem; font-weight: 700; font-family: var(--mono); letter-spacing: 0.04em;
+      display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px 2px 6px; border-radius: 3px;
+      background: color-mix(in srgb, var(--c) 15%, transparent); color: var(--ci);
+      font-size: 0.8125rem; font-weight: 650; line-height: 1.5; white-space: nowrap;
     }
-    .b-PASS { background: rgba(34, 197, 94, 0.15); color: var(--green); border: 1px solid rgba(34, 197, 94, 0.4); }
-    .b-WARN { background: rgba(245, 158, 11, 0.15); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.4); }
-    .b-FAIL { background: rgba(239, 68, 68, 0.15); color: var(--red); border: 1px solid rgba(239, 68, 68, 0.4); }
-    .b-OTHER { background: rgba(139, 150, 171, 0.15); color: var(--muted); border: 1px solid var(--border); }
-    .st-active { color: var(--green); }
-    .st-dmca_removed { color: var(--red); }
-    .st-relocated { color: var(--amber); }
-    .st-archived, .st-private, .st-unreachable { color: var(--muted); }
-    .meter { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 0.82rem; }
-    .bar { width: 58px; height: 6px; border-radius: 999px; background: #1e2636; overflow: hidden; flex-shrink: 0; }
-    .bar > i { display: block; height: 100%; border-radius: 999px; }
-    .host-tag {
-      font-family: var(--mono); font-size: 0.7rem; padding: 2px 6px; border-radius: 6px;
-      background: #1d2433; color: var(--muted); border: 1px solid var(--border);
+    .badge svg { width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .repo { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+    .repo-name { font-weight: 650; color: var(--ink); text-decoration-color: transparent; overflow-wrap: anywhere; }
+    a.repo-name:hover { color: var(--accent); text-decoration-color: currentColor; }
+    .repo-name span { font-weight: 400; color: var(--muted); }
+    .host { font-size: 0.75rem; line-height: 1.5; color: var(--muted); border: 1px solid var(--rule); border-radius: 3px; padding: 0 5px; white-space: nowrap; }
+    .meta { font-size: 0.8125rem; color: var(--muted); margin-top: 1px; overflow-wrap: anywhere; }
+    .meta .num { font-size: 0.75rem; }
+    .meta b { font-weight: 600; }
+    .bad { color: var(--fail-ink); }
+    .iffy { color: var(--warn-ink); }
+    .reloc { display: block; font-size: 0.8125rem; margin-top: 3px; color: var(--warn-ink); overflow-wrap: anywhere; }
+
+    /* Meters. Fidelity and novel code fill from zero because more is better.
+       DMCA risk is a needle on the same scale, so a low value never looks like an empty score. */
+    .meter { display: grid; grid-template-columns: 3.4em minmax(56px, 1fr); align-items: center; gap: 10px; min-width: 126px; }
+    .meter > .num { text-align: right; font-size: 0.875rem; font-weight: 500; }
+    .meter > .na { text-align: left; font-size: 0.8125rem; color: var(--muted); grid-column: 1 / -1; padding-left: 1.2em; }
+    .bar { display: block; position: relative; height: 8px; border-radius: 2px; background: var(--track); }
+    .bar > i { position: absolute; inset: 0 auto 0 0; width: var(--v); background: var(--c); border-radius: 2px; }
+    .bar.needle { height: 2px; border-radius: 0; background: linear-gradient(90deg, var(--c) var(--v), var(--track) var(--v)); }
+    .bar.needle > i { inset: -6px auto auto clamp(0px, calc(var(--v) - 2px), calc(100% - 4px)); width: 4px; height: 14px; border-radius: 1px; }
+    .state { font-size: 0.875rem; white-space: nowrap; }
+    .lic { font-size: 0.8125rem; overflow-wrap: anywhere; }
+    .when { font-size: 0.875rem; white-space: nowrap; }
+    .when small { display: block; font-size: 0.75rem; color: var(--muted); }
+    .open { display: grid; place-items: center; width: 32px; height: 32px; border: 1px solid transparent; border-radius: 4px; background: none; color: var(--muted); font-size: 1.125rem; line-height: 1; }
+    tr:hover .open { border-color: var(--rule-strong); color: var(--ink); }
+    td.empty { padding: 48px 20px; text-align: center; color: var(--muted); }
+    td.empty .btn { margin-top: 12px; }
+    footer { margin-top: 20px; display: grid; gap: 4px; color: var(--muted); font-size: 0.8125rem; max-width: 90ch; }
+
+    /* Report drawer. A native modal dialog supplies Esc, the focus trap and focus return. */
+    dialog {
+      position: fixed; inset: 0 0 0 auto; width: min(680px, 100vw); height: 100dvh; max-width: none; max-height: none;
+      margin: 0; padding: 0; border: 0; border-left: 1px solid var(--rule); background: var(--sheet); color: var(--ink);
+      overflow-y: auto; overscroll-behavior: contain;
     }
-    .empty { padding: 40px 20px; text-align: center; color: var(--muted); }
-    .drawer-backdrop {
-      position: fixed; inset: 0; background: rgba(5, 7, 11, 0.72); display: none;
-      justify-content: flex-end; z-index: 50;
+    dialog::backdrop { background: var(--scrim); }
+    dialog[open] { animation: slide 0.2s cubic-bezier(0.2, 0.7, 0.2, 1); }
+    @keyframes slide { from { transform: translateX(48px); } }
+    .d-head { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 20px 24px 16px; background: var(--sheet); border-bottom: 1px solid var(--rule); }
+    .d-head h2 { font-size: 1.375rem; line-height: 1.2; font-weight: 650; font-stretch: 108%; letter-spacing: -0.015em; margin-bottom: 8px; overflow-wrap: anywhere; }
+    .d-head h2 a { color: inherit; }
+    .d-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+    .d-body { padding: 0 24px 40px; }
+    .d-scores { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; padding: 20px 0; }
+    .d-score p { font-size: 0.8125rem; color: var(--muted); }
+    .d-score strong { display: block; font-size: 1.75rem; line-height: 1.3; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; margin-bottom: 8px; }
+    /* Gives the 2px needle track the same 8px footprint as the bars beside it. */
+    .d-score .bar.needle { border-block: 3px solid transparent; height: 8px; background-clip: padding-box; }
+    .d-score .bar.needle > i { top: -6px; }
+    .d-score small { display: block; margin-top: 8px; font-size: 0.8125rem; color: var(--muted); }
+    .facts { display: grid; grid-template-columns: 9rem 1fr; gap: 6px 16px; padding: 16px 0; border-top: 1px solid var(--rule); font-size: 0.875rem; }
+    .facts dt { color: var(--muted); }
+    .facts dd { overflow-wrap: anywhere; }
+    .facts .num { font-size: 0.8125rem; }
+    .sec { border-top: 1px solid var(--rule); padding: 18px 0; }
+    .sec h3 { font-size: 1rem; font-weight: 650; margin-bottom: 10px; }
+    .sec h3 span { font-weight: 400; color: var(--muted); font-size: 0.875rem; margin-left: 6px; }
+    .prose { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 68ch; }
+    .line { list-style: none; display: grid; gap: 10px; }
+    .line li { display: grid; grid-template-columns: 7.5rem 1fr; gap: 0 12px; font-size: 0.875rem; }
+    .line .num { font-size: 0.8125rem; overflow-wrap: anywhere; }
+    .line small { grid-column: 2; font-size: 0.8125rem; color: var(--muted); overflow-wrap: anywhere; }
+    .over { display: grid; grid-template-columns: 1fr 150px; gap: 2px 16px; align-items: center; padding: 8px 0; font-size: 0.875rem; }
+    .over small { display: block; color: var(--muted); font-size: 0.8125rem; overflow-wrap: anywhere; }
+    .finding { display: grid; grid-template-columns: 76px 1fr; gap: 0 12px; padding: 12px 0; border-top: 1px solid var(--rule); }
+    h3 + .finding { border-top: 0; padding-top: 0; }
+    .f-top { display: flex; flex-wrap: wrap; gap: 2px 12px; font-weight: 600; }
+    .f-cost { font-weight: 500; font-size: 0.875rem; color: var(--fail-ink); }
+    .f-loc { font: 400 0.8125rem/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+    .f-detail { margin-top: 4px; font-size: 0.875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+    /* Below this width eight columns no longer fit, so each row becomes a card with its
+       three meters side by side. Explicit ARIA roles in the markup keep it a table. */
+    @media (max-width: 1080px) {
+      .stats { grid-template-columns: repeat(4, 1fr); }
+      .stat { border-left: 0; padding-bottom: 8px; }
+      table, tbody { display: block; }
+      thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      tbody tr { display: grid; grid-template-columns: repeat(3, 1fr) 32px; gap: 10px 20px; padding: 16px 18px; border-bottom: 1px solid var(--rule); }
+      td, td.c-repo { display: block; padding: 0; border: 0; width: auto; min-width: 0; }
+      .c-repo { order: 1; grid-column: 1 / 4; }
+      .c-open { order: 2; }
+      .c-verdict { order: 3; }
+      .c-state { order: 4; align-self: center; }
+      .c-when { order: 5; grid-column: 3 / 5; align-self: center; }
+      .c-fid { order: 6; } .c-risk { order: 7; } .c-novel { order: 8; grid-column: 3 / 5; }
+      .c-lic { order: 9; grid-column: 1 / -1; }
+      .c-lic::before { content: "License "; color: var(--muted); }
+      .c-fid::before, .c-risk::before, .c-novel::before { content: attr(data-label); display: block; font-size: 0.8125rem; color: var(--muted); }
+      .meter { grid-template-columns: 1fr; gap: 6px; min-width: 0; }
+      .meter > .num, .meter > .na { text-align: left; padding: 0; }
+      .meter > .num { font-size: 1rem; }
+      .bar.needle { margin: 3px 0; }
+      td.empty { grid-column: 1 / -1; padding: 32px 0; }
     }
-    .drawer-backdrop.open { display: flex; }
-    .drawer {
-      width: min(620px, 100vw); height: 100%; background: #0f131b;
-      border-left: 1px solid var(--border); padding: 22px; overflow-y: auto;
+    @media (max-width: 600px) {
+      .wrap { padding: 24px 16px 40px; }
+      #updatedAt { flex-basis: 100%; }
+      .stats { grid-template-columns: repeat(3, 1fr); }
+      .stat { padding: 10px 14px 6px; }
+      .stat:first-child { grid-column: 1 / -1; }
+      .stat dd { font-size: 1.5rem; }
+      .profile { padding-inline: 14px; }
+      .search, .pills { flex: 1 1 100%; }
+      .search, select { font-size: 1rem; } /* 16px stops iOS zooming the page on focus. */
+      .pill { flex: 1; justify-content: center; padding: 0 6px; }
+      select { flex: 1 1 110px; min-width: 0; padding: 0 8px; }
+      #sortBy { flex-basis: 172px; }
+      tbody tr { padding: 14px; column-gap: 14px; }
+      .when small { display: none; }
+      .d-head { padding: 16px; } .d-body { padding: 0 16px 32px; }
+      .d-scores { gap: 14px; }
+      .facts { grid-template-columns: 6.5rem 1fr; }
+      .line li { grid-template-columns: 1fr; } .line small { grid-column: 1; }
+      .over { grid-template-columns: 1fr; }
+      .finding { grid-template-columns: 1fr; gap: 6px; }
     }
-    .drawer-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
-    .section { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
-    .section h3 { margin: 0 0 10px; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
-    .finding {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-      padding: 10px 12px; margin-bottom: 8px; font-size: 0.84rem;
-    }
-    .finding-title { font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .finding-detail { color: var(--muted); margin-top: 4px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
-    footer {
-      margin-top: 26px; color: var(--muted); font-size: 0.8rem;
-      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;
-    }
+    @media (prefers-reduced-motion: reduce) { dialog[open] { animation: none; } }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
       <div>
-        <div class="brand"><span class="dot"></span><h1>Axion Validator — Validated Builds</h1></div>
-        <div class="sub">Live public ledger of every repository audited by the Axion Fluxer Bot (<code>!validate</code>).</div>
+        <h1>Axion Validator</h1>
+        <p class="sub">Every repository checked with <code>!validate</code>, with its latest verdict and scores. Read-only and public.</p>
       </div>
-      <div class="hdr-actions">
-        <span id="updatedAt" class="sub">Loading…</span>
+      <div class="actions">
+        <span id="updatedAt" role="status">Loading…</span>
         <button class="btn" id="refreshBtn" type="button">Refresh</button>
         <a class="btn" href="/api/builds" target="_blank" rel="noopener">JSON API</a>
       </div>
     </header>
 
-    <section class="stats" id="stats"></section>
+    <main>
+      <section class="band" aria-label="Overview">
+        <dl class="stats" id="stats"></dl>
+        <!-- Pointer shortcut only: the ledger below carries the same data for keyboard and screen readers. -->
+        <div class="profile" aria-hidden="true">
+          <div class="profile-head"><span>Fidelity of each listed build</span><span class="readout" id="readout"></span></div>
+          <div class="plot">
+            <div class="axis"><span>100</span><span>50</span><span>0</span></div>
+            <div class="bars" id="bars"></div>
+          </div>
+        </div>
+      </section>
 
-    <section class="controls">
-      <input id="search" class="search" type="search" placeholder="Search repo, host, license, commit SHA, or notes…" />
-      <div class="pills" id="verdictPills">
-        <button class="pill active" data-verdict="ALL">All Verdicts</button>
-        <button class="pill" data-verdict="PASS">PASS</button>
-        <button class="pill" data-verdict="WARN">WARN</button>
-        <button class="pill" data-verdict="FAIL">FAIL</button>
-      </div>
-      <select id="statusFilter" aria-label="Lifecycle filter">
-        <option value="ALL">All States</option>
-        <option value="active">Active</option>
-        <option value="dmca_removed">DMCA Removed</option>
-        <option value="relocated">Relocated</option>
-        <option value="archived">Archived</option>
-        <option value="private">Private</option>
-        <option value="unreachable">Unreachable</option>
-      </select>
-      <select id="sortBy" aria-label="Sort builds">
-        <option value="validated">Sort: Last Validated</option>
-        <option value="fidelity">Sort: Highest Fidelity</option>
-        <option value="dmca">Sort: Lowest DMCA Risk</option>
-        <option value="novel">Sort: Highest Novel Code %</option>
-      </select>
-    </section>
+      <section class="controls" aria-label="Filter and sort">
+        <input id="search" class="search" type="search" aria-label="Search builds" placeholder="Search repo, host, license, commit or notes" autocomplete="off" spellcheck="false" />
+        <div class="pills" id="verdictPills" role="group" aria-label="Verdict">
+          <button class="pill" type="button" data-verdict="ALL" aria-pressed="true">All</button>
+          <button class="pill t-PASS" type="button" data-verdict="PASS" aria-pressed="false"><span class="key"></span>PASS</button>
+          <button class="pill t-WARN" type="button" data-verdict="WARN" aria-pressed="false"><span class="key"></span>WARN</button>
+          <button class="pill t-FAIL" type="button" data-verdict="FAIL" aria-pressed="false"><span class="key"></span>FAIL</button>
+        </div>
+        <select id="statusFilter" aria-label="Lifecycle state">
+          <option value="ALL">All states</option>
+          <option value="active">Active</option>
+          <option value="dmca_removed">DMCA removed</option>
+          <option value="relocated">Relocated</option>
+          <option value="archived">Archived</option>
+          <option value="private">Private</option>
+          <option value="unreachable">Unreachable</option>
+        </select>
+        <select id="sortBy" aria-label="Sort builds">
+          <option value="validated">Sort: last validated</option>
+          <option value="fidelity">Sort: highest fidelity</option>
+          <option value="dmca">Sort: lowest DMCA risk</option>
+          <option value="novel">Sort: most novel code</option>
+        </select>
+      </section>
 
-    <section class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Repository</th>
-            <th>State</th>
-            <th>Verdict</th>
-            <th>Fidelity</th>
-            <th>DMCA Risk</th>
-            <th>Novel Code</th>
-            <th>License</th>
-            <th>Validated</th>
+      <p class="count" id="count" role="status"></p>
+      <table role="table" aria-label="Validated builds">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th role="columnheader" scope="col">Verdict</th>
+            <th role="columnheader" scope="col">Repository</th>
+            <th role="columnheader" scope="col" data-sort="fidelity"><button class="sort" type="button">Fidelity</button><small>higher is better</small></th>
+            <th role="columnheader" scope="col" data-sort="dmca"><button class="sort" type="button">DMCA risk</button><small>lower is better</small></th>
+            <th role="columnheader" scope="col" data-sort="novel"><button class="sort" type="button">Novel code</button><small>share of lines</small></th>
+            <th role="columnheader" scope="col">License</th>
+            <th role="columnheader" scope="col">State</th>
+            <th role="columnheader" scope="col" data-sort="validated"><button class="sort" type="button">Validated</button><small>UTC</small></th>
+            <th role="columnheader" scope="col"><span class="sr">Report</span></th>
           </tr>
         </thead>
-        <tbody id="rows">
-          <tr><td colspan="8" class="empty">Loading validated builds…</td></tr>
-        </tbody>
+        <tbody id="rows" role="rowgroup"><tr><td colspan="9" class="empty">Loading validated builds…</td></tr></tbody>
       </table>
-    </section>
+    </main>
 
     <footer>
-      <span>Scoring: Hardware Fidelity (0–100) · DMCA Risk (0 = clean-room, 100 = violation) · Line-Verified Novel Code %</span>
-      <span>Click any row for full findings &amp; relocation lineage</span>
+      <p>Hardware fidelity runs from 0 to 100. DMCA risk runs from 0 (clean-room) to 100 (violation). Novel code is the line-verified share that is original to the repository.</p>
+      <p>Select a row for its findings, codebase overlap and relocation lineage.</p>
     </footer>
   </div>
 
-  <div class="drawer-backdrop" id="drawerBackdrop">
-    <aside class="drawer" id="drawerContent"></aside>
-  </div>
+  <dialog id="drawer" aria-labelledby="drawerTitle"><div id="drawerContent"></div></dialog>
 
   <script>
+    // This page lives in a normal (non-raw) Python string, so it must contain no backslashes.
+    // INVARIANT: repository names, notes and findings are untrusted. Every dynamic value that
+    // reaches innerHTML goes through esc(), and every href goes through safeUrl() as well.
+    const $ = (id) => document.getElementById(id);
     let allEntries = [];
     let activeVerdict = "ALL";
+    let detailRequest = 0; // Drops a slow response when another report was opened meanwhile.
 
     const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
     }[c]));
+    // Escaping alone does not stop a javascript: link, so only http(s) URLs become links.
+    const safeUrl = (u) => /^https?:[/][/]/i.test(u || "") ? u : "";
 
-    const fmtDate = (ts) => {
-      if (!ts) return "—";
-      const d = new Date(ts * 1000);
-      return d.toISOString().replace("T", " ").slice(0, 16) + " UTC";
+    const VERDICTS = ["PASS", "WARN", "FAIL"];
+    const STATES = {
+      active: "Active", dmca_removed: "DMCA removed", relocated: "Relocated",
+      archived: "Archived", private: "Private", unreachable: "Unreachable"
+    };
+    const has = (v) => v !== null && v !== undefined;
+    const tone = (v) => "t-" + (VERDICTS.includes(v) ? v : "OTHER");
+    const fidTone = (v) => !has(v) ? "t-OTHER" : v >= 85 ? "t-PASS" : v >= 60 ? "t-WARN" : "t-FAIL";
+    const riskTone = (v) => !has(v) ? "t-OTHER" : v === 0 ? "t-PASS" : v < 35 ? "t-WARN" : "t-FAIL";
+    const stateName = (s) => STATES[s] || s || "Unknown";
+    const stateTone = (s) => s === "dmca_removed" ? "bad" : s === "relocated" ? "iffy" : s === "active" ? "" : "muted";
+    const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+
+    const fmtDate = (ts) => ts ? new Date(ts * 1000).toISOString().replace("T", " ").slice(0, 16) : "";
+    const ago = (ts) => {
+      const m = Math.max(0, Math.floor((Date.now() / 1000 - ts) / 60));
+      return m < 1 ? "just now" : m < 60 ? m + " min ago" : m < 1440 ? Math.floor(m / 60) + " h ago" : plural(Math.floor(m / 1440), "day") + " ago";
     };
 
-    const meter = (val, max, color, suffix = "") => {
-      if (val === null || val === undefined) return '<span style="color:var(--muted)">N/A</span>';
-      const pct = Math.max(0, Math.min(100, (val / max) * 100));
-      return `<div class="meter"><span class="bar"><i style="width:${pct}%;background:${color}"></i></span><span>${esc(val)}${suffix}</span></div>`;
+    // Each verdict has its own shape, so it never depends on colour alone.
+    const ICONS = { PASS: "M2 6.5 5 9.5 10 3", WARN: "M6 2v5M6 10v.01", FAIL: "M3 3l6 6M9 3l-6 6", OTHER: "M3 6h6" };
+    const badge = (v) => `<span class="badge ${tone(v)}"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="${ICONS[v] || ICONS.OTHER}"/></svg>${esc(v === "UNVALIDATED" ? "None" : v)}</span>`;
+
+    const bar = (val, cls, needle) => {
+      const pct = Math.max(0, Math.min(100, Number(val) || 0));
+      return `<span class="bar ${cls}${needle ? " needle" : ""}" style="--v:${pct}%"><i></i></span>`;
+    };
+    const meter = (val, cls, opts = {}) => has(val)
+      ? `<div class="meter"><span class="num">${esc(val)}${opts.suffix || ""}</span>${bar(val, cls, opts.needle)}</div>`
+      : `<div class="meter"><span class="na" title="${esc(opts.why || "")}">N/A</span></div>`;
+    const whyUnscored = (e) => e.is_mod ? "Mods are not scored for fidelity" : (e.fidelity_unverified || "No score recorded");
+
+    const repoName = (e, cls) => {
+      const name = String(e.display_repo || e.repo_key || "");
+      const cut = name.lastIndexOf("/") + 1;
+      const inner = `<span>${esc(name.slice(0, cut))}</span>${esc(name.slice(cut))}`;
+      const url = safeUrl(e.url);
+      return url ? `<a class="${cls}" href="${esc(url)}" target="_blank" rel="noopener">${inner}</a>` : `<span class="${cls}">${inner}</span>`;
     };
 
-    function renderStats(stats) {
-      const el = document.getElementById("stats");
-      const dmcaRemoved = (stats.by_status && stats.by_status.dmca_removed) || 0;
-      const cards = [
-        ["Validated Builds", stats.total, ""],
-        ["PASS", stats.pass, "c-green"],
-        ["WARN", stats.warn, "c-amber"],
-        ["FAIL", stats.fail, "c-red"],
-        ["Clean-Room (0 DMCA)", stats.clean_room, "c-blue"],
-        ["Avg Fidelity", stats.avg_fidelity !== null ? stats.avg_fidelity : "N/A", ""],
-        ["DMCA Removed", dmcaRemoved, dmcaRemoved ? "c-red" : ""],
+    function renderStats(s) {
+      const removed = (s.by_status && s.by_status.dmca_removed) || 0;
+      const key = (v) => `<span class="key ${tone(v)}"></span>`;
+      const cells = [
+        ["Validated builds", esc(s.total ?? 0) + (s.other ? ` <small>${esc(s.other)} without a verdict</small>` : "")],
+        [key("PASS") + "PASS", esc(s.pass ?? 0)],
+        [key("WARN") + "WARN", esc(s.warn ?? 0)],
+        [key("FAIL") + "FAIL", esc(s.fail ?? 0)],
+        ["Clean-room", esc(s.clean_room ?? 0) + " <small>risk 0</small>"],
+        ["Average fidelity", has(s.avg_fidelity) ? esc(s.avg_fidelity) : "N/A"],
+        ["DMCA removed", removed ? `<span class="bad">${esc(removed)}</span>` : "0"]
       ];
-      el.innerHTML = cards.map(([label, val, cls]) =>
-        `<div class="stat"><div class="stat-label">${esc(label)}</div><div class="stat-val ${cls}">${esc(val)}</div></div>`
-      ).join("");
+      $("stats").innerHTML = cells.map(([label, val]) => `<div class="stat"><dt>${label}</dt><dd>${val}</dd></div>`).join("");
     }
 
-    function renderRows() {
-      const q = document.getElementById("search").value.trim().toLowerCase();
-      const statusF = document.getElementById("statusFilter").value;
-      const sortBy = document.getElementById("sortBy").value;
+    const SORTS = {
+      fidelity: (a, b) => (b.fidelity ?? -1) - (a.fidelity ?? -1),
+      dmca: (a, b) => (a.dmca_risk ?? 999) - (b.dmca_risk ?? 999),
+      novel: (a, b) => (b.novel_pct ?? -1) - (a.novel_pct ?? -1),
+      validated: (a, b) => (b.last_validated_at || b.updated_at || 0) - (a.last_validated_at || a.updated_at || 0)
+    };
 
-      let list = allEntries.filter((e) => {
+    function rowHtml(e) {
+      const reloc = (e.relocations_out || []).map((r) => `<span class="reloc">Moved to ${esc(r.to_repo_key)} (${esc(r.reason)})</span>`)
+        .concat((e.relocations_in || []).map((r) => `<span class="reloc">Moved from ${esc(r.from_repo_key)} (${esc(r.reason)})</span>`)).join("");
+      const issues = [
+        e.fail_count ? `<b class="bad">${esc(e.fail_count)} fail</b>` : "",
+        e.warn_count ? `<b class="iffy">${esc(e.warn_count)} warn</b>` : ""
+      ].filter(Boolean).join(", ");
+      const when = e.last_validated_at
+        ? `${esc(fmtDate(e.last_validated_at))}<small>${esc(ago(e.last_validated_at))}</small>` : '<span class="muted">Never</span>';
+      return `
+        <tr role="row" data-key="${esc(e.repo_key)}">
+          <td role="cell" class="c-verdict">${badge(e.verdict)}</td>
+          <td role="cell" class="c-repo">
+            <div class="repo">${repoName(e, "repo-name")}<span class="host">${esc(e.host)}</span></div>
+            <div class="meta"><span class="num">${esc(e.branch || "default")} @ ${esc((e.head_sha || "").slice(0, 10) || "no commit")}</span> · ${esc(plural(e.validation_count || 0, "run"))}${issues ? " · " + issues : ""}</div>
+            ${reloc}
+          </td>
+          <td role="cell" class="c-fid" data-label="Fidelity">${meter(e.fidelity, fidTone(e.fidelity), { why: whyUnscored(e) })}</td>
+          <td role="cell" class="c-risk" data-label="DMCA risk">${meter(e.dmca_risk, riskTone(e.dmca_risk), { needle: true })}</td>
+          <td role="cell" class="c-novel" data-label="Novel code">${meter(e.novel_pct, "t-NOVEL", { suffix: "%" })}</td>
+          <td role="cell" class="c-lic lic${!e.license || e.license === "NONE" ? " muted" : ""}">${esc(!e.license || e.license === "NONE" ? "None" : e.license)}</td>
+          <td role="cell" class="c-state state ${stateTone(e.status)}">${esc(stateName(e.status))}</td>
+          <td role="cell" class="c-when when">${when}</td>
+          <td role="cell" class="c-open"><button class="open" type="button" aria-haspopup="dialog" aria-label="Open report for ${esc(e.display_repo)}">›</button></td>
+        </tr>`;
+    }
+
+    function render() {
+      const q = $("search").value.trim().toLowerCase();
+      const state = $("statusFilter").value;
+      const sortBy = $("sortBy").value;
+      const list = allEntries.filter((e) => {
         if (activeVerdict !== "ALL" && e.verdict !== activeVerdict) return false;
-        if (statusF !== "ALL" && e.status !== statusF) return false;
-        if (q) {
-          const hay = [e.repo_key, e.display_repo, e.host, e.license, e.branch, e.head_sha, e.notes].join(" ").toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
+        if (state !== "ALL" && e.status !== state) return false;
+        return !q || [e.repo_key, e.display_repo, e.host, e.license, e.branch, e.head_sha, e.notes].join(" ").toLowerCase().includes(q);
+      }).sort(SORTS[sortBy]);
+
+      document.querySelectorAll("th[data-sort]").forEach((th) => {
+        if (th.dataset.sort === sortBy) th.setAttribute("aria-sort", sortBy === "dmca" ? "ascending" : "descending");
+        else th.removeAttribute("aria-sort");
       });
-
-      list.sort((a, b) => {
-        if (sortBy === "fidelity") return (b.fidelity ?? -1) - (a.fidelity ?? -1);
-        if (sortBy === "dmca") return (a.dmca_risk ?? 999) - (b.dmca_risk ?? 999);
-        if (sortBy === "novel") return (b.novel_pct ?? -1) - (a.novel_pct ?? -1);
-        return (b.last_validated_at || b.updated_at || 0) - (a.last_validated_at || a.updated_at || 0);
-      });
-
-      const tbody = document.getElementById("rows");
-      if (!list.length) {
-        tbody.innerHTML = '<tr><td colspan="8" class="empty">No matching validated builds found.</td></tr>';
-        return;
-      }
-
-      tbody.innerHTML = list.map((e) => {
-        const bCls = ["PASS", "WARN", "FAIL"].includes(e.verdict) ? `b-${e.verdict}` : "b-OTHER";
-        const fidColor = e.fidelity >= 85 ? "var(--green)" : (e.fidelity >= 60 ? "var(--amber)" : "var(--red)");
-        const dmcaColor = e.dmca_risk === 0 ? "var(--green)" : (e.dmca_risk < 35 ? "var(--amber)" : "var(--red)");
-        const reloc = (e.relocations_out || []).map((r) => `↳ relocated → ${r.to_repo_key} (${r.reason})`).join("<br>");
-        const sha = e.head_sha ? e.head_sha.slice(0, 10) : "—";
-        const link = e.url
-          ? `<a href="${esc(e.url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(e.display_repo)}</a>`
-          : esc(e.display_repo);
-        return `
-          <tr data-key="${esc(e.repo_key)}">
-            <td>
-              <div class="repo-name">${link}<span class="host-tag">${esc(e.host)}</span></div>
-              <div class="repo-meta">${esc(e.branch || "default")} @ ${esc(sha)} · ${esc(e.validation_count)} run(s)</div>
-              ${reloc ? `<div class="reloc-note">${reloc}</div>` : ""}
-            </td>
-            <td><span class="st-${esc(e.status)}">${esc(e.status)}</span></td>
-            <td><span class="badge ${bCls}">${esc(e.verdict)}</span></td>
-            <td>${meter(e.fidelity, 100, fidColor)}</td>
-            <td>${meter(e.dmca_risk, 100, dmcaColor)}</td>
-            <td>${meter(e.novel_pct, 100, "var(--blue)", "%")}</td>
-            <td style="font-family:var(--mono);font-size:0.8rem">${esc(e.license)}</td>
-            <td style="font-family:var(--mono);font-size:0.78rem;color:var(--muted)">${esc(fmtDate(e.last_validated_at))}</td>
-          </tr>
-        `;
-      }).join("");
-
-      tbody.querySelectorAll("tr[data-key]").forEach((tr) => {
-        tr.addEventListener("click", () => openDetail(tr.getAttribute("data-key")));
-      });
+      $("count").textContent = list.length === allEntries.length
+        ? plural(list.length, "build") : `${list.length} of ${plural(allEntries.length, "build")}`;
+      $("readout").textContent = "";
+      $("bars").innerHTML = list.map((e) =>
+        `<i class="${tone(e.verdict)}${has(e.fidelity) ? "" : " none"}" style="--h:${Math.max(3, Math.min(100, Number(e.fidelity) || 0))}%" data-key="${esc(e.repo_key)}"></i>`).join("");
+      $("rows").innerHTML = list.map(rowHtml).join("") || (allEntries.length
+        ? '<tr><td colspan="9" class="empty">No builds match these filters.<br><button class="btn" id="clearBtn" type="button">Clear filters</button></td></tr>'
+        : '<tr><td colspan="9" class="empty">No builds yet. Run !validate on a repository to add the first one.</td></tr>');
     }
 
-    async function openDetail(repoKey) {
-      const backdrop = document.getElementById("drawerBackdrop");
-      const content = document.getElementById("drawerContent");
-      backdrop.classList.add("open");
-      content.innerHTML = '<div class="empty">Loading full validation report…</div>';
+    function setVerdict(v) {
+      activeVerdict = v;
+      $("verdictPills").querySelectorAll(".pill").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.verdict === v)));
+    }
+
+    const drawerHead = (title, tags, actions = "") => `
+      <div class="d-head"><div><h2 id="drawerTitle">${title}</h2><div class="d-tags">${tags}</div></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">${actions}<button class="btn" type="button" data-close>Close</button></div></div>`;
+
+    function detailHtml(d) {
+      const rank = (f) => { const i = ["FAIL", "WARN"].indexOf(f.severity); return i < 0 ? 2 : i; };
+      const findings = (d.findings || []).slice().sort((a, b) => rank(a) - rank(b));
+      const total = has(d.findings_count) ? d.findings_count : findings.length;
+      const score = (label, val, cls, opts) => `
+        <div class="d-score"><p>${label}</p><strong>${has(val) ? esc(val) + (opts.suffix || "") : "N/A"}</strong>
+        ${has(val) ? bar(val, cls, opts.needle) : ""}<small>${esc(opts.note)}</small></div>`;
+      const facts = [
+        ["Ledger key", d.repo_key, 1], ["Host", d.host], ["Branch", d.branch || "default", 1], ["Commit", d.head_sha || "Not recorded", 1],
+        ["License", !d.license || d.license === "NONE" ? "None" : d.license],
+        ["Validated", d.last_validated_at ? `${fmtDate(d.last_validated_at)} UTC, ${plural(d.validation_count || 0, "run")}` : "Never"],
+        ["Files", has(d.files_scanned) ? `${d.files_scanned} scanned, ${d.source_files} source` : ""],
+        ["Name scan", d.name_scan_complete === false ? "Partial (some files unreadable)" : ""]
+      ].filter((f) => f[1]);
+      const edge = (label, key, r) => `<li><span class="muted">${label}</span><span class="num">${esc(key)}</span><small>${esc(r.reason)}${r.created_at ? ", " + esc(fmtDate(r.created_at).slice(0, 10)) : ""}</small></li>`;
+      const lineage = (d.relocations_in || []).map((r) => edge("Moved from", r.from_repo_key, r))
+        .concat((d.relocations_out || []).map((r) => edge("Moved to", r.to_repo_key, r))).join("");
+      const overlap = (d.overlap_matches || []).map((o) => `
+        <div class="over"><div><strong>${esc(o.anchor)}</strong><small>${esc(o.repo)}, ${esc(o.shared_files)} of ${esc(o.total_files)} files shared</small></div>${meter(o.shared_pct, "t-NOVEL", { suffix: "%" })}</div>`).join("");
+      const settings = (d.default_settings || []).map((s) => `
+        <div class="finding"><div>${badge(s.points > 0 ? "WARN" : (s.unsettled ? "OTHER" : "PASS"))}</div><div>
+          <div class="f-top"><span>${esc(s.name)}</span>
+            <span class="num">${esc(s.shown)}</span>
+            ${s.points > 0 ? `<span class="f-cost">−${esc(s.points)} fidelity</span>` : ""}
+            ${s.unsettled ? '<span class="muted">Unsettled</span>' : (!s.judged ? '<span class="muted">Unscored</span>' : "")}</div>
+          ${s.location ? `<div class="f-loc">${esc(s.location)}</div>` : ""}
+          ${s.effect ? `<div class="f-detail">${esc(s.effect)}${s.why ? " — " + esc(s.why) : ""}</div>` : ""}
+          ${(s.quotes || []).length ? `<pre class="f-loc" style="margin:6px 0 0;white-space:pre-wrap;overflow-x:auto">${esc(s.quotes.join(String.fromCharCode(10)))}</pre>` : ""}
+        </div></div>`).join("");
+      const caps = (d.security_capabilities || []).map((c) => `
+        <div class="finding"><div>${badge("WARN")}</div><div>
+          <div class="f-top"><span>${esc(c.name)}</span></div>
+          <div class="f-detail">${esc(c.detail)}</div>
+        </div></div>`).join("");
+      const jsonUrl = "/api/builds/detail?key=" + encodeURIComponent(d.repo_key);
+      const actions = `<button class="btn" type="button" data-copy-link="${esc(d.repo_key)}">Copy link</button><a class="btn" href="${esc(jsonUrl)}" target="_blank" rel="noopener">Full JSON</a>`;
+
+      return drawerHead(repoName(d, ""), `${badge(d.verdict)}<span class="state ${stateTone(d.status)}">${esc(stateName(d.status))}</span>`, actions) + `
+        <div class="d-body">
+          <div class="d-scores">
+            ${score("Fidelity", d.fidelity, fidTone(d.fidelity), { note: has(d.fidelity) ? "out of 100, higher is better" : whyUnscored(d) })}
+            ${score("DMCA risk", d.dmca_risk, riskTone(d.dmca_risk), { needle: true, note: d.dmca_risk === 0 ? "clean-room" : "out of 100, lower is better" })}
+            ${score("Novel code", d.novel_pct, "t-NOVEL", { suffix: "%", note: "line-verified" })}
+          </div>
+          <dl class="facts">${facts.map(([k, v, mono]) => `<dt>${k}</dt><dd${mono ? ' class="num"' : ""}>${esc(v)}</dd>`).join("")}</dl>
+          ${d.deep_summary ? `<section class="sec"><h3>Deep analysis summary</h3><p class="prose" style="white-space:pre-wrap">${esc(d.deep_summary)}</p></section>` : ""}
+          ${d.notes ? `<section class="sec"><h3>Notes</h3><p class="prose">${esc(d.notes)}</p></section>` : ""}
+          ${d.remediation ? `<section class="sec"><h3>Remediation</h3><p class="prose" style="white-space:pre-wrap">${esc(d.remediation)}</p></section>` : ""}
+          ${lineage ? `<section class="sec"><h3>Relocation lineage</h3><ul class="line">${lineage}</ul></section>` : ""}
+          ${settings ? `<section class="sec"><h3>Launch default settings<span>${esc(d.default_settings.length)}</span></h3>${settings}</section>` : ""}
+          ${caps ? `<section class="sec"><h3>Security capabilities<span>${esc(d.security_capabilities.length)}</span></h3>${caps}</section>` : ""}
+          ${overlap ? `<section class="sec"><h3>Codebase overlap<span>${esc(d.overlap_matches.length)}</span></h3>${overlap}</section>` : ""}
+          <section class="sec"><h3>Full findings<span>${esc(total)}</span></h3>
+            ${findings.map((f) => `
+              <div class="finding"><div>${badge(f.severity)}</div><div>
+                <div class="f-top"><span>${esc(f.category)}</span>
+                  ${f.points ? `<span class="f-cost">−${esc(f.points)} fidelity</span>` : ""}
+                  ${f.max_risk ? '<span class="f-cost">Sets DMCA risk to 100</span>' : ""}</div>
+                ${f.location ? `<div class="f-loc">${esc(f.location)}</div>` : ""}
+                ${f.detail ? `<div class="f-detail">${esc(f.detail)}</div>` : ""}
+              </div></div>`).join("") || '<p class="muted">No detailed findings are stored for this build.</p>'}
+          </section>
+        </div>`;
+    }
+
+    async function openDetail(key) {
+      const ticket = ++detailRequest;
+      const entry = allEntries.find((e) => e.repo_key === key);
+      const title = esc(entry ? entry.display_repo : key);
+      const show = (html) => { $("drawerContent").innerHTML = html; };
+      history.replaceState(null, "", "#build=" + encodeURIComponent(key));
+      show(drawerHead(title, '<span class="muted">Loading full report…</span>'));
+      if (!$("drawer").open) $("drawer").showModal();
+      $("drawer").scrollTop = 0;
       try {
-        const res = await fetch("/api/builds/detail?key=" + encodeURIComponent(repoKey));
+        const res = await fetch("/api/builds/detail?key=" + encodeURIComponent(key));
         if (!res.ok) throw new Error("HTTP " + res.status);
         const d = await res.json();
-        const bCls = ["PASS", "WARN", "FAIL"].includes(d.verdict) ? `b-${d.verdict}` : "b-OTHER";
-        const findings = (d.findings || []).map((f) => `
-          <div class="finding">
-            <div class="finding-title">
-              <span class="badge b-${["PASS","WARN","FAIL"].includes(f.severity) ? f.severity : "OTHER"}">${esc(f.severity)}</span>
-              <span>${esc(f.category)}</span>
-              ${f.points ? `<span style="color:var(--red);font-family:var(--mono)">-${esc(f.points)}</span>` : ""}
-              ${f.max_risk ? `<span style="color:var(--red);font-family:var(--mono)">DMCA 100</span>` : ""}
-            </div>
-            ${f.location ? `<div class="repo-meta">${esc(f.location)}</div>` : ""}
-            ${f.detail ? `<div class="finding-detail">${esc(f.detail)}</div>` : ""}
-          </div>
-        `).join("") || '<div class="sub">No detailed findings stored for this entry.</div>';
-
-        const overlap = (d.overlap_matches || []).map((o) =>
-          `<div class="finding"><strong>${esc(o.anchor)}</strong> (${esc(o.repo)}): <code>${esc(o.shared_pct)}%</code> (${esc(o.shared_files)}/${esc(o.total_files)} files)</div>`
-        ).join("");
-
-        const relOut = (d.relocations_out || []).map((r) => `<li>→ <code>${esc(r.to_repo_key)}</code> (${esc(r.reason)})</li>`).join("");
-        const relIn = (d.relocations_in || []).map((r) => `<li>← <code>${esc(r.from_repo_key)}</code> (${esc(r.reason)})</li>`).join("");
-
-        content.innerHTML = `
-          <div class="drawer-head">
-            <div>
-              <h2 style="margin:0 0 6px;font-size:1.2rem">${d.url ? `<a href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.display_repo)}</a>` : esc(d.display_repo)}</h2>
-              <div class="repo-meta">${esc(d.repo_key)} · ${esc(d.branch || "default")} @ ${esc((d.head_sha || "").slice(0, 12) || "—")}</div>
-            </div>
-            <button class="btn" id="closeDrawer" type="button">Close</button>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <span class="badge ${bCls}">${esc(d.verdict)}</span>
-            <span class="host-tag">State: ${esc(d.status)}</span>
-            <span class="host-tag">Fidelity: ${esc(d.fidelity ?? "N/A")}</span>
-            <span class="host-tag">DMCA Risk: ${esc(d.dmca_risk ?? "N/A")}</span>
-            <span class="host-tag">Novel: ${d.novel_pct !== null && d.novel_pct !== undefined ? esc(d.novel_pct) + "%" : "N/A"}</span>
-            <span class="host-tag">License: ${esc(d.license)}</span>
-          </div>
-          ${d.notes ? `<div class="section"><h3>Notes</h3><div class="finding-detail">${esc(d.notes)}</div></div>` : ""}
-          ${(relIn || relOut) ? `<div class="section"><h3>Relocation Lineage</h3><ul style="margin:0;padding-left:18px;font-size:0.85rem">${relIn}${relOut}</ul></div>` : ""}
-          ${overlap ? `<div class="section"><h3>Codebase Overlap</h3>${overlap}</div>` : ""}
-          <div class="section"><h3>Findings (${(d.findings || []).length})</h3>${findings}</div>
-        `;
-        document.getElementById("closeDrawer").addEventListener("click", () => backdrop.classList.remove("open"));
+        if (ticket !== detailRequest) return;
+        show(detailHtml(d));
       } catch (err) {
-        content.innerHTML = `<div class="empty">Failed to load build details: ${esc(err.message)}</div>`;
+        if (ticket !== detailRequest) return;
+        show(drawerHead(title, `<span class="bad">Could not load this report (${esc(err.message)}). Close it and try again.</span>`));
       }
+      // Replacing the content removed the focused button; put focus back inside the dialog.
+      const close = $("drawerContent").querySelector("[data-close]");
+      if ($("drawer").open && close) close.focus({ preventScroll: true });
     }
 
     async function loadBuilds() {
+      const btn = $("refreshBtn");
+      const status = $("updatedAt");
+      btn.disabled = true;
       try {
         const res = await fetch("/api/builds");
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
         allEntries = data.entries || [];
         renderStats(data.stats || {});
-        renderRows();
-        document.getElementById("updatedAt").textContent = "Updated " + (data.generated_at || "").replace("T", " ").slice(0, 16) + " UTC";
+        render();
+        status.className = "";
+        status.textContent = "Updated " + (data.generated_at || "").replace("T", " ").slice(0, 16) + " UTC";
       } catch (err) {
-        document.getElementById("rows").innerHTML = `<tr><td colspan="8" class="empty">Error loading builds: ${esc(err.message)}</td></tr>`;
+        // A failed refresh keeps the last good ledger on screen.
+        status.className = "bad";
+        status.textContent = "Could not load builds (" + err.message + "). Try Refresh.";
+        if (!allEntries.length) $("rows").innerHTML = '<tr><td colspan="9" class="empty">Builds could not be loaded.</td></tr>';
+      } finally {
+        btn.disabled = false;
       }
     }
 
-    document.getElementById("search").addEventListener("input", renderRows);
-    document.getElementById("statusFilter").addEventListener("change", renderRows);
-    document.getElementById("sortBy").addEventListener("change", renderRows);
-    document.getElementById("refreshBtn").addEventListener("click", loadBuilds);
-    document.getElementById("drawerBackdrop").addEventListener("click", (e) => {
-      if (e.target.id === "drawerBackdrop") e.target.classList.remove("open");
+    $("search").addEventListener("input", render);
+    $("statusFilter").addEventListener("change", render);
+    $("sortBy").addEventListener("change", render);
+    $("refreshBtn").addEventListener("click", loadBuilds);
+    $("verdictPills").addEventListener("click", (ev) => {
+      const pill = ev.target.closest(".pill");
+      if (pill) { setVerdict(pill.dataset.verdict); render(); }
     });
-    document.getElementById("verdictPills").querySelectorAll(".pill").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.getElementById("verdictPills").querySelectorAll(".pill").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        activeVerdict = btn.getAttribute("data-verdict");
-        renderRows();
-      });
+    document.querySelector("thead").addEventListener("click", (ev) => {
+      const th = ev.target.closest(".sort") && ev.target.closest("th");
+      if (th) { $("sortBy").value = th.dataset.sort; render(); }
+    });
+    $("rows").addEventListener("click", (ev) => {
+      if (ev.target.id === "clearBtn") {
+        $("search").value = ""; $("statusFilter").value = "ALL"; setVerdict("ALL"); render(); $("search").focus();
+        return;
+      }
+      // Repository links go to the host; dragging to select a commit must not open the report.
+      if (ev.target.closest("a") || String(getSelection())) return;
+      const tr = ev.target.closest("tr[data-key]");
+      if (tr) openDetail(tr.dataset.key);
+    });
+    $("bars").addEventListener("click", (ev) => {
+      const b = ev.target.closest("[data-key]");
+      if (b) openDetail(b.dataset.key);
+    });
+    const light = (key) => {
+      document.querySelectorAll("tr.lit").forEach((tr) => tr.classList.remove("lit"));
+      const e = key && allEntries.find((x) => x.repo_key === key);
+      $("readout").textContent = e ? `${e.display_repo}: ${e.verdict}, fidelity ${e.fidelity ?? "N/A"}, DMCA risk ${e.dmca_risk ?? "N/A"}` : "";
+      if (e) $("rows").querySelector(`tr[data-key="${CSS.escape(key)}"]`)?.classList.add("lit");
+    };
+    $("bars").addEventListener("mouseover", (ev) => light(ev.target.closest("[data-key]")?.dataset.key));
+    $("bars").addEventListener("mouseleave", () => light(null));
+    // The dialog's content fills it, so a click that lands on the dialog itself is the backdrop,
+    // except below short content, where the pointer is still inside its box.
+    $("drawer").addEventListener("click", (ev) => {
+      const copyBtn = ev.target.closest("[data-copy-link]");
+      if (copyBtn) {
+        const url = location.origin + location.pathname + "#build=" + encodeURIComponent(copyBtn.dataset.copyLink);
+        navigator.clipboard?.writeText(url).then(() => { copyBtn.textContent = "Copied"; setTimeout(() => { copyBtn.textContent = "Copy link"; }, 1400); });
+        return;
+      }
+      const outside = ev.target === ev.currentTarget && ev.clientX < ev.currentTarget.getBoundingClientRect().left;
+      if (outside || ev.target.closest("[data-close]")) ev.currentTarget.close();
+    });
+    $("drawer").addEventListener("close", () => {
+      detailRequest++;
+      if (location.hash.startsWith("#build=")) history.replaceState(null, "", location.pathname + location.search);
     });
 
-    loadBuilds();
+    loadBuilds().then(() => {
+      if (location.hash.startsWith("#build=")) {
+        const key = decodeURIComponent(location.hash.slice(7));
+        if (key) openDetail(key);
+      }
+    });
   </script>
 </body>
 </html>
