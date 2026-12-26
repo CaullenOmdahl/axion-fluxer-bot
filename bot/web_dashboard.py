@@ -970,7 +970,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       <div class="actions">
         <span id="updatedAt" role="status">Loading…</span>
         <button class="btn" id="refreshBtn" type="button">Refresh</button>
-        <nav aria-label="Views"><a class="btn" href="/lineage">Genealogy</a> <a class="btn" href="/api/builds">JSON API</a></nav>
+        <nav aria-label="Data"><a class="btn" href="/api/builds">JSON API</a></nav>
       </div>
     </header>
 
@@ -1381,11 +1381,12 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .over-row:last-child { border-bottom: 0; }
     .over-row b { color: var(--novel); }
     .comp-box {
-      display: grid; grid-template-columns: 152px 1fr; gap: 20px; align-items: center;
-      padding: 16px 18px; margin-bottom: 16px; background: var(--well); border: 1px solid var(--rule); border-radius: 4px;
+      display: grid; grid-template-columns: 156px 1fr; gap: 22px; align-items: start;
+      padding: 18px 20px; margin-bottom: 16px; background: var(--well); border: 1px solid var(--rule); border-radius: 4px;
     }
-    .donut-wrap { position: relative; width: 144px; height: 144px; }
-    .donut-wrap svg { display: block; width: 144px; height: 144px; transform: rotate(-90deg); }
+    .donut-col { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+    .donut-wrap { position: relative; width: 148px; height: 148px; }
+    .donut-wrap svg { display: block; width: 148px; height: 148px; transform: rotate(-90deg); }
     .donut-center {
       position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
       text-align: center; pointer-events: none; padding: 0 18px;
@@ -1396,14 +1397,24 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .comp-kicker {
       font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); margin: 0 0 8px;
     }
-    .lin-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 12px; font-size: 0.82rem; }
-    .lin-node {
-      display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 3px;
-      background: var(--ground); border: 1px solid var(--rule-strong); font-family: var(--mono); font-size: 0.76rem; color: var(--ink);
+    /* Vertical top-down ancestry ladder: Core Root -> Branch -> ... -> Current Build */
+    .pedigree { list-style: none; margin: 0 0 16px; padding: 0; }
+    .ped-step { position: relative; padding: 0 0 12px 22px; }
+    .ped-step:last-child { padding-bottom: 0; }
+    .ped-step::before {
+      content: ""; position: absolute; left: 5px; top: 14px; bottom: 0;
+      width: 2px; background: var(--rule-strong);
     }
-    .lin-node.cur { border-color: var(--signal); font-weight: 700; }
-    .lin-arrow { color: var(--muted); font-size: 0.78rem; }
-    .dna-list { list-style: none; padding: 0; margin: 0 0 10px; display: grid; gap: 9px; font-size: 0.82rem; }
+    .ped-step:last-child::before { display: none; }
+    .ped-dot {
+      position: absolute; left: 0; top: 4px; width: 12px; height: 12px; border-radius: 50%;
+      background: var(--ground); border: 2px solid var(--rule-strong);
+    }
+    .ped-step.cur .ped-dot { background: var(--signal); border-color: var(--signal); box-shadow: 0 0 0 3px color-mix(in srgb, var(--signal) 25%, transparent); }
+    .ped-name { font-size: 0.86rem; font-weight: 600; color: var(--ink); }
+    .ped-step.cur .ped-name { font-weight: 700; }
+    .ped-sub { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); margin-left: 6px; }
+    .dna-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 9px; font-size: 0.82rem; }
     .dna-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
     .comp-lbl { display: inline-flex; align-items: center; gap: 7px; min-width: 0; color: var(--ink); font-weight: 600; }
     .comp-dot { width: 10px; height: 10px; border-radius: 2px; flex: 0 0 auto; }
@@ -1414,9 +1425,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .comp-role.horiz { border-color: var(--signal); color: var(--ink); }
     .dna-track { height: 7px; width: 100%; border-radius: 99px; background: var(--ground); border: 1px solid var(--rule); overflow: hidden; }
     .dna-fill { display: block; height: 100%; border-radius: 99px; }
-    .comp-note { font-size: 0.76rem; color: var(--muted); margin: 0 0 8px; }
-    .lin-link { font-size: 0.8rem; font-weight: 600; color: var(--novel); text-decoration: none; }
-    .lin-link:hover { text-decoration: underline; }
+    .comp-note { font-size: 0.76rem; color: var(--muted); margin: 10px 0 0; }
     @media (max-width: 560px) { .comp-box { grid-template-columns: 1fr; justify-items: center; } .comp-meta { width: 100%; } }
     .item-card {
       background: var(--well); border: 1px solid var(--rule); padding: 12px 14px; margin-bottom: 10px; border-radius: 4px;
@@ -1670,27 +1679,39 @@ _REPORT_HTML = _compose(r"""<!doctype html>
             </div>
             <div class="dna-track" aria-hidden="true"><span class="dna-fill" style="width:${pct(s.pct)}%;background:${esc(s.color || "#64748b")}"></span></div>
           </li>`).join("");
-        const pathNodes = (lin.path || []).map((n) => `<span class="lin-node">${esc(n.label)}</span>`);
-        const shortName = String(d.display_repo || d.repo_key || "").split("/").pop();
+        const famColor = lin.primary_family_color || "#3b82f6";
+        const pedSteps = (lin.path || []).map((n, i) => `
+          <li class="ped-step">
+            <span class="ped-dot" style="border-color:${esc(famColor)}"></span>
+            <span class="ped-name">${esc(n.label)}</span>
+            ${n.slug ? `<span class="ped-sub">${esc(n.slug)}</span>` : (i === 0 ? '<span class="ped-sub">No upstream fork detected</span>' : "")}
+          </li>`);
+        const shortName = String(d.display_repo || d.repo_key || "");
         if (!lin.is_core_root) {
-          pathNodes.push(`<span class="lin-node cur">${esc(shortName)}${has(lin.parent_pct) ? ` · ${esc(lin.parent_pct)}%` : ""}</span>`);
+          pedSteps.push(`
+            <li class="ped-step cur">
+              <span class="ped-dot"></span>
+              <span class="ped-name">${esc(shortName)}</span>
+              <span class="ped-sub">${has(lin.parent_pct) ? `${esc(lin.parent_pct)}% match · current build` : "current build"}</span>
+            </li>`);
         }
-        const treeHref = "/lineage#" + encodeURIComponent(d.repo_key || "");
         return `
           <div class="comp-box">
-            <div class="donut-wrap" role="img" aria-label="Codebase ancestry: ${esc(slices.map((s) => `${s.label} ${s.pct}%`).join(", "))}">
-              <svg viewBox="0 0 144 144" aria-hidden="true">
-                <circle cx="72" cy="72" r="${R}" fill="none" stroke="var(--rule)" stroke-width="18"></circle>
-                ${arcs}
-              </svg>
-              <div class="donut-center"><strong>${esc(centerVal)}</strong><span>${esc(centerSub)}</span></div>
+            <div class="donut-col">
+              <div class="donut-wrap" role="img" aria-label="Codebase ancestry: ${esc(slices.map((s) => `${s.label} ${s.pct}%`).join(", "))}">
+                <svg viewBox="0 0 144 144" aria-hidden="true">
+                  <circle cx="72" cy="72" r="${R}" fill="none" stroke="var(--rule)" stroke-width="18"></circle>
+                  ${arcs}
+                </svg>
+                <div class="donut-center"><strong>${esc(centerVal)}</strong><span>${esc(centerSub)}</span></div>
+              </div>
             </div>
             <div class="comp-meta">
-              <p class="comp-kicker">Codebase Ancestry</p>
-              <div class="lin-path" aria-label="Direct lineage path">${pathNodes.join('<span class="lin-arrow" aria-hidden="true">→</span>')}</div>
+              <p class="comp-kicker">Direct Lineage</p>
+              <ol class="pedigree" aria-label="Ancestry ladder">${pedSteps.join("")}</ol>
+              <p class="comp-kicker">Codebase Composition (100%)</p>
               <ul class="dna-list">${dnaRows}</ul>
               ${!lin.exact_breakdown ? '<p class="comp-note">Estimated from cached anchor overlaps (normalized to 100%).</p>' : ""}
-              <a class="lin-link" href="${esc(treeHref)}">View in Genealogy Tree →</a>
             </div>
           </div>`;
       };

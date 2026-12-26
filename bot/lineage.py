@@ -111,6 +111,15 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "aliases": ("vodka", "skuza-oss/vodka"),
     },
     {
+        "id": "kelvaroq_vodka",
+        "family": "victory",
+        "label": "Kelvaroq",
+        "slug": "fablinoo/kelvaroq",
+        "parent": "vodka",
+        "depth": 3,
+        "aliases": ("kelvaroq", "fablinoo/kelvaroq"),
+    },
+    {
         "id": "revictory",
         "family": "victory",
         "label": "ReVIctory",
@@ -158,11 +167,11 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
     {
         "id": "kelvaroq",
         "family": "kelvaroq",
-        "label": "Kelvaroq (Rust)",
+        "label": "Kelvaroq (Archive Rust)",
         "slug": "stellarr-studio/kelvaroq",
         "parent": None,
         "depth": 0,
-        "aliases": ("kelvaroq", "stellarr-studio/kelvaroq", "fablinoo/kelvaroq"),
+        "aliases": ("stellarr-studio/kelvaroq",),
     },
 )
 

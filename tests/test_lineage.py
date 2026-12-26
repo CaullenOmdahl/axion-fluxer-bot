@@ -128,11 +128,27 @@ class TestLineageAndComposition(unittest.TestCase):
             vic = next(f for f in body["families"] if f["id"] == "victory")
             self.assertEqual(vic["total_builds"], 1)
 
-            # /report/... contains embedded lineage composition
+            # /report/... contains embedded per-build 23andMe pedigree ladder & composition
             raw_rep = handle_request(mem, "GET", "/report/github.com/example/vodka-fork")
             self.assertIn(b"HTTP/1.1 200 OK", raw_rep)
-            self.assertIn(b"Codebase Ancestry", raw_rep)
+            self.assertIn(b"Direct Lineage", raw_rep)
             self.assertIn(b'"family_breakdown"', raw_rep)
+
+    def test_fablinoo_kelvaroq_sits_under_victory_larp_vodka(self) -> None:
+        item = {
+            "repo_key": "github.com/halfbak3dnacho/nacho-cheese",
+            "display_repo": "halfbak3dnacho/nacho-cheese",
+            "novel_pct": 7.3,
+            "overlap_matches": [
+                {"anchor": "kelvaroq", "repo": "fablinoo/kelvaroq", "shared_files": 420, "total_files": 501, "shared_pct": 84.4},
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 370, "total_files": 501, "shared_pct": 74.9},
+                {"anchor": "Larp", "repo": "larp-more-better/larp-more-better", "shared_files": 80, "total_files": 501, "shared_pct": 16.9},
+            ],
+        }
+        lin = analyze_repo_lineage(item)
+        self.assertEqual(lin["primary_family"], "victory")
+        self.assertEqual([n["id"] for n in lin["path"]], ["victory", "larp", "vodka", "kelvaroq_vodka"])
+        self.assertEqual(lin["horizontal_ports"], [])
 
 
 if __name__ == "__main__":
