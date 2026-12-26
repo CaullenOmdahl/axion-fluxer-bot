@@ -105,6 +105,7 @@ def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
                 "detail": f.detail,
                 "max_risk": bool(f.max_risk),
                 "points": f.points,
+                "risk_points": f.risk_points,
             }
             for f in report.findings
         ]
@@ -1758,7 +1759,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
           ${badge(f.severity)}
           <span>${esc(f.category)}</span>
           ${f.points ? `<span class="cost">−${esc(f.points)} fidelity</span>` : ""}
-          ${f.max_risk ? '<span class="cost">DMCA trigger (100)</span>' : ""}
+          ${f.max_risk ? '<span class="cost">DMCA trigger (100)</span>' : (f.risk_points ? `<span class="cost">+${esc(f.risk_points)} DMCA risk</span>` : "")}
         </div>
         ${f.location ? `<div class="item-loc">${esc(f.location)}</div>` : ""}
         ${f.detail ? `<div class="item-detail">${inlineMd(f.detail, { prose: false })}</div>` : ""}

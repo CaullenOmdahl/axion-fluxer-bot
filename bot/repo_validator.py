@@ -445,6 +445,8 @@ class Finding:
     max_risk: bool = False
     # Fidelity points this finding costs; None uses the fixed price of its category.
     points: int | None = None
+    # DMCA / legal risk points this finding adds (0..95); None uses category/severity default.
+    risk_points: int | None = None
 
 
 @dataclass
@@ -532,16 +534,27 @@ class ValidationReport:
         - `100` (`max_risk=True`, `FAIL`) is reserved for items proven to trigger real DMCA
           takedowns in `github/dmca`: naming the commercial game, citing the leaked build version
           (`1.0.2.1`), or crediting/linking previously DMCA-removed upstream repos.
-        - Everything else caps at `95` (and non-cited `WARN`s cap at `45`).
+        - Everything else uses tiered `risk_points` weights capped at `95`:
+          * Critical leaked game/console asset or keys (`FAIL`): +60
+          * High corroborating committed screenshots (`WARN`): +35
+          * Elevated BYOF / single-build setup wording (`WARN`): +25
+          * Moderate license/copyleft conflict (`license FAIL`): +25
+          * Low-moderate BCPack decode table (`WARN`): +20
+          * Low SDK/codename header path (`WARN`): +15
+          * Minimal grouped prebuilt binaries/shaders or opaque `.bin` (`WARN`): +10
         """
         if any(f.max_risk for f in self.findings):
             return 100
-        dmca_fail = 35 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "FAIL")
-        # Cap WARN-only DMCA points at 45 so non-cited warnings (e.g. compiled shaders, BCPack
-        # tables) never stack to a false high score without a proven DMCA trigger.
-        dmca_warn = min(45, 15 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "WARN"))
-        lic_fail = 25 * sum(1 for f in self.findings if f.category == "license" and f.severity == "FAIL")
-        return min(95, dmca_fail + dmca_warn + lic_fail)
+        total = 0
+        for f in self.findings:
+            if f.category == "dmca":
+                if f.risk_points is not None:
+                    total += f.risk_points
+                else:
+                    total += 35 if f.severity == "FAIL" else 15
+            elif f.category == "license" and f.severity == "FAIL":
+                total += f.risk_points if f.risk_points is not None else 25
+        return min(95, total)
 
     @property
     def security_risk_score(self) -> int:
@@ -573,6 +586,7 @@ def _validation_report_to_dict(report: ValidationReport) -> dict[str, Any]:
                 "detail": f.detail,
                 "max_risk": f.max_risk,
                 "points": f.points,
+                "risk_points": f.risk_points,
             }
             for f in report.findings
         ],
@@ -623,6 +637,7 @@ def _validation_report_from_dict(data: dict[str, Any]) -> ValidationReport:
             detail=str(item.get("detail") or ""),
             max_risk=bool(item.get("max_risk")),
             points=int(item["points"]) if item.get("points") is not None else None,
+            risk_points=int(item["risk_points"]) if item.get("risk_points") is not None else None,
         )
         for item in (data.get("findings") or [])
         if isinstance(item, dict)
@@ -1106,6 +1121,7 @@ def scan_tree_and_files(
                     severity="FAIL",
                     location=path,
                     detail=f"Tracked proprietary game/console asset (`{matched_fail_ext}`). Precedent: [github/dmca 2026-11-24-take-two.md](https://github.com/github/dmca/blob/master/2026/11/2026-11-24-take-two.md).",
+                    risk_points=60,
                 )
             )
             continue
@@ -1128,6 +1144,7 @@ def scan_tree_and_files(
                         severity="WARN",
                         location=path,
                         detail="Tracked BCPack decode table (Microsoft; WARN-only).",
+                        risk_points=20,
                     )
                 )
             elif _DMCA_FAIL_PATH_RE.search(path):
@@ -1137,6 +1154,7 @@ def scan_tree_and_files(
                         severity="FAIL",
                         location=path,
                         detail="Path matches restricted key/bootrom/game-dump binary.",
+                        risk_points=60,
                     )
                 )
             elif _DMCA_WARN_PATH_RE.search(path):
@@ -1146,6 +1164,7 @@ def scan_tree_and_files(
                         severity="WARN",
                         location=path,
                         detail="Path matches SDK/firmware/table binary (WARN-only).",
+                        risk_points=15,
                     )
                 )
             else:
@@ -1163,6 +1182,7 @@ def scan_tree_and_files(
                         severity="FAIL",
                         location=path,
                         detail="Path matches restricted key/bootrom/game-dump fingerprint.",
+                        risk_points=60,
                     )
                 )
             elif _DMCA_WARN_PATH_RE.search(path):
@@ -1177,6 +1197,7 @@ def scan_tree_and_files(
                             if is_bcpack_path
                             else "Path matches SDK/codename/header fingerprint (not cited in 2026 DMCA notices; WARN-only)."
                         ),
+                        risk_points=20 if is_bcpack_path else 15,
                     )
                 )
 
@@ -1190,6 +1211,7 @@ def scan_tree_and_files(
                 severity="WARN",
                 location=warn_binaries[0][0],
                 detail=f"Tracked {len(warn_binaries)} prebuilt binary/shader/archive file(s) ({', '.join(exts)}: {sample}{more}; not cited in Nov-Dec 2026 DMCA notices, WARN-only).",
+                risk_points=10,
             )
         )
 
@@ -1202,6 +1224,7 @@ def scan_tree_and_files(
                 severity="WARN",
                 location=screenshot_media[0],
                 detail=f"Committed screenshot/media asset(s) ({sample}{more}) — verify zero in-game captures. Precedent: [ScarlettPort 2026-12-01-take-two-9.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-01-take-two-9.md), [flamingo 2026-12-03-take-two-10.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-03-take-two-10.md).",
+                risk_points=35,
             )
         )
 
@@ -1214,6 +1237,7 @@ def scan_tree_and_files(
                 severity="WARN",
                 location=opaque_bins[0],
                 detail=f"Tracked opaque `.bin` data table(s) ({sample}{more}; provenance unverified, WARN-only).",
+                risk_points=10,
             )
         )
 
@@ -1260,6 +1284,7 @@ def scan_tree_and_files(
                         severity="WARN",
                         location=f"{path}:{lineno}",
                         detail=f"'Bring your own files' / single-build wording: `{stripped[:90]}`. Precedent: [TuxBox 2026-12-03-take-two-7.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-03-take-two-7.md).",
+                        risk_points=25,
                     )
                 )
 

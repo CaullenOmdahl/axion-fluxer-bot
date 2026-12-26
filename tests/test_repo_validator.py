@@ -133,7 +133,7 @@ class RepoValidatorTests(unittest.TestCase):
         )
         self.assertEqual(gpl_report.category_status("license"), "PASS")
 
-        # Bundled host DLL (WARN +15), game archive (FAIL +35), and bcpack table (WARN +15) -> DMCA FAIL (65/100)
+        # Bundled host DLL (WARN +10), game archive (FAIL +60), and bcpack table (WARN +20) -> DMCA FAIL (90/100)
         blob_report = scan_tree_and_files(
             "example/blobs-emu",
             "main",
@@ -142,7 +142,7 @@ class RepoValidatorTests(unittest.TestCase):
             {},
         )
         self.assertEqual(blob_report.category_status("dmca"), "FAIL")
-        self.assertEqual(blob_report.dmca_risk_score, 65)
+        self.assertEqual(blob_report.dmca_risk_score, 90)
 
         # Crediting a previously DMCA-removed repo or leaked build version 1.0.2.1 -> DMCA FAIL 100
         credit_report = scan_tree_and_files(
@@ -165,7 +165,7 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertEqual(ver_report.category_status("dmca"), "FAIL")
         self.assertEqual(ver_report.dmca_risk_score, 100)
 
-        # Committed screenshots + many compiled .dxil shaders + host DLL + SDK header -> grouped WARN, capped <= 45
+        # Committed screenshots (+35) + grouped .dxil/DLL (+10) + SDK header (+15) + BYOF (+25) -> WARN (85/100 <= 95)
         warn_only = scan_tree_and_files(
             "example/warn-only",
             "main",
@@ -175,7 +175,7 @@ class RepoValidatorTests(unittest.TestCase):
             {"README.md": "Bring your own files to run.\n"},
         )
         self.assertEqual(warn_only.category_status("dmca"), "WARN")
-        self.assertLessEqual(warn_only.dmca_risk_score, 45)
+        self.assertEqual(warn_only.dmca_risk_score, 85)
         self.assertTrue(any("github.com/github/dmca" in f.detail for f in warn_only.findings))
 
         # Clean-room Rust HLE/loader source files (`acphal.rs`, `bcpack_tables.rs`) must NOT false-positive
@@ -189,7 +189,7 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertEqual(axion_like.overall_status, "PASS")
         self.assertEqual(axion_like.dmca_risk_score, 0)
 
-        # Repo with ONLY bcpack-tables.bin -> WARN (15/100), not FAIL
+        # Repo with ONLY bcpack-tables.bin -> WARN (20/100), not FAIL
         bcpack_only = scan_tree_and_files(
             "example/bcpack-only",
             "main",
@@ -198,7 +198,7 @@ class RepoValidatorTests(unittest.TestCase):
             {},
         )
         self.assertEqual(bcpack_only.overall_status, "WARN")
-        self.assertEqual(bcpack_only.dmca_risk_score, 15)
+        self.assertEqual(bcpack_only.dmca_risk_score, 20)
 
         # Custom Forgejo/Gitea host URL and explicit branch syntax parse cleanly
         self.assertEqual(
@@ -325,10 +325,10 @@ class RepoValidatorTests(unittest.TestCase):
         # font.bin ignored; opaque first-uses/*.bin grouped into 1 WARN (+15); bcpack WARN (+15) => 30/100 WARN
         self.assertEqual(report.overall_status, "WARN")
         self.assertEqual(report.dmca_risk_score, 30)
-        # Actual firmware/bios/capture .bin still hard-FAILs
+        # Actual bootrom .bin still hard-FAILs (+60)
         bad = scan_tree_and_files("example/bad", "main", "MIT", ["roms/bootrom.bin"], {})
         self.assertEqual(bad.overall_status, "FAIL")
-        self.assertEqual(bad.dmca_risk_score, 35)
+        self.assertEqual(bad.dmca_risk_score, 60)
 
     def test_anchor_command_parsing_and_role_gate(self) -> None:
         self.assertEqual(
