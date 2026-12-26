@@ -2461,7 +2461,7 @@ class PublicRepoValidator:
         for label, (spec, anchor) in anchors.items():
             if anchor.slug.lower() == target_lower:
                 continue
-            fam_id = _lineage.anchor_to_family(label, anchor.slug)
+            fam_id = _lineage.anchor_to_node(label, anchor.slug) or _lineage.anchor_to_family(label, anchor.slug)
 
             # Version-drift check: if target has substantial path overlap with this anchor but
             # <80% exact SHA matches against its current version, look at up to 3 older versions and

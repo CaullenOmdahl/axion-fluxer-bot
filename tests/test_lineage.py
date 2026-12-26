@@ -155,8 +155,14 @@ class TestLineageAndComposition(unittest.TestCase):
         self.assertEqual(lin["primary_family"], "victory")
         self.assertEqual([n["id"] for n in lin["path"]], ["victory", "larp", "vodka", "kelvaroq_vodka"])
         self.assertEqual(lin["horizontal_ports"], [])
-        self.assertEqual([s["id"] for s in lin["composition"]], ["victory", "original"])
-        self.assertAlmostEqual(lin["composition"][0]["pct"], 92.7, places=1)
+        by_id = {s["id"]: s["pct"] for s in lin["composition"]}
+        # Per-generation incremental slices: Vodka ~58%, Kelvaroq ~17.8%, Larp ~16.9%, Original 7.3%
+        self.assertAlmostEqual(sum(by_id.values()), 100.0, places=1)
+        self.assertAlmostEqual(by_id["vodka"], 58.0, places=1)
+        self.assertAlmostEqual(by_id["kelvaroq_vodka"], 17.8, places=1)
+        self.assertAlmostEqual(by_id["larp"], 16.9, places=1)
+        self.assertAlmostEqual(by_id["original"], 7.3, places=1)
+        self.assertNotIn("victory", by_id)
 
 
 if __name__ == "__main__":

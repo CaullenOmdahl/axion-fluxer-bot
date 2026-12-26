@@ -1661,13 +1661,11 @@ _REPORT_HTML = _compose(r"""<!doctype html>
           offset += len;
           return seg;
         }).join("");
-        const primary = slices.find((s) => s.role === "primary");
-        const orig = slices.find((s) => s.role === "original");
-        const top = primary || orig || slices[0];
+        const top = slices.slice().sort((a, b) => (Number(b.pct) || 0) - (Number(a.pct) || 0))[0];
         const centerVal = `${Number(top.pct).toFixed(1).replace(/\.0$/, "")}%`;
         const centerSub = top.role === "original" ? "original" : top.label;
         const roleBadge = (r) => r === "primary"
-          ? '<span class="comp-role">Primary lineage</span>'
+          ? '<span class="comp-role">Inherited</span>'
           : r === "horizontal"
             ? '<span class="comp-role horiz">Ported in</span>'
             : '<span class="comp-role">Original</span>';
@@ -1682,7 +1680,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         const famColor = lin.primary_family_color || "#3b82f6";
         const pedSteps = (lin.path || []).map((n, i) => `
           <li class="ped-step">
-            <span class="ped-dot" style="border-color:${esc(famColor)}"></span>
+            <span class="ped-dot" style="border-color:${esc(n.color || famColor)}"></span>
             <span class="ped-name">${esc(n.label)}</span>
             ${n.slug ? `<span class="ped-sub">${esc(n.slug)}</span>` : (i === 0 ? '<span class="ped-sub">No upstream fork detected</span>' : "")}
           </li>`);
@@ -1690,7 +1688,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         if (!lin.is_core_root) {
           pedSteps.push(`
             <li class="ped-step cur">
-              <span class="ped-dot"></span>
+              <span class="ped-dot" style="background:#22c55e;border-color:#22c55e"></span>
               <span class="ped-name">${esc(shortName)}</span>
               <span class="ped-sub">${has(lin.parent_pct) ? `${esc(lin.parent_pct)}% match · current build` : "current build"}</span>
             </li>`);

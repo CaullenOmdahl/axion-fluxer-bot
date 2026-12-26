@@ -81,6 +81,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "Marvisak/VIctory",
         "parent": None,
         "depth": 0,
+        "color": "#2563eb",
         "aliases": ("victory", "marvisak/victory"),
     },
     {
@@ -90,6 +91,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "fxceless/victory-fork",
         "parent": "victory",
         "depth": 1,
+        "color": "#0284c7",
         "aliases": ("hyphenn", "fxceless/victory-fork"),
     },
     {
@@ -99,6 +101,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "larp-more-better/larp-more-better",
         "parent": "victory",
         "depth": 1,
+        "color": "#6366f1",
         "aliases": ("larp", "larpcity", "larpcity/larp", "larp-more-better/larp-more-better"),
     },
     {
@@ -108,6 +111,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "skuza-oss/vodka",
         "parent": "larp",
         "depth": 2,
+        "color": "#0ea5e9",
         "aliases": ("vodka", "skuza-oss/vodka"),
     },
     {
@@ -117,6 +121,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "fablinoo/kelvaroq",
         "parent": "vodka",
         "depth": 3,
+        "color": "#f97316",
         "aliases": ("kelvaroq", "fablinoo/kelvaroq"),
     },
     {
@@ -126,6 +131,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "ReTerryDavis/ReVIctory",
         "parent": "victory",
         "depth": 1,
+        "color": "#8b5cf6",
         "aliases": ("revictory", "reterrydavis/revictory"),
     },
     {
@@ -135,6 +141,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "ItsNotRexed/Leonida",
         "parent": None,
         "depth": 0,
+        "color": "#a855f7",
         "aliases": ("leonida", "itsnotrexed/leonida"),
     },
     {
@@ -144,6 +151,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "ivall/xcl",
         "parent": None,
         "depth": 0,
+        "color": "#06b6d4",
         "aliases": ("xcl", "ivall/xcl"),
     },
     {
@@ -153,6 +161,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "R0Y00/Xbox2Windows",
         "parent": None,
         "depth": 0,
+        "color": "#f59e0b",
         "aliases": ("xbox2windows", "r0y00/xbox2windows"),
     },
     {
@@ -162,6 +171,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "brcly/TuxBox",
         "parent": None,
         "depth": 0,
+        "color": "#ec4899",
         "aliases": ("tuxbox", "brcly/tuxbox"),
     },
     {
@@ -171,6 +181,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "slug": "stellarr-studio/kelvaroq",
         "parent": None,
         "depth": 0,
+        "color": "#ea580c",
         "aliases": ("stellarr-studio/kelvaroq",),
     },
 )
@@ -223,6 +234,16 @@ def family_meta(family_id: str) -> tuple[str, str]:
     return (family_id, OTHER_COLOR)
 
 
+def node_meta(node_or_fam_id: str) -> tuple[str, str]:
+    """Return `(display_label, hex_color)` for a backbone node, Core family, or custom ID."""
+    if node_or_fam_id == "original":
+        return ("Original code", ORIGINAL_COLOR)
+    if node_or_fam_id in NODE_BY_ID:
+        n = NODE_BY_ID[node_or_fam_id]
+        return (n["label"], n["color"])
+    return family_meta(node_or_fam_id)
+
+
 def node_path(node_id: str) -> list[dict[str, str]]:
     """Return the chain of backbone nodes from Core Root down to `node_id`."""
     chain: list[dict[str, str]] = []
@@ -231,7 +252,7 @@ def node_path(node_id: str) -> list[dict[str, str]]:
     while cur and cur in NODE_BY_ID and cur not in seen:
         seen.add(cur)
         n = NODE_BY_ID[cur]
-        chain.append({"id": n["id"], "label": n["label"], "slug": n["slug"]})
+        chain.append({"id": n["id"], "label": n["label"], "slug": n["slug"], "color": n["color"]})
         cur = n["parent"]
     chain.reverse()
     return chain
@@ -240,28 +261,42 @@ def node_path(node_id: str) -> list[dict[str, str]]:
 def build_exclusive_family_breakdown(
     src_blobs: list[tuple[str, str, int]],
     best_file_shared: dict[str, float],
-    per_file_family: dict[str, dict[str, float]],
+    per_file_node: dict[str, dict[str, float]],
     *,
     primary_threshold_pct: float = 10.0,
 ) -> list[dict[str, Any]]:
-    """Compute an exclusive, byte-weighted 100% composition breakdown across Core families.
+    """Compute an exclusive, byte-weighted 100% per-layer ancestry breakdown.
 
-    INVARIANT: Every byte of every source file is attributed to exactly one bucket
-    (`original` for the unshared fraction `1 - best_file_shared[path]`, and the single
-    highest-matching family for `best_file_shared[path]`, tie-breaking in favor of the
-    repo's primary family). Therefore the slices always sum to 100.0% without double-counting
-    vertical ancestors (e.g., VIctory + Larp + Vodka all collapse into the `victory` family).
+    INVARIANT: Every byte of every source file is attributed to exactly ONE bucket:
+      - `original` gets `sz * (1 - best_file_shared[path])`,
+      - the shared fraction `sz * best_file_shared[path]` goes to the **earliest (lowest depth)
+        ancestor** matching within 5% of that file's best ratio (so code present in VIctory is
+        credited to VIctory, code added in Larp to Larp, code added in Vodka to Vodka, code added
+        in Kelvaroq to Kelvaroq, and code ported from another Core family to that family as
+        `role: "horizontal"`).
+    Slices therefore sum to 100.0% without inflating an early root with downstream additions.
     """
     total_bytes = sum(sz for _, _, sz in src_blobs)
     if total_bytes <= 0:
         return []
 
-    # 1. Pick primary Core family by highest raw family-level shared bytes.
+    def _node_family(nid: str) -> str:
+        return NODE_BY_ID[nid]["family"] if nid in NODE_BY_ID else nid
+
+    def _node_depth(nid: str) -> int:
+        return int(NODE_BY_ID[nid]["depth"]) if nid in NODE_BY_ID else 99
+
+    # 1. Pick primary Core family by highest family-level shared bytes.
     family_raw_bytes: dict[str, float] = {}
     for path, _, sz in src_blobs:
-        for fam_id, ratio in per_file_family.get(path, {}).items():
+        per_fam: dict[str, float] = {}
+        for nid, ratio in per_file_node.get(path, {}).items():
             if ratio > 0.0:
-                family_raw_bytes[fam_id] = family_raw_bytes.get(fam_id, 0.0) + (sz * ratio)
+                fid = _node_family(nid)
+                if ratio > per_fam.get(fid, 0.0):
+                    per_fam[fid] = ratio
+        for fid, r in per_fam.items():
+            family_raw_bytes[fid] = family_raw_bytes.get(fid, 0.0) + (sz * r)
 
     primary_family: str | None = None
     if family_raw_bytes:
@@ -269,7 +304,7 @@ def build_exclusive_family_breakdown(
         if (100.0 * best_bytes / total_bytes) >= primary_threshold_pct:
             primary_family = best_fam
 
-    # 2. Exclusively attribute each file's shared bytes to one winning family, rest to original.
+    # 2. Attribute each file's shared bytes to the earliest matching ancestor (or horizontal port).
     buckets: dict[str, float] = {}
     original_bytes = 0.0
     for path, _, sz in src_blobs:
@@ -277,32 +312,39 @@ def build_exclusive_family_breakdown(
         original_bytes += sz * (1.0 - shared)
         if shared <= 0.0:
             continue
-        fams = per_file_family.get(path)
-        if not fams:
+        nodes = per_file_node.get(path)
+        if not nodes:
             continue
-        # Tie-break within 1e-6 in favor of primary_family so vertical inheritance wins ties.
-        winner = max(
-            fams.items(),
-            key=lambda kv: (round(kv[1], 6), 1 if kv[0] == primary_family else 0),
+        max_r = max(nodes.values())
+        # Among anchors within 5% of the file's best match, credit the earliest ancestor
+        # (lowest depth), preferring the primary family on ties.
+        near = [(nid, r) for nid, r in nodes.items() if r >= max_r - 0.05]
+        winner = min(
+            near,
+            key=lambda kv: (
+                0 if _node_family(kv[0]) == primary_family else 1,
+                _node_depth(kv[0]),
+                -kv[1],
+                kv[0],
+            ),
         )[0]
         buckets[winner] = buckets.get(winner, 0.0) + (sz * shared)
 
     slices: list[dict[str, Any]] = []
-    for fam_id, b in sorted(buckets.items(), key=lambda kv: (-kv[1], kv[0])):
+    for nid, b in sorted(buckets.items(), key=lambda kv: (-kv[1], kv[0])):
         pct = round(100.0 * b / total_bytes, 1)
         if pct < 0.5:
             continue
-        label, color = family_meta(fam_id)
-        role = "primary" if fam_id == primary_family else "horizontal"
-        slices.append({"id": fam_id, "label": label, "pct": pct, "role": role, "color": color})
+        label, color = node_meta(nid)
+        role = "primary" if _node_family(nid) == primary_family else "horizontal"
+        slices.append({"id": nid, "label": label, "pct": pct, "role": role, "color": color, "v": 2})
 
     orig_pct = round(100.0 * original_bytes / total_bytes, 1)
     if orig_pct >= 0.5 or not slices:
         slices.append(
-            {"id": "original", "label": "Original code", "pct": orig_pct, "role": "original", "color": ORIGINAL_COLOR}
+            {"id": "original", "label": "Original code", "pct": orig_pct, "role": "original", "color": ORIGINAL_COLOR, "v": 2}
         )
 
-    # Normalize rounding drift on the largest slice so slices sum cleanly to 100.0%.
     total_pct = round(sum(s["pct"] for s in slices), 1)
     if slices and total_pct != 100.0:
         largest = max(slices, key=lambda s: s["pct"])
@@ -315,37 +357,73 @@ def _fallback_composition(
     overlap_matches: list[dict[str, Any]],
     novel_pct: float | None,
     primary_family: str | None,
+    path: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Synthesize a non-double-counted 100% composition when `family_breakdown` wasn't cached yet.
+    """Synthesize a per-generation 100% composition when v2 `family_breakdown` isn't cached yet.
 
-    Collapses vertical ancestors within each Core family (taking the max % per family) and scales
-    shared family weights to fit `(100 - novel_pct)` so slices never exceed 100%.
+    Walks the vertical pedigree from oldest -> newest so each generation gets ONLY its incremental
+    additions above earlier ancestors (e.g. Larp 16.9%, Vodka +58.0%, Kelvaroq +17.8%, Original 7.3%)
+    rather than attributing the entire stack to the earliest Core root.
     """
-    per_fam: dict[str, float] = {}
+    node_pcts: dict[str, float] = {}
+    horiz_fams: dict[str, float] = {}
     for m in overlap_matches:
         pct = float(m.get("shared_pct") or 0.0)
         if pct <= 0.0:
             continue
-        fam_id = anchor_to_family(str(m.get("anchor") or ""), str(m.get("repo") or ""))
-        if pct > per_fam.get(fam_id, 0.0):
-            per_fam[fam_id] = pct
+        anc = str(m.get("anchor") or "")
+        rep = str(m.get("repo") or "")
+        nid = anchor_to_node(anc, rep)
+        fid = anchor_to_family(anc, rep)
+        if primary_family and fid == primary_family and nid is not None:
+            if pct > node_pcts.get(nid, 0.0):
+                node_pcts[nid] = pct
+        else:
+            key = nid if (nid is not None and NODE_BY_ID[nid]["parent"] is None) else fid
+            if pct > horiz_fams.get(key, 0.0):
+                horiz_fams[key] = pct
 
-    if novel_pct is None and not per_fam:
+    if novel_pct is None and not node_pcts and not horiz_fams:
         return []
 
-    orig = max(0.0, min(100.0, float(novel_pct))) if novel_pct is not None else max(0.0, 100.0 - sum(per_fam.values()))
+    orig = max(0.0, min(100.0, float(novel_pct))) if novel_pct is not None else 0.0
     shared_budget = max(0.0, 100.0 - orig)
-    raw_sum = sum(per_fam.values())
+
+    # Compute incremental per-layer shares along the vertical pedigree (oldest -> newest).
+    ordered_ids = [n["id"] for n in (path or []) if n["id"] in node_pcts]
+    for nid in sorted(node_pcts, key=lambda x: NODE_BY_ID[x]["depth"]):
+        if nid not in ordered_ids:
+            ordered_ids.append(nid)
+
+    raw_layers: list[tuple[str, float, str]] = []  # (id, raw_weight, role)
+    cum = 0.0
+    for nid in ordered_ids:
+        val = node_pcts[nid]
+        delta = max(0.0, val - cum)
+        if delta > 0.0:
+            raw_layers.append((nid, delta, "primary"))
+            cum = val
+
+    # If the union shared budget (`100 - novel`) exceeds the deepest anchor's raw %
+    # (because some files came from sibling/branch deltas), attribute the remainder to the
+    # deepest matched layer in the vertical chain when there are no horizontal ports.
+    if raw_layers and not horiz_fams and shared_budget > cum:
+        last_id, last_w, last_role = raw_layers[-1]
+        raw_layers[-1] = (last_id, last_w + (shared_budget - cum), last_role)
+
+    for hkey, hval in sorted(horiz_fams.items(), key=lambda kv: (-kv[1], kv[0])):
+        raw_layers.append((hkey, hval, "horizontal"))
+
+    raw_sum = sum(w for _, w, _ in raw_layers)
     scale = (shared_budget / raw_sum) if (raw_sum > 0.0 and shared_budget > 0.0) else 0.0
 
     slices: list[dict[str, Any]] = []
-    for fam_id, raw_pct in sorted(per_fam.items(), key=lambda kv: (-kv[1], kv[0])):
-        pct = round(raw_pct * scale, 1)
+    for sid, w, role in sorted(raw_layers, key=lambda item: (-item[1], item[0])):
+        pct = round(w * scale, 1)
         if pct < 0.5:
             continue
-        label, color = family_meta(fam_id)
-        role = "primary" if fam_id == primary_family else "horizontal"
-        slices.append({"id": fam_id, "label": label, "pct": pct, "role": role, "color": color})
+        label, color = node_meta(sid)
+        slices.append({"id": sid, "label": label, "pct": pct, "role": role, "color": color})
 
     orig_r = round(orig, 1)
     if orig_r >= 0.5 or not slices:
@@ -412,18 +490,16 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
         if nid is not None and pct > node_best.get(nid, 0.0):
             node_best[nid] = pct
 
-    # Guard against stale cached `family_breakdown` written under an older taxonomy
-    # (e.g., `fablinoo/kelvaroq` cached under `kelvaroq` before it moved under `victory`).
-    if raw_breakdown and fam_best:
-        cached_fams = {str(s.get("id") or "") for s in raw_breakdown if s.get("id") != "original"}
-        if any(cf not in fam_best for cf in cached_fams):
-            raw_breakdown = []
+    # Only trust v2 per-layer cached `family_breakdown` (ignore older v1 collapsed breakdowns).
+    if raw_breakdown and not all(s.get("v") == 2 for s in raw_breakdown):
+        raw_breakdown = []
 
-    # Determine primary family (from exact breakdown if available, else highest overlap >= 15%).
+    # Determine primary family (from exact v2 breakdown if available, else highest overlap >= 15%).
     primary_family: str | None = None
     for s in raw_breakdown:
         if s.get("role") == "primary":
-            primary_family = str(s.get("id") or "")
+            sid = str(s.get("id") or "")
+            primary_family = NODE_BY_ID[sid]["family"] if sid in NODE_BY_ID else sid
             break
     if not primary_family and fam_best:
         best_fam, best_pct = max(fam_best.items(), key=lambda kv: kv[1])
@@ -456,6 +532,12 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
             root_nodes = [n["id"] for n in BACKBONE_NODES if n["family"] == primary_family and n["parent"] is None]
             parent_node = root_nodes[0] if root_nodes else None
 
+    path_nodes = (
+        node_path(parent_node)
+        if parent_node
+        else [{"id": "independent", "label": "Independent / Clean-Room", "slug": "", "color": ORIGINAL_COLOR}]
+    )
+
     composition = (
         raw_breakdown
         if raw_breakdown
@@ -463,6 +545,7 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
             overlap_matches,
             novel_pct,
             None if primary_family == "independent" else primary_family,
+            path_nodes,
         )
     )
 
@@ -480,7 +563,7 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
         "parent_label": NODE_BY_ID[parent_node]["label"] if parent_node and parent_node in NODE_BY_ID else fam_label,
         "parent_pct": parent_pct,
         "is_core_root": False,
-        "path": node_path(parent_node) if parent_node else [{"id": "independent", "label": "Independent / Clean-Room", "slug": ""}],
+        "path": path_nodes,
         "horizontal_ports": horizontal,
         "composition": composition,
         "exact_breakdown": bool(raw_breakdown),
