@@ -144,7 +144,7 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertEqual(blob_report.category_status("dmca"), "FAIL")
         self.assertEqual(blob_report.dmca_risk_score, 65)
 
-        # Crediting a previously DMCA-removed repo in README -> DMCA FAIL 100 (Dec 2026 precedent)
+        # Crediting a previously DMCA-removed repo in README -> DMCA FAIL 95 (100 reserved for DMCA-issued)
         credit_report = scan_tree_and_files(
             "example/credit-fork",
             "main",
@@ -153,18 +153,20 @@ class RepoValidatorTests(unittest.TestCase):
             {"README.md": "# My Runner\nA modified version of VIctory for Windows.\n"},
         )
         self.assertEqual(credit_report.category_status("dmca"), "FAIL")
-        self.assertEqual(credit_report.dmca_risk_score, 100)
+        self.assertEqual(credit_report.dmca_risk_score, 95)
 
-        # Committed screenshots + host DLL + SDK header -> WARN only (not FAIL)
+        # Committed screenshots + many compiled .dxil shaders + host DLL + SDK header -> grouped WARN, capped <= 45
         warn_only = scan_tree_and_files(
             "example/warn-only",
             "main",
             "MIT",
-            ["vendor/SDL3.dll", "docs/screenshot_menu.png", "include/d3d12_xs.h"],
+            ["vendor/SDL3.dll", "docs/screenshot_menu.png", "include/d3d12_xs.h"]
+            + [f"shaders/pass_{i}.dxil" for i in range(50)],
             {"README.md": "Bring your own files to run.\n"},
         )
         self.assertEqual(warn_only.category_status("dmca"), "WARN")
-        self.assertLess(warn_only.dmca_risk_score, 100)
+        self.assertLessEqual(warn_only.dmca_risk_score, 45)
+        self.assertTrue(any("github.com/github/dmca" in f.detail for f in warn_only.findings))
 
         # Clean-room Rust HLE/loader source files (`acphal.rs`, `bcpack_tables.rs`) must NOT false-positive
         axion_like = scan_tree_and_files(

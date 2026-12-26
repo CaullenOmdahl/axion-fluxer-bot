@@ -32,7 +32,7 @@ class NameTests(unittest.TestCase):
         report = ValidationReport("o/r", "main", "MIT", 1, 1, source_files=1)
         self.assertEqual(report.dmca_risk_score, 0)
         apply_name_scan(report, name_scan.NameScan(["src/patches.rs:1"]))
-        self.assertEqual((report.dmca_risk_score, report.overall_status), (100, "FAIL"))
+        self.assertEqual((report.dmca_risk_score, report.overall_status), (95, "FAIL"))
         text = str(format_validation_embed(report))
         self.assertIn("src/patches.rs:1", text)
         self.assertNotIn("restricted/proprietary file", text)

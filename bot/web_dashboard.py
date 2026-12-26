@@ -211,7 +211,8 @@ def build_dashboard_payload(memory: Any, *, include_findings: bool = False) -> d
             "status": e.status,
             "verdict": v or "UNVALIDATED",
             "fidelity": e.last_fidelity,
-            "dmca_risk": e.last_dmca_risk,
+            # Reserve 100/100 exclusively for repositories that have already received a DMCA takedown.
+            "dmca_risk": 100 if e.status == "dmca_removed" else (min(95, e.last_dmca_risk) if e.last_dmca_risk is not None else None),
             "novel_pct": round(e.last_novel_pct, 1) if e.last_novel_pct is not None else None,
             "license": e.last_license or "NONE",
             "branch": e.last_branch,
@@ -966,8 +967,8 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         </summary>
         <div class="guide-grid">
           <div>
-            <h2>Why DMCA Risk = 100 Happens</h2>
-            <p>A <strong>FAIL</strong> is calibrated directly against the 28 public Nov–Dec 2026 Take-Two notices in <code>github/dmca</code>: naming the commercial title in source/README/metadata (even a single comment line), crediting or linking previously DMCA-removed repos (<code>VIctory</code>, <code>victory-fork</code>, <code>Leonida</code>, <code>larpcity/larp</code>, <code>vodka</code>), or tracking proprietary game/console assets. Non-cited items (prebuilt binaries, SDK headers, BCPack tables, committed screenshots, or BYOF wording) are marked <strong>WARN</strong> rather than FAIL.</p>
+            <h2>Why DMCA Risk = 95 / 100 Happens</h2>
+            <p><strong>100/100</strong> is reserved exclusively for repositories that have already been issued a DMCA takedown. For active repos, <strong>FAIL (95/100)</strong> is calibrated directly against the 28 public Nov–Dec 2026 Take-Two notices in <code>github/dmca</code>: naming the commercial title in source/README/metadata (even a single comment line), crediting or linking previously DMCA-removed repos (<code>VIctory</code>, <code>victory-fork</code>, <code>Leonida</code>, <code>larpcity/larp</code>, <code>vodka</code>), or tracking proprietary game/console assets. Non-cited items (prebuilt binaries, compiled shaders, SDK headers, BCPack tables, committed screenshots, or BYOF wording) are capped at <strong>WARN (≤45)</strong>.</p>
           </div>
           <div>
             <h2>Hardware Fidelity (0–100)</h2>
@@ -1726,7 +1727,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
           ${scoreCard("Hardware Fidelity", d.fidelity, fidTone(d.fidelity), "/100",
             has(d.fidelity) ? "Higher is closer to native console defaults" : d.is_mod ? "Mods are not scored for fidelity" : d.fidelity_unverified || "No score recorded")}
           ${scoreCard("DMCA Risk", d.dmca_risk, riskTone(d.dmca_risk), "/100",
-            !has(d.dmca_risk) ? "No score recorded" : d.dmca_risk === 0 ? "Clean-room (0 risk)" : "Lower is safer — 100 = active takedown trigger", true)}
+            !has(d.dmca_risk) ? "No score recorded" : d.dmca_risk === 0 ? "Clean-room (0 risk)" : d.status === "dmca_removed" ? "DMCA takedown issued (100)" : "Lower is safer — 95 = active trigger · 100 = DMCA issued", true)}
           ${scoreCard("Novel Code", d.novel_pct, "t-NOVEL", "%",
             has(d.novel_pct) ? "Line-verified against public reference anchors" : "No score recorded")}
         </section>

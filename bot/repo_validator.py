@@ -525,20 +525,24 @@ class ValidationReport:
 
     @property
     def dmca_risk_score(self) -> int:
-        """DMCA / legal risk score from 0 (100% clean-room zero risk) to 100 (clear violation).
+        """DMCA / legal risk score from 0 (100% clean-room zero risk) to 95 (active takedown trigger).
 
-        Additions (clamped to [0, 100]):
-        - DMCA / proprietary asset / SDK fingerprint (`dmca` FAIL): +35 each
-        - DMCA warning (`dmca` WARN): +15 each
+        INVARIANT: `100` is reserved exclusively for repositories already issued a DMCA takedown
+        (`status == "dmca_removed"` on the ledger). Active repos cap at `95`.
+        Additions:
+        - Active high-risk trigger (names commercial title or credits DMCA-removed repo): 95
+        - DMCA / proprietary game/console asset (`dmca` FAIL): +35 each
+        - DMCA warning (`dmca` WARN): +15 each (capped at 45 so non-cited WARNs never stack to FAIL)
         - License conflict / copyleft contamination (`license` FAIL): +25 each
-        - The commercial game is named anywhere in the repository: always 100
         """
         if any(f.max_risk for f in self.findings):
-            return 100
+            return 95
         dmca_fail = 35 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "FAIL")
-        dmca_warn = 15 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "WARN")
+        # Cap WARN-only DMCA points at 45 so non-cited warnings (e.g. compiled shaders, BCPack
+        # tables) can never stack to 95/100 without an actual DMCA FAIL trigger.
+        dmca_warn = min(45, 15 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "WARN"))
         lic_fail = 25 * sum(1 for f in self.findings if f.category == "license" and f.severity == "FAIL")
-        return min(100, dmca_fail + dmca_warn + lic_fail)
+        return min(95, dmca_fail + dmca_warn + lic_fail)
 
     @property
     def security_risk_score(self) -> int:
@@ -1091,6 +1095,7 @@ def scan_tree_and_files(
     # - Non-cited binary/shader/archive extensions & SDK/codename/BCPack paths -> WARN (+15).
     # - Committed screenshot/capture media -> single grouped WARN (+15; cited in 3 Dec 2026 DMCAs).
     opaque_bins: list[str] = []
+    warn_binaries: list[tuple[str, str]] = []
     screenshot_media: list[str] = []
     for path in tree_paths:
         lower = path.lower()
@@ -1101,20 +1106,13 @@ def scan_tree_and_files(
                     category="dmca",
                     severity="FAIL",
                     location=path,
-                    detail=f"Tracked proprietary game/console asset (`{matched_fail_ext}`).",
+                    detail=f"Tracked proprietary game/console asset (`{matched_fail_ext}`). Precedent: [github/dmca 2026-11-24-take-two.md](https://github.com/github/dmca/blob/master/2026/11/2026-11-24-take-two.md).",
                 )
             )
             continue
         matched_warn_ext = next((ext for ext in _DMCA_WARN_ASSET_EXTS if lower.endswith(ext)), None)
         if matched_warn_ext:
-            report.findings.append(
-                Finding(
-                    category="dmca",
-                    severity="WARN",
-                    location=path,
-                    detail=f"Tracked prebuilt binary/shader/archive (`{matched_warn_ext}`; not cited in 2026 DMCA notices, WARN-only).",
-                )
-            )
+            warn_binaries.append((path, matched_warn_ext))
             continue
 
         if _SCREENSHOT_MEDIA_RE.search(path):
@@ -1183,6 +1181,19 @@ def scan_tree_and_files(
                     )
                 )
 
+    if warn_binaries:
+        exts = sorted({ext for _, ext in warn_binaries})
+        sample = ", ".join(p for p, _ in warn_binaries[:2])
+        more = f" (+{len(warn_binaries) - 2} more)" if len(warn_binaries) > 2 else ""
+        report.findings.append(
+            Finding(
+                category="dmca",
+                severity="WARN",
+                location=warn_binaries[0][0],
+                detail=f"Tracked {len(warn_binaries)} prebuilt binary/shader/archive file(s) ({', '.join(exts)}: {sample}{more}; not cited in Nov-Dec 2026 DMCA notices, WARN-only).",
+            )
+        )
+
     if screenshot_media:
         sample = ", ".join(screenshot_media[:2])
         more = f" (+{len(screenshot_media) - 2} more)" if len(screenshot_media) > 2 else ""
@@ -1191,7 +1202,7 @@ def scan_tree_and_files(
                 category="dmca",
                 severity="WARN",
                 location=screenshot_media[0],
-                detail=f"Committed screenshot/media asset(s) ({sample}{more}) — verify zero in-game captures (cited in Dec 2026 DMCA notices).",
+                detail=f"Committed screenshot/media asset(s) ({sample}{more}) — verify zero in-game captures. Precedent: [ScarlettPort 2026-12-01-take-two-9.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-01-take-two-9.md), [flamingo 2026-12-03-take-two-10.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-03-take-two-10.md).",
             )
         )
 
@@ -1226,7 +1237,7 @@ def scan_tree_and_files(
                         category="dmca",
                         severity="FAIL",
                         location=f"{path}:{lineno}",
-                        detail=f"Credits or links a previously DMCA-removed repository (cited as takedown grounds in Dec 2026 xcl/kelvaroq/larpcity notices): `{stripped[:90]}`",
+                        detail=f"Credits or links a previously DMCA-removed repository: `{stripped[:90]}`. Precedent: [xcl 2026-12-03-take-two-3.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-03-take-two-3.md), [kelvaroq 2026-12-03-take-two.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-03-take-two.md), [larpcity 2026-12-15-take-two.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-15-take-two.md).",
                         max_risk=True,
                     )
                 )
@@ -1237,7 +1248,7 @@ def scan_tree_and_files(
                         category="dmca",
                         severity="WARN",
                         location=f"{path}:{lineno}",
-                        detail=f"Single-build version or 'bring your own files' wording (cited as corroborating evidence in Nov-Dec 2026 DMCA notices): `{stripped[:90]}`",
+                        detail=f"Single-build version or 'bring your own files' wording: `{stripped[:90]}`. Precedent: [2026-12-01-take-two-3.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-01-take-two-3.md), [TuxBox 2026-12-03-take-two-7.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-03-take-two-7.md).",
                     )
                 )
 
@@ -1810,7 +1821,11 @@ def apply_name_scan(report: ValidationReport, scan: name_scan.NameScan) -> None:
             category="dmca",
             severity="FAIL",
             location=scan.locations[0],
-            detail=f"Names the commercial game: {sample}{more}.",
+            detail=(
+                f"Names the commercial game: {sample}{more}. "
+                "Precedent: [vodka 2026-12-22-take-two.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-22-take-two.md), "
+                "[Leonida 2026-11-24-take-two.md](https://github.com/github/dmca/blob/master/2026/11/2026-11-24-take-two.md)."
+            ),
             max_risk=True,
         ),
     )
