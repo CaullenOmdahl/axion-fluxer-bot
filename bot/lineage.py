@@ -412,6 +412,13 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
         if nid is not None and pct > node_best.get(nid, 0.0):
             node_best[nid] = pct
 
+    # Guard against stale cached `family_breakdown` written under an older taxonomy
+    # (e.g., `fablinoo/kelvaroq` cached under `kelvaroq` before it moved under `victory`).
+    if raw_breakdown and fam_best:
+        cached_fams = {str(s.get("id") or "") for s in raw_breakdown if s.get("id") != "original"}
+        if any(cf not in fam_best for cf in cached_fams):
+            raw_breakdown = []
+
     # Determine primary family (from exact breakdown if available, else highest overlap >= 15%).
     primary_family: str | None = None
     for s in raw_breakdown:

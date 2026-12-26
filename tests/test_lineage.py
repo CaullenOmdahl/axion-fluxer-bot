@@ -144,11 +144,19 @@ class TestLineageAndComposition(unittest.TestCase):
                 {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 370, "total_files": 501, "shared_pct": 74.9},
                 {"anchor": "Larp", "repo": "larp-more-better/larp-more-better", "shared_files": 80, "total_files": 501, "shared_pct": 16.9},
             ],
+            # Stale cached breakdown from before fablinoo/kelvaroq moved under victory
+            "family_breakdown": [
+                {"id": "kelvaroq", "label": "Kelvaroq (Rust)", "pct": 81.4, "role": "primary", "color": "#f97316"},
+                {"id": "victory", "label": "VIctory", "pct": 11.3, "role": "horizontal", "color": "#3b82f6"},
+                {"id": "original", "label": "Original code", "pct": 7.3, "role": "original", "color": "#22c55e"},
+            ],
         }
         lin = analyze_repo_lineage(item)
         self.assertEqual(lin["primary_family"], "victory")
         self.assertEqual([n["id"] for n in lin["path"]], ["victory", "larp", "vodka", "kelvaroq_vodka"])
         self.assertEqual(lin["horizontal_ports"], [])
+        self.assertEqual([s["id"] for s in lin["composition"]], ["victory", "original"])
+        self.assertAlmostEqual(lin["composition"][0]["pct"], 92.7, places=1)
 
 
 if __name__ == "__main__":

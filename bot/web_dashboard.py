@@ -1391,8 +1391,8 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
       text-align: center; pointer-events: none; padding: 0 18px;
     }
-    .donut-center strong { font-family: var(--mono); font-size: 1.25rem; line-height: 1.1; color: var(--ink); }
-    .donut-center span { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-top: 2px; }
+    .donut-center strong { font-family: var(--mono); font-size: 1.2rem; line-height: 1.1; color: var(--ink); }
+    .donut-center span { font-size: 0.64rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-top: 3px; max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .comp-meta { min-width: 0; }
     .comp-kicker {
       font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); margin: 0 0 8px;
@@ -1419,7 +1419,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .comp-lbl { display: inline-flex; align-items: center; gap: 7px; min-width: 0; color: var(--ink); font-weight: 600; }
     .comp-dot { width: 10px; height: 10px; border-radius: 2px; flex: 0 0 auto; }
     .comp-role {
-      font-size: 0.7rem; font-weight: 500; padding: 1px 6px; border-radius: 3px;
+      font-size: 0.7rem; font-weight: 500; padding: 1px 6px; border-radius: 3px; white-space: nowrap;
       background: var(--ground); border: 1px solid var(--rule); color: var(--muted);
     }
     .comp-role.horiz { border-color: var(--signal); color: var(--ink); }
