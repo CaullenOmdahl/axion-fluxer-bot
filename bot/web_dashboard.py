@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from .lineage import analyze_repo_lineage, build_lineage_payload
 from .repo_ledger import canonical_key_from_parts
 from .repo_validator import _validation_report_from_dict
 
@@ -153,6 +154,7 @@ def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
             "findings": findings,
             "reason_tags": _summarize_reason_tags(findings),
             "overlap_matches": overlap,
+            "family_breakdown": list(report.family_breakdown or []),
             "default_settings": default_settings_list,
             "security_capabilities": security_caps,
             "remediation": report.remediation,
@@ -239,6 +241,7 @@ def build_dashboard_payload(memory: Any, *, include_findings: bool = False) -> d
             item["warn_count"] = cached["warn_count"]
             item["reason_tags"] = cached["reason_tags"]
             item["overlap_matches"] = cached["overlap_matches"]
+            item["family_breakdown"] = cached["family_breakdown"]
             if include_findings:
                 item["findings"] = cached["findings"]
                 item["deep_summary"] = cached["deep_summary"]
@@ -248,6 +251,7 @@ def build_dashboard_payload(memory: Any, *, include_findings: bool = False) -> d
                 item["remediation"] = cached["remediation"]
                 item["name_scan_complete"] = cached["name_scan_complete"]
                 item["dev_mode"] = cached["dev_mode"]
+        item["lineage"] = analyze_repo_lineage(item)
         items.append(item)
 
     return {
@@ -277,6 +281,13 @@ def build_detail_payload(memory: Any, repo_key: str) -> dict[str, Any] | None:
         if item["repo_key"] == entry.repo_key:
             return item
     return None
+
+
+def build_lineage_api_payload(memory: Any) -> dict[str, Any]:
+    """Return the genealogy tree and cross-family composition payload for `/api/lineage`."""
+    dash = build_dashboard_payload(memory, include_findings=False)
+    tree = build_lineage_payload(dash["entries"])
+    return {"generated_at": dash["generated_at"], **tree}
 
 
 # Pages and JSON may be stored but must be revalidated, so a new validation shows up at once
@@ -354,6 +365,10 @@ def _fill(template: str, values: dict[str, str]) -> str:
 
 def _render_index_page() -> str:
     return _fill(_INDEX_HTML, {"__PAGE_URL__": _html.escape(_public_base() + "/")})
+
+
+def _render_lineage_page() -> str:
+    return _fill(_LINEAGE_HTML, {"__PAGE_URL__": _html.escape(_public_base() + "/lineage")})
 
 
 def _render_not_found_page(path: str) -> str:
@@ -460,12 +475,25 @@ def handle_request(memory: Any, method: str, target: str, *, if_none_match: str 
             extra_headers={"Access-Control-Allow-Origin": "*"},
         )
 
+    if path == "/api/lineage":
+        payload = build_lineage_api_payload(memory)
+        return as_json(
+            200,
+            "OK",
+            json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            cache_control=_REVALIDATE,
+            extra_headers={"Access-Control-Allow-Origin": "*"},
+        )
+
     # Programs get JSON errors under `/api/`; everything else is a person in a browser.
     if path.startswith("/api/"):
         return as_json(404, "Not Found", b'{"error":"Not found"}')
 
     if path in ("/", "/index.html"):
         return as_html(200, "OK", _render_index_page().encode("utf-8"), cache_control=_REVALIDATE, csp=_INDEX_CSP)
+
+    if path in ("/lineage", "/lineage/"):
+        return as_html(200, "OK", _render_lineage_page().encode("utf-8"), cache_control=_REVALIDATE, csp=_LINEAGE_CSP)
 
     if path.startswith("/report/"):
         raw_key = unquote(path[len("/report/"):]).strip().strip("/")
@@ -942,7 +970,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       <div class="actions">
         <span id="updatedAt" role="status">Loading…</span>
         <button class="btn" id="refreshBtn" type="button">Refresh</button>
-        <nav aria-label="Data"><a class="btn" href="/api/builds">JSON API</a></nav>
+        <nav aria-label="Views"><a class="btn" href="/lineage">Genealogy</a> <a class="btn" href="/api/builds">JSON API</a></nav>
       </div>
     </header>
 
@@ -1352,6 +1380,44 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .over-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 10px 0; border-bottom: 1px solid var(--rule); }
     .over-row:last-child { border-bottom: 0; }
     .over-row b { color: var(--novel); }
+    .comp-box {
+      display: grid; grid-template-columns: 152px 1fr; gap: 20px; align-items: center;
+      padding: 16px 18px; margin-bottom: 16px; background: var(--well); border: 1px solid var(--rule); border-radius: 4px;
+    }
+    .donut-wrap { position: relative; width: 144px; height: 144px; }
+    .donut-wrap svg { display: block; width: 144px; height: 144px; transform: rotate(-90deg); }
+    .donut-center {
+      position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; pointer-events: none; padding: 0 18px;
+    }
+    .donut-center strong { font-family: var(--mono); font-size: 1.25rem; line-height: 1.1; color: var(--ink); }
+    .donut-center span { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-top: 2px; }
+    .comp-meta { min-width: 0; }
+    .comp-kicker {
+      font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); margin: 0 0 8px;
+    }
+    .lin-path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 12px; font-size: 0.82rem; }
+    .lin-node {
+      display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 3px;
+      background: var(--ground); border: 1px solid var(--rule-strong); font-family: var(--mono); font-size: 0.76rem; color: var(--ink);
+    }
+    .lin-node.cur { border-color: var(--signal); font-weight: 700; }
+    .lin-arrow { color: var(--muted); font-size: 0.78rem; }
+    .dna-list { list-style: none; padding: 0; margin: 0 0 10px; display: grid; gap: 9px; font-size: 0.82rem; }
+    .dna-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+    .comp-lbl { display: inline-flex; align-items: center; gap: 7px; min-width: 0; color: var(--ink); font-weight: 600; }
+    .comp-dot { width: 10px; height: 10px; border-radius: 2px; flex: 0 0 auto; }
+    .comp-role {
+      font-size: 0.7rem; font-weight: 500; padding: 1px 6px; border-radius: 3px;
+      background: var(--ground); border: 1px solid var(--rule); color: var(--muted);
+    }
+    .comp-role.horiz { border-color: var(--signal); color: var(--ink); }
+    .dna-track { height: 7px; width: 100%; border-radius: 99px; background: var(--ground); border: 1px solid var(--rule); overflow: hidden; }
+    .dna-fill { display: block; height: 100%; border-radius: 99px; }
+    .comp-note { font-size: 0.76rem; color: var(--muted); margin: 0 0 8px; }
+    .lin-link { font-size: 0.8rem; font-weight: 600; color: var(--novel); text-decoration: none; }
+    .lin-link:hover { text-decoration: underline; }
+    @media (max-width: 560px) { .comp-box { grid-template-columns: 1fr; justify-items: center; } .comp-meta { width: 100%; } }
     .item-card {
       background: var(--well); border: 1px solid var(--rule); padding: 12px 14px; margin-bottom: 10px; border-radius: 4px;
     }
@@ -1573,6 +1639,62 @@ _REPORT_HTML = _compose(r"""<!doctype html>
           <div><strong>${esc(o.anchor)}</strong><div class="item-loc">${esc(o.repo)} · ${esc(o.shared_files)}/${esc(o.total_files)} files</div></div>
           <b class="num">${esc(o.shared_pct)}%</b>
         </div>`).join("");
+      const lin = d.lineage || null;
+      const compSlices = (lin && Array.isArray(lin.composition)) ? lin.composition : [];
+      const renderDonut = (slices) => {
+        if (!slices.length) return "";
+        const R = 56, C = 2 * Math.PI * R;
+        let offset = 0;
+        const arcs = slices.map((s) => {
+          const frac = Math.max(0, Math.min(100, Number(s.pct) || 0)) / 100;
+          const len = frac * C;
+          const seg = `<circle cx="72" cy="72" r="${R}" fill="none" stroke="${esc(s.color || "#64748b")}" stroke-width="18" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"></circle>`;
+          offset += len;
+          return seg;
+        }).join("");
+        const primary = slices.find((s) => s.role === "primary");
+        const orig = slices.find((s) => s.role === "original");
+        const top = primary || orig || slices[0];
+        const centerVal = `${Number(top.pct).toFixed(1).replace(/\.0$/, "")}%`;
+        const centerSub = top.role === "original" ? "original" : top.label;
+        const roleBadge = (r) => r === "primary"
+          ? '<span class="comp-role">Primary lineage</span>'
+          : r === "horizontal"
+            ? '<span class="comp-role horiz">Ported in</span>'
+            : '<span class="comp-role">Original</span>';
+        const dnaRows = slices.map((s) => `
+          <li>
+            <div class="dna-row-top">
+              <span class="comp-lbl"><span class="comp-dot" style="background:${esc(s.color || "#64748b")}"></span><span>${esc(s.label)}</span> ${roleBadge(s.role)}</span>
+              <b class="num">${esc(s.pct)}%</b>
+            </div>
+            <div class="dna-track" aria-hidden="true"><span class="dna-fill" style="width:${pct(s.pct)}%;background:${esc(s.color || "#64748b")}"></span></div>
+          </li>`).join("");
+        const pathNodes = (lin.path || []).map((n) => `<span class="lin-node">${esc(n.label)}</span>`);
+        const shortName = String(d.display_repo || d.repo_key || "").split("/").pop();
+        if (!lin.is_core_root) {
+          pathNodes.push(`<span class="lin-node cur">${esc(shortName)}${has(lin.parent_pct) ? ` · ${esc(lin.parent_pct)}%` : ""}</span>`);
+        }
+        const treeHref = "/lineage#" + encodeURIComponent(d.repo_key || "");
+        return `
+          <div class="comp-box">
+            <div class="donut-wrap" role="img" aria-label="Codebase ancestry: ${esc(slices.map((s) => `${s.label} ${s.pct}%`).join(", "))}">
+              <svg viewBox="0 0 144 144" aria-hidden="true">
+                <circle cx="72" cy="72" r="${R}" fill="none" stroke="var(--rule)" stroke-width="18"></circle>
+                ${arcs}
+              </svg>
+              <div class="donut-center"><strong>${esc(centerVal)}</strong><span>${esc(centerSub)}</span></div>
+            </div>
+            <div class="comp-meta">
+              <p class="comp-kicker">Codebase Ancestry</p>
+              <div class="lin-path" aria-label="Direct lineage path">${pathNodes.join('<span class="lin-arrow" aria-hidden="true">→</span>')}</div>
+              <ul class="dna-list">${dnaRows}</ul>
+              ${!lin.exact_breakdown ? '<p class="comp-note">Estimated from cached anchor overlaps (normalized to 100%).</p>' : ""}
+              <a class="lin-link" href="${esc(treeHref)}">View in Genealogy Tree →</a>
+            </div>
+          </div>`;
+      };
+      const compHtml = renderDonut(compSlices);
       const settings = (d.default_settings || []).map((s) => `
         <div class="item-card">
           <div class="item-top">
@@ -1624,7 +1746,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
 
         <div class="grid-2">
           ${panel("Build Metadata", `<dl class="facts">${facts.map(([k, v, mono]) => `<dt>${esc(k)}</dt><dd${mono ? ' class="num"' : ""}>${esc(v)}</dd>`).join("")}</dl>`)}
-          ${panel("Overlap & Lineage", (lineage ? `<ul class="lineage">${lineage}</ul>` : "")
+          ${panel("Overlap & Lineage", compHtml + (lineage ? `<ul class="lineage">${lineage}</ul>` : "")
             + (overlap || '<p class="muted">No shared-codebase overlap recorded.</p>'))}
         </div>
 
@@ -1728,6 +1850,250 @@ _REPORT_HTML = _compose(r"""<!doctype html>
 """)
 
 
+_LINEAGE_HTML = _compose(r"""<!doctype html>
+<html lang="en">
+<head>
+  <!--HEAD_SHARED-->
+  <title>AXION Validator — Codebase Genealogy &amp; Horizontal Ports</title>
+  <meta name="description" content="Interactive genealogy tree showing Core upstream lineages, derivatives, and horizontal cross-family code ports across all validated builds." />
+  <link rel="canonical" href="__PAGE_URL__" />
+  <meta property="og:title" content="AXION Validator — Codebase Genealogy" />
+  <meta property="og:description" content="Family tree of validated builds grouped by Core upstream root, with horizontal port attribution." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="__PAGE_URL__" />
+  <style>
+    /*CSS_SHARED*/
+
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 32px 24px 64px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 16px 24px; padding-bottom: 20px; border-bottom: 1px solid var(--rule); }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    h1 { margin: 0; font-size: clamp(1.75rem, 1.4rem + 1.5vw, 2.4rem); letter-spacing: 0.04em; }
+    .sub { margin: 6px 0 0; max-width: 72ch; color: var(--muted); font-size: 0.92rem; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 22px 0; }
+    .kpi { background: var(--panel); border: 1px solid var(--rule); padding: 14px 16px; }
+    .kpi dt { font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .kpi dd { margin: 4px 0 0; font: 700 1.65rem/1.1 var(--mono); color: var(--ink); }
+
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 22px; }
+    .search {
+      flex: 1 1 240px; min-height: 40px; padding: 0 12px; border-radius: 4px;
+      border: 1px solid var(--rule-strong); background: var(--panel); color: var(--ink); font-size: 0.875rem;
+    }
+    .pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 11px; border-radius: 4px;
+      border: 1px solid var(--rule-strong); background: var(--panel); color: var(--ink); font-size: 0.8rem; cursor: pointer;
+    }
+    .pill[aria-pressed="true"] { border-color: var(--signal); background: var(--well); font-weight: 700; }
+    .dot { width: 9px; height: 9px; border-radius: 2px; flex: 0 0 auto; }
+
+    .fam-card {
+      background: var(--panel); border: 1px solid var(--rule); border-left: 4px solid var(--rule-strong);
+      margin-bottom: 18px; border-radius: 4px; overflow: hidden;
+    }
+    .fam-head {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px 16px;
+      padding: 16px 20px; border-bottom: 1px solid var(--rule); background: var(--well);
+    }
+    .fam-head h2 { margin: 0; font-size: 1.25rem; letter-spacing: 0.06em; text-transform: uppercase; display: flex; align-items: center; gap: 10px; }
+    .fam-desc { margin: 4px 0 0; font-size: 0.84rem; color: var(--muted); }
+    .fam-cnt { font-family: var(--mono); font-size: 0.82rem; color: var(--muted); }
+
+    .tree { list-style: none; margin: 0; padding: 14px 20px 18px; }
+    .tree ul { list-style: none; margin: 8px 0 0 18px; padding: 0 0 0 16px; border-left: 1px dashed var(--rule-strong); }
+    .branch { margin-bottom: 10px; }
+    .branch:last-child { margin-bottom: 0; }
+    .branch-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 0.88rem; }
+    .branch-lbl { font-weight: 700; color: var(--ink); }
+    .branch-slug { font-family: var(--mono); font-size: 0.76rem; color: var(--muted); }
+
+    .leaf {
+      display: grid; grid-template-columns: minmax(200px, 1.2fr) minmax(130px, 0.8fr) auto; gap: 10px 14px;
+      align-items: center; padding: 9px 12px; margin-bottom: 6px; background: var(--ground);
+      border: 1px solid var(--rule); border-radius: 4px; transition: border-color 0.15s ease;
+    }
+    .leaf:last-child { margin-bottom: 0; }
+    .leaf:hover { border-color: var(--rule-strong); }
+    .leaf.hi { border-color: var(--signal); box-shadow: 0 0 0 2px color-mix(in srgb, var(--signal) 35%, transparent); }
+    .leaf-main { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+    .leaf-name { font-family: var(--mono); font-size: 0.84rem; font-weight: 600; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
+    .leaf-name:hover { color: var(--novel); text-decoration: underline; }
+    .leaf-pct { font-family: var(--mono); font-size: 0.76rem; color: var(--muted); }
+    .stack-bar { display: flex; height: 10px; width: 100%; border-radius: 2px; overflow: hidden; background: var(--well); border: 1px solid var(--rule); }
+    .stack-seg { height: 100%; min-width: 2px; }
+    .ports { display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end; }
+    .port-pill {
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 3px;
+      border: 1px solid var(--rule-strong); background: var(--panel); font-family: var(--mono); font-size: 0.72rem; color: var(--ink);
+    }
+    .empty { padding: 24px; text-align: center; color: var(--muted); }
+    footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--rule); font-size: 0.8125rem; color: var(--muted); }
+    @media (max-width: 760px) {
+      .leaf { grid-template-columns: 1fr; }
+      .ports { justify-content: flex-start; }
+      .wrap { padding: 20px 16px 40px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="brand">
+          <!--MARK_SVG-->
+          <h1>Codebase Genealogy</h1>
+        </div>
+        <p class="sub">Empirically verified family tree of Core upstream roots, derivative branches, and horizontal cross-family code ports across every validated build.</p>
+      </div>
+      <div class="actions">
+        <a class="btn" href="/">← All Validated Builds</a>
+        <a class="btn" href="/api/lineage">JSON API</a>
+      </div>
+    </header>
+
+    <main>
+      <dl class="kpis" id="kpis"></dl>
+      <section class="controls" aria-label="Filter genealogy">
+        <input id="q" class="search" type="search" aria-label="Search repositories" placeholder="Search repository or family…" autocomplete="off" spellcheck="false" />
+        <div class="pills" id="famPills" role="group" aria-label="Core family filter"></div>
+      </section>
+      <div id="treeMount"><p class="empty">Loading genealogy tree…</p></div>
+    </main>
+
+    <footer>
+      <p>Each build attaches under its highest-overlap Core family and deepest matching branch. Stacked bars show exclusive 100% composition (vertical inheritance, horizontal ports from other Core families, and original code).</p>
+    </footer>
+  </div>
+
+  <script>
+    /*JS_SHARED*/
+
+    const reportPath = (key) => "/report/" + String(key || "").split("/").map(encodeURIComponent).join("/");
+    let payload = null;
+    let activeFam = "ALL";
+    let onlyHybrids = false;
+
+    const matchLeaf = (b, term) => {
+      if (onlyHybrids && !(b.horizontal_ports || []).length) return false;
+      if (!term) return true;
+      return String(b.display_repo || b.repo_key || "").toLowerCase().includes(term);
+    };
+
+    const renderLeaf = (b, hiKey) => {
+      const slices = b.composition || [];
+      const barTitle = slices.map((s) => `${s.label}: ${s.pct}%`).join(" · ");
+      const bar = slices.length
+        ? `<div class="stack-bar" title="${esc(barTitle)}" aria-label="${esc(barTitle)}">${slices.map((s) => `<span class="stack-seg" style="width:${pct(s.pct)}%;background:${esc(s.color || "#64748b")}"></span>`).join("")}</div>`
+        : '<span class="leaf-pct">No composition data</span>';
+      const ports = (b.horizontal_ports || []).map((p) =>
+        `<span class="port-pill" title="Horizontal port from ${esc(p.label)}"><span class="dot" style="background:${esc(p.color)}"></span>+${esc(p.label)} ${esc(p.pct)}%</span>`
+      ).join("");
+      const isHi = hiKey && String(b.repo_key || "").toLowerCase() === hiKey;
+      return `
+        <li class="leaf${isHi ? " hi" : ""}" data-key="${esc(b.repo_key)}">
+          <div class="leaf-main">
+            ${badge(b.verdict)}
+            <a class="leaf-name" href="${esc(reportPath(b.repo_key))}">${esc(b.display_repo)}</a>
+            ${b.is_core_root ? '<span class="chip">Core Root</span>' : ""}
+            ${b.status === "dmca_removed" ? '<span class="chip">DMCA</span>' : ""}
+            ${has(b.parent_pct) ? `<span class="leaf-pct">${esc(b.parent_pct)}% match</span>` : ""}
+          </div>
+          <div>${bar}</div>
+          <div class="ports">${ports || (has(b.novel_pct) ? `<span class="leaf-pct">${esc(b.novel_pct)}% novel</span>` : "")}</div>
+        </li>`;
+    };
+
+    const renderBranch = (node, term, hiKey) => {
+      const direct = (node.builds || []).filter((b) => matchLeaf(b, term));
+      const kids = (node.children || []).map((c) => renderBranch(c, term, hiKey)).filter(Boolean);
+      if (!direct.length && !kids.length) return "";
+      return `
+        <li class="branch">
+          <div class="branch-head">
+            <span class="branch-lbl">${esc(node.label)}</span>
+            ${node.slug ? `<span class="branch-slug">${esc(node.slug)}</span>` : ""}
+          </div>
+          ${direct.length ? `<ul>${direct.map((b) => renderLeaf(b, hiKey)).join("")}</ul>` : ""}
+          ${kids.length ? `<ul>${kids.join("")}</ul>` : ""}
+        </li>`;
+    };
+
+    function render() {
+      if (!payload) return;
+      const term = ($("q").value || "").trim().toLowerCase();
+      const hiKey = decodeURIComponent((location.hash || "").replace(/^#/, "")).toLowerCase();
+      const cards = (payload.families || [])
+        .filter((f) => activeFam === "ALL" || f.id === activeFam)
+        .map((f) => {
+          const rootsHtml = (f.roots || []).map((r) => renderBranch(r, term, hiKey)).filter(Boolean).join("");
+          if (!rootsHtml) return "";
+          return `
+            <section class="fam-card" style="border-left-color:${esc(f.color)}">
+              <div class="fam-head">
+                <div>
+                  <h2><span class="dot" style="background:${esc(f.color)}"></span>${esc(f.label)}</h2>
+                  <p class="fam-desc">${esc(f.description)}</p>
+                </div>
+                <span class="fam-cnt">${plural(f.total_builds, "build")}</span>
+              </div>
+              <ul class="tree">${rootsHtml}</ul>
+            </section>`;
+        })
+        .filter(Boolean)
+        .join("");
+      $("treeMount").innerHTML = cards || '<p class="empty">No builds match the current filter.</p>';
+      if (hiKey) {
+        const hit = $("treeMount").querySelector(".leaf.hi");
+        if (hit) hit.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }
+
+    function renderChrome() {
+      const s = payload.stats || {};
+      const activeFams = (payload.families || []).filter((f) => f.id !== "independent" && f.total_builds > 0).length;
+      $("kpis").innerHTML = [
+        ["Builds mapped", s.total_builds || 0],
+        ["Independent / Clean-Room", s.independent || 0],
+        ["Horizontal-port hybrids", s.hybrid || 0],
+        ["Active Core families", activeFams]
+      ].map(([k, v]) => `<div class="kpi"><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("");
+
+      const pills = [`<button class="pill" type="button" data-fam="ALL" aria-pressed="${activeFam === "ALL"}">All families</button>`]
+        .concat((payload.families || []).filter((f) => f.total_builds > 0).map((f) =>
+          `<button class="pill" type="button" data-fam="${esc(f.id)}" aria-pressed="${activeFam === f.id}"><span class="dot" style="background:${esc(f.color)}"></span>${esc(f.label)} (${esc(f.total_builds)})</button>`
+        ))
+        .concat([`<button class="pill" type="button" data-hybrid="1" aria-pressed="${onlyHybrids}">Horizontal ports only</button>`]);
+      $("famPills").innerHTML = pills.join("");
+    }
+
+    $("famPills").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button");
+      if (!btn) return;
+      if (btn.dataset.hybrid) {
+        onlyHybrids = !onlyHybrids;
+      } else if (btn.dataset.fam) {
+        activeFam = btn.dataset.fam;
+      }
+      renderChrome();
+      render();
+    });
+    $("q").addEventListener("input", render);
+
+    fetch("/api/lineage", { cache: "no-cache" })
+      .then((r) => r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status)))
+      .then((d) => { payload = d; renderChrome(); render(); })
+      .catch((err) => {
+        console.error(err);
+        $("treeMount").innerHTML = '<p class="empty" role="alert">Could not load genealogy data. Reload to try again.</p>';
+      });
+  </script>
+</body>
+</html>
+""")
+
+
 _NOT_FOUND_HTML = _compose(r"""<!doctype html>
 <html lang="en">
 <head>
@@ -1759,4 +2125,5 @@ _NOT_FOUND_HTML = _compose(r"""<!doctype html>
 
 _INDEX_CSP = _csp_for(_INDEX_HTML)
 _REPORT_CSP = _csp_for(_REPORT_HTML)
+_LINEAGE_CSP = _csp_for(_LINEAGE_HTML)
 _NOT_FOUND_CSP = _csp_for(_NOT_FOUND_HTML)

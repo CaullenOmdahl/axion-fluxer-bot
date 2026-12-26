@@ -1,0 +1,139 @@
+"""Tests for codebase genealogy, exclusive per-family composition, and `/lineage` routes."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from bot.lineage import analyze_repo_lineage, build_exclusive_family_breakdown, build_lineage_payload
+from bot.memory import MemoryStore
+from bot.repo_validator import ValidationReport, _validation_report_to_dict
+from bot.web_dashboard import _INDEX_HTML, _LINEAGE_HTML, _REPORT_HTML, handle_request
+
+
+class TestLineageAndComposition(unittest.TestCase):
+    def test_exclusive_breakdown_sums_to_100_without_double_counting(self) -> None:
+        # File a: 100% VIctory (vertical ancestor)
+        # File b: 100% xcl (horizontal port)
+        # File c: 100% original
+        src_blobs = [("a.cpp", "s1", 500), ("b.cpp", "s2", 200), ("c.cpp", "s3", 300)]
+        best_shared = {"a.cpp": 1.0, "b.cpp": 1.0}
+        per_file_family = {
+            "a.cpp": {"victory": 1.0},
+            "b.cpp": {"xcl": 1.0, "victory": 0.2},
+        }
+        slices = build_exclusive_family_breakdown(src_blobs, best_shared, per_file_family)
+        by_id = {s["id"]: s for s in slices}
+        self.assertAlmostEqual(sum(s["pct"] for s in slices), 100.0, places=1)
+        self.assertEqual(by_id["victory"]["pct"], 50.0)
+        self.assertEqual(by_id["victory"]["role"], "primary")
+        self.assertEqual(by_id["xcl"]["pct"], 20.0)
+        self.assertEqual(by_id["xcl"]["role"], "horizontal")
+        self.assertEqual(by_id["original"]["pct"], 30.0)
+        self.assertEqual(by_id["original"]["role"], "original")
+
+    def test_analyze_places_deep_vodka_derivative_and_horizontal_port(self) -> None:
+        item = {
+            "repo_key": "github.com/example/fork",
+            "display_repo": "example/fork",
+            "novel_pct": 15.0,
+            "overlap_matches": [
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 90, "total_files": 100, "shared_pct": 72.0},
+                {"anchor": "Larp", "repo": "larp-more-better/larp-more-better", "shared_files": 80, "total_files": 100, "shared_pct": 65.0},
+                {"anchor": "xcl", "repo": "ivall/xcl", "shared_files": 12, "total_files": 100, "shared_pct": 13.0},
+            ],
+            "family_breakdown": [
+                {"id": "victory", "label": "VIctory", "pct": 72.0, "role": "primary", "color": "#3b82f6"},
+                {"id": "xcl", "label": "xcl", "pct": 13.0, "role": "horizontal", "color": "#06b6d4"},
+                {"id": "original", "label": "Original code", "pct": 15.0, "role": "original", "color": "#22c55e"},
+            ],
+        }
+        lin = analyze_repo_lineage(item)
+        self.assertEqual(lin["primary_family"], "victory")
+        self.assertEqual(lin["parent_node"], "vodka")
+        self.assertEqual([n["id"] for n in lin["path"]], ["victory", "larp", "vodka"])
+        self.assertEqual(len(lin["horizontal_ports"]), 1)
+        self.assertEqual(lin["horizontal_ports"][0]["id"], "xcl")
+
+    def test_analyze_identifies_independent_clean_room(self) -> None:
+        item = {
+            "repo_key": "github.com/axionruntime/axion",
+            "display_repo": "AxionRuntime/Axion",
+            "novel_pct": 100.0,
+            "overlap_matches": [],
+        }
+        lin = analyze_repo_lineage(item)
+        self.assertEqual(lin["primary_family"], "independent")
+        self.assertEqual(lin["composition"], [
+            {"id": "original", "label": "Original code", "pct": 100.0, "role": "original", "color": "#22c55e"}
+        ])
+
+    def test_lineage_routes_and_api(self) -> None:
+        with TemporaryDirectory() as td:
+            mem = MemoryStore(Path(td) / "test.db")
+            mem.record_ledger_validation(
+                repo_key="github.com/example/vodka-fork",
+                display_repo="example/vodka-fork",
+                host="github.com",
+                url="https://github.com/example/vodka-fork",
+                verdict="WARN",
+                fidelity=95,
+                dmca_risk=15,
+                novel_pct=20.0,
+                license_spdx="GPL-3.0",
+                branch="main",
+                head_sha="abc123",
+                validated_at=1766600000,
+            )
+            rep = ValidationReport(
+                repo="example/vodka-fork",
+                default_branch="main",
+                license_spdx="GPL-3.0",
+                files_scanned=10,
+                tree_entries=10,
+                source_files=10,
+                host="github.com",
+                url="https://github.com/example/vodka-fork",
+                overlap_matches=[("Vodka", "skuza-oss/vodka", 8, 10, 80.0)],
+                family_breakdown=[
+                    {"id": "victory", "label": "VIctory", "pct": 80.0, "role": "primary", "color": "#3b82f6"},
+                    {"id": "original", "label": "Original code", "pct": 20.0, "role": "original", "color": "#22c55e"},
+                ],
+                novel_code_pct=20.0,
+            )
+            mem.put_validation_cache(
+                cache_key="k1",
+                scope_key="s1",
+                host="github.com",
+                repo="example/vodka-fork",
+                branch="main",
+                head_sha="abc123",
+                payload=json.dumps({"report": _validation_report_to_dict(rep), "anchors": {}}),
+                max_entries=32,
+            )
+
+            # /lineage HTML
+            raw_html = handle_request(mem, "GET", "/lineage")
+            self.assertIn(b"HTTP/1.1 200 OK", raw_html)
+            self.assertIn(b"Codebase Genealogy", raw_html)
+            self.assertIn(b"Content-Security-Policy:", raw_html)
+
+            # /api/lineage JSON
+            raw_api = handle_request(mem, "GET", "/api/lineage")
+            self.assertIn(b"HTTP/1.1 200 OK", raw_api)
+            body = json.loads(raw_api.split(b"\r\n\r\n", 1)[1])
+            self.assertEqual(body["stats"]["total_builds"], 1)
+            vic = next(f for f in body["families"] if f["id"] == "victory")
+            self.assertEqual(vic["total_builds"], 1)
+
+            # /report/... contains embedded lineage composition
+            raw_rep = handle_request(mem, "GET", "/report/github.com/example/vodka-fork")
+            self.assertIn(b"HTTP/1.1 200 OK", raw_rep)
+            self.assertIn(b"Codebase Ancestry", raw_rep)
+            self.assertIn(b'"family_breakdown"', raw_rep)
+
+
+if __name__ == "__main__":
+    unittest.main()

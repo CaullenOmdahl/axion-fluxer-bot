@@ -328,8 +328,14 @@ _MAX_FILE_BYTES = 16_384
 # Also dynamically compares against any advertised fork parent (`meta["parent"]["full_name"]`).
 # Their file lists are kept in memory until the repository gets a new commit.
 REFERENCE_REPOS: tuple[tuple[str, str], ...] = (
-    ("Vodka", "skuza-oss/vodka"),
+    ("VIctory", "Marvisak/VIctory"),
+    ("hyphenn", "fxceless/victory-fork"),
     ("Larp", "larp-more-better/larp-more-better"),
+    ("Vodka", "skuza-oss/vodka"),
+    ("Leonida", "ItsNotRexed/Leonida"),
+    ("xcl", "ivall/xcl"),
+    ("Xbox2Windows", "R0Y00/Xbox2Windows"),
+    ("TuxBox", "brcly/TuxBox"),
 )
 
 # Finished results are kept in the volume-backed SQLite store. A commit never changes, so nothing
@@ -413,6 +419,7 @@ class ValidationReport:
     url: str = ""
     source_files: int = 0
     overlap_matches: list[tuple[str, str, int, int, float]] = field(default_factory=list)
+    family_breakdown: list[dict[str, Any]] = field(default_factory=list)
     novel_code_pct: float | None = None
     is_mod: bool = False
     security_capabilities: list[tuple[str, str]] = field(default_factory=list)
@@ -529,6 +536,7 @@ def _validation_report_to_dict(report: ValidationReport) -> dict[str, Any]:
         "url": report.url,
         "source_files": report.source_files,
         "overlap_matches": [list(m) for m in report.overlap_matches],
+        "family_breakdown": [dict(s) for s in report.family_breakdown],
         "novel_code_pct": report.novel_code_pct,
         "is_mod": report.is_mod,
         "security_capabilities": [list(c) for c in report.security_capabilities],
@@ -601,6 +609,11 @@ def _validation_report_from_dict(data: dict[str, Any]) -> ValidationReport:
         for c in (data.get("security_capabilities") or [])
         if isinstance(c, list) and len(c) == 2
     ]
+    family_breakdown = [
+        dict(s)
+        for s in (data.get("family_breakdown") or [])
+        if isinstance(s, dict) and s.get("id")
+    ]
     return ValidationReport(
         repo=str(data.get("repo") or ""),
         default_branch=str(data.get("default_branch") or ""),
@@ -615,6 +628,7 @@ def _validation_report_from_dict(data: dict[str, Any]) -> ValidationReport:
         url=str(data.get("url") or ""),
         source_files=int(data.get("source_files") or 0),
         overlap_matches=overlap,
+        family_breakdown=family_breakdown,
         novel_code_pct=float(data["novel_code_pct"]) if data.get("novel_code_pct") is not None else None,
         is_mod=bool(data.get("is_mod")),
         security_capabilities=capabilities,
@@ -2380,6 +2394,7 @@ class PublicRepoValidator:
         *,
         min_pct: float = 5.0,
         problems: set[str] | None = None,
+        family_out: list[dict[str, Any]] | None = None,
     ) -> tuple[list[tuple[str, str, int, int, float]], float | None]:
         """Compute per-anchor line-verified shared LOC% and deduplicated novel code %.
 
@@ -2430,11 +2445,23 @@ class PublicRepoValidator:
         target_shas = {path: sha for path, sha, _ in src_blobs}
         # Deduplicated per-file max shared ratio across all anchors (for Est. Novel Code %)
         best_file_shared: dict[str, float] = {}
+        # Per-file max shared ratio within each Core family (for exclusive 100% composition breakdown)
+        per_file_family: dict[str, dict[str, float]] = {}
         matches: list[tuple[str, str, int, int, float]] = []
+
+        from . import lineage as _lineage
+
+        def _record_family_ratio(path: str, fam_id: str, ratio: float) -> None:
+            if ratio <= 0.0:
+                return
+            slot = per_file_family.setdefault(path, {})
+            if ratio > slot.get(fam_id, 0.0):
+                slot[fam_id] = ratio
 
         for label, (spec, anchor) in anchors.items():
             if anchor.slug.lower() == target_lower:
                 continue
+            fam_id = _lineage.anchor_to_family(label, anchor.slug)
 
             # Version-drift check: if target has substantial path overlap with this anchor but
             # <80% exact SHA matches against its current version, look at up to 3 older versions and
@@ -2456,6 +2483,7 @@ class PublicRepoValidator:
                     exact_bytes += sz
                     exact_files += 1
                     best_file_shared[path] = 1.0
+                    _record_family_ratio(path, fam_id, 1.0)
                 else:
                     ref_orig = ref_norm_map.get(_normalize_path(path))
                     if not ref_orig:
@@ -2496,11 +2524,13 @@ class PublicRepoValidator:
                     sampled_total_bytes += sz
                     if ratio > best_file_shared.get(t_path, 0.0):
                         best_file_shared[t_path] = ratio
+                    _record_family_ratio(t_path, fam_id, ratio)
 
             avg_mod_ratio = (sampled_shared_bytes / sampled_total_bytes) if sampled_total_bytes else 0.0
             for t_path, _, _ in rest:
                 if avg_mod_ratio > best_file_shared.get(t_path, 0.0):
                     best_file_shared[t_path] = avg_mod_ratio
+                _record_family_ratio(t_path, fam_id, avg_mod_ratio)
             rest_shared_bytes = sum(sz for _, _, sz in rest) * avg_mod_ratio
             total_shared_bytes = exact_bytes + sampled_shared_bytes + rest_shared_bytes
             pct = (100.0 * total_shared_bytes) / total_bytes if total_bytes else 0.0
@@ -2511,6 +2541,8 @@ class PublicRepoValidator:
         matches.sort(key=lambda item: (-item[4], item[0]))
         union_shared_bytes = sum(sz * best_file_shared.get(p, 0.0) for p, _, sz in src_blobs)
         novel_pct = max(0.0, min(100.0, 100.0 * (1.0 - (union_shared_bytes / total_bytes)))) if total_bytes else None
+        if family_out is not None:
+            family_out[:] = _lineage.build_exclusive_family_breakdown(src_blobs, best_file_shared, per_file_family)
         return matches, novel_pct
 
     def check_cooldown(self, channel_id: str) -> float:
@@ -2815,7 +2847,7 @@ class PublicRepoValidator:
             if not is_mod:
                 anchors = await self._load_anchors(run, extra_anchors, parent_spec)
                 report.overlap_matches, report.novel_code_pct = await self._compute_line_verified_overlap(
-                    copy, repo, source_blobs, anchors, problems=run.problems
+                    copy, repo, source_blobs, anchors, problems=run.problems, family_out=report.family_breakdown
                 )
             scan = await name_scan.scan_repository(copy, files, extra_names=(display, description))
         except GitError as exc:
