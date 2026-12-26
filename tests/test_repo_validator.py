@@ -144,7 +144,7 @@ class RepoValidatorTests(unittest.TestCase):
         self.assertEqual(blob_report.category_status("dmca"), "FAIL")
         self.assertEqual(blob_report.dmca_risk_score, 65)
 
-        # Crediting a previously DMCA-removed repo in README -> DMCA FAIL 95 (100 reserved for DMCA-issued)
+        # Crediting a previously DMCA-removed repo or leaked build version 1.0.2.1 -> DMCA FAIL 100
         credit_report = scan_tree_and_files(
             "example/credit-fork",
             "main",
@@ -153,7 +153,17 @@ class RepoValidatorTests(unittest.TestCase):
             {"README.md": "# My Runner\nA modified version of VIctory for Windows.\n"},
         )
         self.assertEqual(credit_report.category_status("dmca"), "FAIL")
-        self.assertEqual(credit_report.dmca_risk_score, 95)
+        self.assertEqual(credit_report.dmca_risk_score, 100)
+
+        ver_report = scan_tree_and_files(
+            "example/ver-fork",
+            "main",
+            "GPL-3.0",
+            ["README.md"],
+            {"README.md": "Targets Xbox Series build 1.0.2.1.\n"},
+        )
+        self.assertEqual(ver_report.category_status("dmca"), "FAIL")
+        self.assertEqual(ver_report.dmca_risk_score, 100)
 
         # Committed screenshots + many compiled .dxil shaders + host DLL + SDK header -> grouped WARN, capped <= 45
         warn_only = scan_tree_and_files(

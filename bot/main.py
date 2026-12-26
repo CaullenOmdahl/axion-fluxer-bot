@@ -1222,7 +1222,7 @@ class AxionBot:
                 return
 
             # Run at most once per snapshot + rubric/lineage revision across container restarts.
-            claim_key = "anchor-backfill-v3-dmca-cite:" + ",".join(f"{slug}@{c[:12]}" for _, slug, c in snapshots)
+            claim_key = "anchor-backfill-v4-dmca100:" + ",".join(f"{slug}@{c[:12]}" for _, slug, c in snapshots)
             if not self.memory.claim_resumed_once(claim_key):
                 return
 

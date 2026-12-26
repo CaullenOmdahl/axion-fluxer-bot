@@ -182,10 +182,11 @@ _DOC_CREDIT_FILE_RE = re.compile(
     r"|(?:^|/)(?:credits?|third[-_]?party|notice)$",
     re.IGNORECASE,
 )
-# Hardcoded leaked-build version or single-title BYOF wording cited in Take-Two notices -> WARN.
+# Exact leaked build version explicitly cited in Take-Two DMCA `2026-12-01-take-two-3.md` -> FAIL (100).
+_DMCA_LEAKED_VERSION_RE = re.compile(r"\b1\.0\.2\.1\b")
+# Generic 'bring your own files' / single-build wording (corroborating evidence -> WARN).
 _SINGLE_BUILD_DMCA_RE = re.compile(
-    r"\b1\.0\.2\.1\b"
-    r"|\b(?:bring\s+your\s+own\s+(?:game\s+)?files|from\s+(?:your\s+own\s+copy|files\s+the\s+user\s+supplies)|speciali[sz]ed\s+on\s+one\s+build)\b",
+    r"\b(?:bring\s+your\s+own\s+(?:game\s+)?files|from\s+(?:your\s+own\s+copy|files\s+the\s+user\s+supplies)|speciali[sz]ed\s+on\s+one\s+build)\b",
     re.IGNORECASE,
 )
 
@@ -525,21 +526,19 @@ class ValidationReport:
 
     @property
     def dmca_risk_score(self) -> int:
-        """DMCA / legal risk score from 0 (100% clean-room zero risk) to 95 (active takedown trigger).
+        """DMCA / legal risk score from 0 (clean-room zero risk) to 100 (proven DMCA takedown trigger).
 
-        INVARIANT: `100` is reserved exclusively for repositories already issued a DMCA takedown
-        (`status == "dmca_removed"` on the ledger). Active repos cap at `95`.
-        Additions:
-        - Active high-risk trigger (names commercial title or credits DMCA-removed repo): 95
-        - DMCA / proprietary game/console asset (`dmca` FAIL): +35 each
-        - DMCA warning (`dmca` WARN): +15 each (capped at 45 so non-cited WARNs never stack to FAIL)
-        - License conflict / copyleft contamination (`license` FAIL): +25 each
+        INVARIANT:
+        - `100` (`max_risk=True`, `FAIL`) is reserved for items proven to trigger real DMCA
+          takedowns in `github/dmca`: naming the commercial game, citing the leaked build version
+          (`1.0.2.1`), or crediting/linking previously DMCA-removed upstream repos.
+        - Everything else caps at `95` (and non-cited `WARN`s cap at `45`).
         """
         if any(f.max_risk for f in self.findings):
-            return 95
+            return 100
         dmca_fail = 35 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "FAIL")
         # Cap WARN-only DMCA points at 45 so non-cited warnings (e.g. compiled shaders, BCPack
-        # tables) can never stack to 95/100 without an actual DMCA FAIL trigger.
+        # tables) never stack to a false high score without a proven DMCA trigger.
         dmca_warn = min(45, 15 * sum(1 for f in self.findings if f.category == "dmca" and f.severity == "WARN"))
         lic_fail = 25 * sum(1 for f in self.findings if f.category == "license" and f.severity == "FAIL")
         return min(95, dmca_fail + dmca_warn + lic_fail)
@@ -1220,6 +1219,7 @@ def scan_tree_and_files(
 
     # 3. Content-level checks (DMCA credits/BYOF wording, copyleft deps, downscaling/FPS cheats, framegen defaults)
     credited_dmca_flagged = False
+    leaked_ver_flagged = False
     single_build_flagged = False
     for path, text in file_contents.items():
         lower = path.lower()
@@ -1241,6 +1241,17 @@ def scan_tree_and_files(
                         max_risk=True,
                     )
                 )
+            elif is_doc_credit and (not leaked_ver_flagged) and _DMCA_LEAKED_VERSION_RE.search(stripped):
+                leaked_ver_flagged = True
+                report.findings.append(
+                    Finding(
+                        category="dmca",
+                        severity="FAIL",
+                        location=f"{path}:{lineno}",
+                        detail=f"Cites the leaked commercial build version (`1.0.2.1`): `{stripped[:90]}`. Precedent: [2026-12-01-take-two-3.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-01-take-two-3.md).",
+                        max_risk=True,
+                    )
+                )
             elif is_doc_credit and (not single_build_flagged) and _SINGLE_BUILD_DMCA_RE.search(stripped):
                 single_build_flagged = True
                 report.findings.append(
@@ -1248,7 +1259,7 @@ def scan_tree_and_files(
                         category="dmca",
                         severity="WARN",
                         location=f"{path}:{lineno}",
-                        detail=f"Single-build version or 'bring your own files' wording: `{stripped[:90]}`. Precedent: [2026-12-01-take-two-3.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-01-take-two-3.md), [TuxBox 2026-12-03-take-two-7.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-03-take-two-7.md).",
+                        detail=f"'Bring your own files' / single-build wording: `{stripped[:90]}`. Precedent: [TuxBox 2026-12-03-take-two-7.md](https://github.com/github/dmca/blob/master/2026/12/2026-12-03-take-two-7.md).",
                     )
                 )
 
