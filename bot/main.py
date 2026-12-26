@@ -1137,7 +1137,8 @@ class AxionBot:
             norm_key = self.memory._norm_repo_key(repo_key)
             if norm_key in self._upstream_queued_keys:
                 continue
-            if self.memory.get_ledger_entry(repo_key) is not None:
+            existing = self.memory.get_ledger_entry(repo_key)
+            if existing is not None and not (existing.validation_count == 0 and existing.status == "active"):
                 continue
             self._upstream_queued_keys.add(norm_key)
             self._upstream_queue.put_nowait(spec)

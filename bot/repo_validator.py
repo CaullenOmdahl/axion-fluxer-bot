@@ -482,6 +482,8 @@ class ValidationReport:
     resolved_source: str = ""
     # Fork parent / upstream repository spec reported by the host API (e.g. `owner/repo` or URL).
     parent_spec: str = ""
+    # Canonical URL of the mirror target when source was resolved from a different repository.
+    resolved_target_spec: str = ""
 
     @property
     def overall_status(self) -> str:
@@ -630,6 +632,7 @@ def _validation_report_to_dict(report: ValidationReport) -> dict[str, Any]:
         "settings_attempted": report.settings_attempted,
         "resolved_source": report.resolved_source,
         "parent_spec": report.parent_spec,
+        "resolved_target_spec": report.resolved_target_spec,
     }
 
 
@@ -707,6 +710,7 @@ def _validation_report_from_dict(data: dict[str, Any]) -> ValidationReport:
         settings_attempted=bool(data.get("settings_attempted")),
         resolved_source=str(data.get("resolved_source") or ""),
         parent_spec=str(data.get("parent_spec") or ""),
+        resolved_target_spec=str(data.get("resolved_target_spec") or ""),
     )
 
 
@@ -732,6 +736,7 @@ def upstream_specs_from_report(report: ValidationReport) -> list[str]:
         out.append(spec)
 
     _add(report.parent_spec)
+    _add(report.resolved_target_spec)
     for match in report.overlap_matches or ():
         if len(match) >= 2:
             _add(str(match[1]))
@@ -2459,7 +2464,7 @@ class PublicRepoValidator:
             )
             # Also record the latest validation summary in the persistent repo ledger.
             if hasattr(self._cache_store, "record_ledger_validation"):
-                from .repo_ledger import canonical_key_from_parts
+                from .repo_ledger import canonical_key_from_parts, canonical_repo_identity
                 repo_key, display_repo, norm_host, norm_url = canonical_key_from_parts(host, report.repo or repo, report.url)
                 fidelity = None if (report.is_mod or report.fidelity_unverified) else report.fidelity_score
                 self._cache_store.record_ledger_validation(
@@ -2475,6 +2480,25 @@ class PublicRepoValidator:
                     branch=report.default_branch,
                     head_sha=run.head_sha,
                 )
+                # Auto-link docs/releases-only mirrors to their resolved canonical repository
+                # so the ledger and web dashboard collapse duplicate mirror rows automatically.
+                if report.resolved_target_spec and hasattr(self._cache_store, "link_repo_relocation"):
+                    target_ident = canonical_repo_identity(report.resolved_target_spec)
+                    if target_ident is not None:
+                        to_key, to_display, to_host, to_url = target_ident
+                        if to_key != repo_key:
+                            self._cache_store.link_repo_relocation(
+                                from_key=repo_key,
+                                from_display=display_repo,
+                                from_host=norm_host,
+                                from_url=norm_url,
+                                to_key=to_key,
+                                to_display=to_display,
+                                to_host=to_host,
+                                to_url=to_url,
+                                reason="mirror",
+                                added_by="validator",
+                            )
         except Exception as exc:
             logger.warning("Validation cache write failed: %s", exc)
 
@@ -2969,12 +2993,14 @@ class PublicRepoValidator:
         2. Linked mirror/upstream repository from `README*` or description (checking its Releases
            for a named source archive first, then its default git branch).
 
-        Returns `(source_obj, files, source_blobs, resolved_label, from_archive)` or `None`.
+        Returns `(source_obj, files, source_blobs, resolved_label, from_archive, target_spec)` or `None`.
         """
         def _sources(items: list[RepoFile]) -> list[tuple[str, str, int]]:
             return [(f.path, f.sha, f.size) for f in items if _is_source_file(f.path)]
 
-        async def _try_release_archive(target_host: str, target_slug: str, *, scheme: str = "https") -> tuple[Any, list[RepoFile], list[tuple[str, str, int]], str, bool] | None:
+        async def _try_release_archive(
+            target_host: str, target_slug: str, *, scheme: str = "https", is_mirror: bool = False,
+        ) -> tuple[Any, list[RepoFile], list[tuple[str, str, int]], str, bool, str] | None:
             asset = await source_resolver.find_release_source_asset(target_host, target_slug, scheme=scheme)
             if asset is None:
                 return None
@@ -2985,7 +3011,8 @@ class PublicRepoValidator:
                 arch_sources = _sources(arch_files)
                 if arch_sources:
                     logger.info("Resolved %s/%s via release archive %s (%d source files)", host, repo, asset.label, len(arch_sources))
-                    return arch, arch_files, arch_sources, f"release archive {asset.label}", True
+                    target_spec = f"{scheme}://{target_host}/{target_slug}" if is_mirror else ""
+                    return arch, arch_files, arch_sources, f"release archive {asset.label}", True, target_spec
                 arch.close()
                 return None
             except GitError as exc:
@@ -2995,7 +3022,7 @@ class PublicRepoValidator:
                 return None
 
         # Step 1: check this repository's own public Releases for a named source archive.
-        own_arch = await _try_release_archive(host, repo)
+        own_arch = await _try_release_archive(host, repo, is_mirror=False)
         if own_arch is not None:
             return own_arch
 
@@ -3018,7 +3045,7 @@ class PublicRepoValidator:
             if not source_resolver.is_safe_public_host(cand.host):
                 continue
             # Prefer a named source release archive on the mirror (handles repos where the git tree is stale/empty).
-            cand_arch = await _try_release_archive(cand.host, cand.slug, scheme=cand.scheme)
+            cand_arch = await _try_release_archive(cand.host, cand.slug, scheme=cand.scheme, is_mirror=True)
             if cand_arch is not None:
                 return cand_arch
             # Fall back to the mirror's git tree over HTTPS (matching git_source.py's HTTPS-only policy).
@@ -3036,7 +3063,7 @@ class PublicRepoValidator:
                 if mirror_sources:
                     label = f"mirror {cand.host}/{cand.slug}@{mirror_branch or 'HEAD'}"
                     logger.info("Resolved %s/%s via %s (%d source files)", host, repo, label, len(mirror_sources))
-                    return mirror_copy, mirror_files, mirror_sources, label, False
+                    return mirror_copy, mirror_files, mirror_sources, label, False, cand.url
                 mirror_copy.close()
             except GitError as exc:
                 logger.debug("Mirror git fallback failed for %s: %s", cand.url, exc)
@@ -3125,12 +3152,13 @@ class PublicRepoValidator:
             # Still no source code across all branches: check own Releases and README mirror links (1 hop max).
             resolved_source = ""
             resolved_from_archive = False
+            resolved_target_spec = ""
             if not source_blobs and not branch_requested:
                 fallback = await self._resolve_fallback_source(
                     host=host, repo=repo, copy=copy, files=files, description=description,
                 )
                 if fallback is not None:
-                    fb_copy, fb_files, fb_sources, resolved_source, resolved_from_archive = fallback
+                    fb_copy, fb_files, fb_sources, resolved_source, resolved_from_archive, resolved_target_spec = fallback
                     copy.close()
                     copy = fb_copy
                     files = fb_files
@@ -3158,6 +3186,7 @@ class PublicRepoValidator:
             report = check(display, branch, license_spdx, tree_paths, file_contents)
             if resolved_source:
                 report.resolved_source = resolved_source
+                report.resolved_target_spec = resolved_target_spec
                 if resolved_from_archive:
                     report.findings.append(
                         Finding(

@@ -168,8 +168,15 @@ def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
-def build_dashboard_payload(memory: Any, *, include_findings: bool = False) -> dict[str, Any]:
-    """Assemble the complete JSON snapshot of all validated builds from `MemoryStore`."""
+def build_dashboard_payload(
+    memory: Any, *, include_findings: bool = False, collapse_mirrors: bool = True,
+) -> dict[str, Any]:
+    """Assemble the complete JSON snapshot of all validated builds from `MemoryStore`.
+
+    When `collapse_mirrors` is True, any repository linked via an outgoing `mirror` edge to
+    another repository present in the ledger is folded into that canonical target's `mirrors`
+    list instead of appearing as a duplicate row or inflating aggregate stats.
+    """
     entries = memory.list_ledger_entries(limit=500)
     rel_out = memory.list_relocations_map()
     rel_in: dict[str, list[dict[str, Any]]] = {}
@@ -256,7 +263,46 @@ def build_dashboard_payload(memory: Any, *, include_findings: bool = False) -> d
                 item["name_scan_complete"] = cached["name_scan_complete"]
                 item["dev_mode"] = cached["dev_mode"]
         item["lineage"] = analyze_repo_lineage(item)
+        item["mirrors"] = []
         items.append(item)
+
+    # Fold `mirror`-linked repos into their canonical target when the target is present in the ledger.
+    by_key = {item["repo_key"]: item for item in items}
+    collapsed_keys: set[str] = set()
+    for item in items:
+        for edge in item.get("relocations_out") or []:
+            if "mirror" not in str(edge.get("reason") or "").lower():
+                continue
+            target_key = str(edge.get("to_repo_key") or "")
+            target = by_key.get(target_key)
+            if target is not None and target_key != item["repo_key"]:
+                mirror_ref = {
+                    "repo_key": item["repo_key"],
+                    "display_repo": item["display_repo"],
+                    "host": item["host"],
+                    "url": item["url"],
+                }
+                if all(m["repo_key"] != mirror_ref["repo_key"] for m in target["mirrors"]):
+                    target["mirrors"].append(mirror_ref)
+                item["collapsed_into"] = target_key
+                collapsed_keys.add(item["repo_key"])
+                break
+
+    if collapse_mirrors and collapsed_keys:
+        items = [item for item in items if item["repo_key"] not in collapsed_keys]
+        verdict_counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "OTHER": 0}
+        status_counts = {}
+        fidelity_vals = []
+        clean_room_count = 0
+        for item in items:
+            v = str(item.get("verdict") or "").upper()
+            verdict_counts[v if v in ("PASS", "WARN", "FAIL") else "OTHER"] += 1
+            st = str(item.get("status") or "active")
+            status_counts[st] = status_counts.get(st, 0) + 1
+            if item.get("fidelity") is not None and not item.get("is_mod") and not item.get("fidelity_unverified"):
+                fidelity_vals.append(int(item["fidelity"]))
+            if item.get("dmca_risk") == 0 and item.get("status") == "active":
+                clean_room_count += 1
 
     return {
         "generated_at": _iso_utc(int(time.time())),
@@ -280,7 +326,7 @@ def build_detail_payload(memory: Any, repo_key: str) -> dict[str, Any] | None:
     entry = memory.get_ledger_entry(norm_key)
     if entry is None:
         return None
-    full = build_dashboard_payload(memory, include_findings=True)
+    full = build_dashboard_payload(memory, include_findings=True, collapse_mirrors=False)
     for item in full["entries"]:
         if item["repo_key"] == entry.repo_key:
             item["closest_relatives"] = compute_closest_relatives(item, full["entries"], limit=5)
@@ -1087,8 +1133,10 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     };
 
     function rowHtml(e) {
+      const mirrorKeys = new Set((e.mirrors || []).map((m) => m.repo_key));
       const reloc = (e.relocations_out || []).map((r) => `<span class="reloc">Moved to ${esc(r.to_repo_key)} (${esc(r.reason)})</span>`)
-        .concat((e.relocations_in || []).map((r) => `<span class="reloc">Moved from ${esc(r.from_repo_key)} (${esc(r.reason)})</span>`)).join("");
+        .concat((e.relocations_in || []).filter((r) => !mirrorKeys.has(r.from_repo_key)).map((r) => `<span class="reloc">Moved from ${esc(r.from_repo_key)} (${esc(r.reason)})</span>`)).join("");
+      const mirrorLinks = (e.mirrors || []).map((m) => extLink(m.url, "mirror: " + esc(m.host || m.display_repo) + (safeUrl(m.url) ? '<span aria-hidden="true"> ↗</span>' : ""), "host")).join("");
       const issues = [
         e.fail_count ? `<b class="bad">${esc(e.fail_count)} fail</b>` : "",
         e.warn_count ? `<b class="iffy">${esc(e.warn_count)} warn</b>` : ""
@@ -1102,7 +1150,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         <tr role="row" data-key="${esc(e.repo_key)}">
           <td role="cell" class="c-verdict">${badge(e.verdict)}</td>
           <td role="cell" class="c-repo">
-            <div class="repo">${repoLink(e)}${extLink(e.url, esc(e.host || "source") + (safeUrl(e.url) ? '<span aria-hidden="true"> ↗</span>' : ""), "host")}</div>
+            <div class="repo">${repoLink(e)}${extLink(e.url, esc(e.host || "source") + (safeUrl(e.url) ? '<span aria-hidden="true"> ↗</span>' : ""), "host")}${mirrorLinks}</div>
             <div class="meta"><span class="num">${esc(e.branch || "default")} @ ${esc((e.head_sha || "").slice(0, 10) || "no commit")}</span> · ${esc(plural(e.validation_count || 0, "run"))}${issues ? " · " + issues : ""}</div>
             ${tagsHtml}${reloc}
           </td>
@@ -1609,6 +1657,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         ["Validated", d.last_validated_at ? `${fmtDate(d.last_validated_at)} UTC (${plural(d.validation_count || 0, "run")})` : "Never"],
         ["Files", has(d.files_scanned) ? `${d.files_scanned} scanned · ${d.source_files} source` : "Not recorded", 1],
         ["Resolved source", d.resolved_source || "", 1],
+        ["Mirrors", (d.mirrors || []).length ? d.mirrors.map((m) => m.repo_key).join(", ") : "", 1],
         ["Name scan", d.name_scan_complete === false ? "Partial (some files unreadable)" : ""]
       ].filter((f) => f[1]);
       const move = (word, key, r) => `<li>${word} <code>${esc(key)}</code> (${esc(r.reason)}${r.created_at ? ", " + esc(fmtDate(r.created_at).slice(0, 10)) : ""})</li>`;

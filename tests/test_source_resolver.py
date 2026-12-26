@@ -207,12 +207,77 @@ def test_validator_resolves_docs_only_gitlab_mirror_via_github_release_zip() -> 
     assert report.source_files == 1
     assert "Stervakim/Absidian-Aurora@v0.3.6" in report.resolved_source
     assert "Absidian-0.3.6-source-c7376ac.zip" in report.resolved_source
+    assert report.resolved_target_spec == "https://github.com/Stervakim/Absidian-Aurora"
+    assert "https://github.com/Stervakim/Absidian-Aurora" in repo_validator.upstream_specs_from_report(report)
     # Release-archive transparency WARN should not artificially inflate DMCA risk.
     assert report.dmca_risk_score == 0
     assert any(f.location == "release-archive" and f.severity == "WARN" for f in report.findings)
-    # Round-trip cache serialization preserves resolved_source.
+    # Round-trip cache serialization preserves resolved_source and resolved_target_spec.
     restored = repo_validator._validation_report_from_dict(repo_validator._validation_report_to_dict(report))
     assert restored.resolved_source == report.resolved_source
+    assert restored.resolved_target_spec == report.resolved_target_spec
+
+
+def test_dashboard_collapses_linked_mirror_into_canonical_row(tmp_path) -> None:
+    from bot.memory import MemoryStore
+    from bot.web_dashboard import build_dashboard_payload, build_detail_payload
+
+    mem = MemoryStore(str(tmp_path / "dash.db"))
+    try:
+        mem.record_ledger_validation(
+            repo_key="gitlab.com/kalabuxov.a1/absidian",
+            display_repo="kalabuxov.a1/absidian",
+            host="gitlab.com",
+            url="https://gitlab.com/kalabuxov.a1/absidian",
+            verdict="WARN",
+            fidelity=100,
+            dmca_risk=10,
+            novel_pct=None,
+            license_spdx="NONE",
+            branch="main",
+            head_sha="f474c62b23",
+        )
+        mem.record_ledger_validation(
+            repo_key="38.180.3.241/tienne001/absidian",
+            display_repo="tienne001/Absidian",
+            host="38.180.3.241",
+            url="http://38.180.3.241/tienne001/Absidian",
+            verdict="FAIL",
+            fidelity=100,
+            dmca_risk=100,
+            novel_pct=82.8,
+            license_spdx="GPL-3.0-or-later",
+            branch="main",
+            head_sha="74c5ecef7a",
+        )
+        mem.link_repo_relocation(
+            from_key="gitlab.com/kalabuxov.a1/absidian",
+            from_display="kalabuxov.a1/absidian",
+            from_host="gitlab.com",
+            from_url="https://gitlab.com/kalabuxov.a1/absidian",
+            to_key="38.180.3.241/tienne001/absidian",
+            to_display="tienne001/Absidian",
+            to_host="38.180.3.241",
+            to_url="http://38.180.3.241/tienne001/Absidian",
+            reason="mirror",
+            added_by="validator",
+        )
+
+        dash = build_dashboard_payload(mem)
+        assert dash["stats"]["total"] == 1
+        assert dash["stats"]["fail"] == 1
+        assert dash["stats"]["warn"] == 0
+        assert len(dash["entries"]) == 1
+        canonical = dash["entries"][0]
+        assert canonical["repo_key"] == "38.180.3.241/tienne001/absidian"
+        assert [m["repo_key"] for m in canonical["mirrors"]] == ["gitlab.com/kalabuxov.a1/absidian"]
+
+        # Direct detail route for the collapsed mirror still resolves.
+        mirror_detail = build_detail_payload(mem, "gitlab.com/kalabuxov.a1/absidian")
+        assert mirror_detail is not None
+        assert mirror_detail["collapsed_into"] == "38.180.3.241/tienne001/absidian"
+    finally:
+        mem.close()
 
 
 def test_upstream_specs_from_report_collects_parent_and_overlaps_without_self() -> None:
