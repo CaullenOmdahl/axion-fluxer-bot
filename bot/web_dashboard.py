@@ -198,8 +198,13 @@ def build_dashboard_payload(
     fidelity_vals: list[int] = []
     clean_room_count = 0
 
+    from . import anchor_snapshot
+    from .repo_validator import _is_source_file
+
     for e in entries:
         v = (e.last_verdict or "").upper()
+        if not v and e.status == "dmca_removed":
+            v = "FAIL"
         if v in ("PASS", "WARN", "FAIL"):
             verdict_counts[v] += 1
         else:
@@ -212,6 +217,8 @@ def build_dashboard_payload(
             clean_room_count += 1
 
         cached = cached_by_key.get(e.repo_key)
+        snap = anchor_snapshot.load(e.display_repo) if (not e.last_head_sha and e.status == "dmca_removed") else None
+        head_sha = e.last_head_sha or (snap.commit if snap is not None else "")
         item: dict[str, Any] = {
             "repo_key": e.repo_key,
             "display_repo": e.display_repo,
@@ -224,7 +231,7 @@ def build_dashboard_payload(
             "novel_pct": round(e.last_novel_pct, 1) if e.last_novel_pct is not None else None,
             "license": e.last_license or "NONE",
             "branch": e.last_branch,
-            "head_sha": e.last_head_sha,
+            "head_sha": head_sha,
             "last_validated_at": e.last_validated_at,
             "last_validated_iso": _iso_utc(e.last_validated_at),
             "validation_count": e.validation_count,
@@ -240,6 +247,9 @@ def build_dashboard_payload(
             ],
             "relocations_in": rel_in.get(e.repo_key) or [],
         }
+        if snap is not None and not cached:
+            item["source_files"] = sum(1 for p in snap.paths if _is_source_file(p))
+            item["files_scanned"] = len(snap.paths)
         if cached:
             item["source_files"] = cached["source_files"]
             item["files_scanned"] = cached["files_scanned"]
@@ -287,6 +297,23 @@ def build_dashboard_payload(
                 item["collapsed_into"] = target_key
                 collapsed_keys.add(item["repo_key"])
                 break
+
+    # Also hide duplicate `UNVALIDATED` Radicle seed stubs when the exact same `rad:<rid>`
+    # is already validated on another seed host (e.g. `oak.radicle.garden` vs `seed.radicle.xyz`).
+    validated_rids = {
+        m.group(1).lower()
+        for item in items
+        if item.get("verdict") != "UNVALIDATED"
+        for m in [re.search(r"(?:radicle://[^/]+/|rad:)([a-z0-9]{10,64})", f"{item.get('repo_key', '')} {item.get('display_repo', '')}", re.IGNORECASE)]
+        if m
+    }
+    if validated_rids:
+        for item in items:
+            if item.get("verdict") != "UNVALIDATED":
+                continue
+            rm = re.search(r"(?:radicle://[^/]+/|rad:)([a-z0-9]{10,64})", f"{item.get('repo_key', '')} {item.get('display_repo', '')}", re.IGNORECASE)
+            if rm and rm.group(1).lower() in validated_rids:
+                collapsed_keys.add(item["repo_key"])
 
     if collapse_mirrors and collapsed_keys:
         items = [item for item in items if item["repo_key"] not in collapsed_keys]

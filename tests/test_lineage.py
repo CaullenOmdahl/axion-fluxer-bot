@@ -182,6 +182,32 @@ class TestLineageAndComposition(unittest.TestCase):
         for r in rels:
             self.assertNotIn("Clean-Room", r["relationship"])
 
+    def test_unvalidated_and_dmca_removed_snapshots_never_labeled_clean_room(self) -> None:
+        stub = {
+            "repo_key": "radicle://seed.radicle.xyz/z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+            "display_repo": "rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+            "verdict": "UNVALIDATED",
+            "novel_pct": None,
+            "overlap_matches": [],
+        }
+        lin = analyze_repo_lineage(stub)
+        self.assertEqual(lin["primary_family"], "unvalidated")
+        self.assertEqual(lin["primary_family_label"], "Unvalidated")
+        self.assertNotIn("Clean-Room", lin["primary_family_label"])
+
+        # Known backbone node (fxceless/victory-fork) keeps its backbone placement even without live scan.
+        hyphenn = {
+            "repo_key": "github.com/fxceless/victory-fork",
+            "display_repo": "fxceless/victory-fork",
+            "verdict": "FAIL",
+            "status": "dmca_removed",
+            "novel_pct": None,
+            "overlap_matches": [],
+        }
+        h_lin = analyze_repo_lineage(hyphenn)
+        self.assertEqual(h_lin["primary_family"], "victory")
+        self.assertEqual(h_lin["parent_node"], "hyphenn")
+
     def test_lineage_routes_and_api(self) -> None:
         with TemporaryDirectory() as td:
             mem = MemoryStore(Path(td) / "test.db")

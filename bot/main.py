@@ -1125,6 +1125,13 @@ class AxionBot:
         // the persistent ledger and `_upstream_queued_keys`, so a repo already audited (or already
         // marked `dmca_removed` / `unreachable` / `private`) is never re-queued in a loop.
         """
+        existing_entries = self.memory.list_ledger_entries(limit=500)
+        known_radicle_rids = {
+            m.group(1).lower()
+            for e in existing_entries
+            for m in [re.search(r"rad:([a-z0-9]{10,64})", f"{e.repo_key} {e.display_repo}", re.IGNORECASE)]
+            if m and e.validation_count > 0
+        }
         queued: list[str] = []
         for raw in specs:
             spec = (raw or "").strip()
@@ -1136,6 +1143,11 @@ class AxionBot:
             repo_key, _display, _host, _url = ident
             norm_key = self.memory._norm_repo_key(repo_key)
             if norm_key in self._upstream_queued_keys:
+                continue
+            # A bare Radicle RID (`rad:<rid>`) defaults to `seed.radicle.xyz`; skip if this RID
+            # is already validated on another seed host (e.g. `oak.radicle.garden`).
+            rad_m = re.search(r"(?:radicle://[^/]+/|rad:)([a-z0-9]{10,64})", repo_key, re.IGNORECASE)
+            if rad_m and rad_m.group(1).lower() in known_radicle_rids:
                 continue
             existing = self.memory.get_ledger_entry(repo_key)
             if existing is not None and not (existing.validation_count == 0 and existing.status == "active"):

@@ -494,6 +494,41 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
             "exact_breakdown": True,
         }
 
+    # Unvalidated repositories (never audited or unreachable stubs) must NEVER be labeled
+    # "Independent / Clean-Room" — unless they are a known backbone node (e.g. hyphenn / Vodka),
+    # in which case place them on their known backbone path.
+    verdict_u = str(item.get("verdict") or "").upper()
+    if (verdict_u == "UNVALIDATED" or novel_pct is None) and not overlap_matches and not raw_breakdown:
+        if own_node_id is not None:
+            fam_id = NODE_BY_ID[own_node_id]["family"]
+            fam_label, fam_color = family_meta(fam_id)
+            return {
+                "primary_family": fam_id,
+                "primary_family_label": fam_label,
+                "primary_family_color": fam_color,
+                "parent_node": own_node_id,
+                "parent_label": NODE_BY_ID[own_node_id]["label"],
+                "parent_pct": None,
+                "is_core_root": False,
+                "path": node_path(own_node_id),
+                "horizontal_ports": [],
+                "composition": [],
+                "exact_breakdown": False,
+            }
+        return {
+            "primary_family": "unvalidated",
+            "primary_family_label": "Unvalidated",
+            "primary_family_color": "#94a3b8",
+            "parent_node": None,
+            "parent_label": "Unvalidated",
+            "parent_pct": None,
+            "is_core_root": False,
+            "path": [{"id": "unvalidated", "label": "Unvalidated", "slug": "", "color": "#94a3b8"}],
+            "horizontal_ports": [],
+            "composition": [],
+            "exact_breakdown": False,
+        }
+
     # Map each overlap match to its family and backbone node.
     fam_best: dict[str, float] = {}
     node_best: dict[str, float] = {}
@@ -774,6 +809,8 @@ def build_lineage_payload(items: list[dict[str, Any]]) -> dict[str, Any]:
             "composition": lin.get("composition") or [],
         }
 
+        if fam == "unvalidated":
+            continue
         if fam == "independent" or not lin.get("parent_node"):
             independent_builds.append(leaf)
         else:
