@@ -1221,13 +1221,13 @@ class AxionBot:
             if not snapshots:
                 return
 
-            # Run at most once per snapshot fingerprint set across container restarts.
-            claim_key = "anchor-backfill:" + ",".join(f"{slug}@{c[:12]}" for _, slug, c in snapshots)
+            # Run at most once per snapshot + rubric/lineage revision across container restarts.
+            claim_key = "anchor-backfill-v2-dmca2026:" + ",".join(f"{slug}@{c[:12]}" for _, slug, c in snapshots)
             if not self.memory.claim_resumed_once(claim_key):
                 return
 
-            # Inspect the newest cached validation row per repo to skip repos already compared
-            # against every loaded snapshot (or flagged as mods, which skip anchor overlap).
+            # Inspect the newest cached validation row per repo to skip repos already refreshed
+            # with every loaded snapshot AND v2 per-layer family_breakdown (or flagged as mods).
             covered: set[str] = set()
             seen: set[str] = set()
             for host, repo, _branch, _sha, payload, _stored_at in self.memory.iter_validation_cache_rows():
@@ -1249,7 +1249,9 @@ class AxionBot:
                         covered.add(norm_key)
                         continue
                     anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
-                    if all(anchors.get(slug) == commit for _, slug, commit in snapshots):
+                    fb = rep.get("family_breakdown") or []
+                    has_v2 = bool(fb) and all(isinstance(s, dict) and s.get("v") == 2 for s in fb)
+                    if has_v2 and all(anchors.get(slug) == commit for _, slug, commit in snapshots):
                         covered.add(norm_key)
                 except Exception:
                     continue
