@@ -21,6 +21,7 @@ Pipeline on MESSAGE_CREATE / MESSAGE_UPDATE:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -1139,6 +1140,96 @@ class AxionBot:
                     self.memory.remove_pending_validation(item["message_id"])
         except Exception:
             logger.exception("resume_pending_validations failed")
+        finally:
+            await self.backfill_missing_anchors()
+
+    async def backfill_missing_anchors(self) -> None:
+        """Silently refresh cached ledger entries missing a newly restored anchor snapshot.
+
+        Reuses `_SavedRun`'s cached `default_settings` LLM scan so only deterministic overlap,
+        novelty, and (when overlap changed) the brief summary are recomputed, with zero chat spam.
+        """
+        try:
+            from . import anchor_snapshot
+
+            snapshots: list[tuple[str, str, str]] = []
+            for label, slug in REFERENCE_REPOS:
+                snap = anchor_snapshot.load(slug)
+                if snap is not None and snap.commit:
+                    snapshots.append((label, slug, snap.commit))
+            if not snapshots:
+                return
+
+            # Run at most once per snapshot fingerprint set across container restarts.
+            claim_key = "anchor-backfill:" + ",".join(f"{slug}@{c[:12]}" for _, slug, c in snapshots)
+            if not self.memory.claim_resumed_once(claim_key):
+                return
+
+            # Inspect the newest cached validation row per repo to skip repos already compared
+            # against every loaded snapshot (or flagged as mods, which skip anchor overlap).
+            covered: set[str] = set()
+            seen: set[str] = set()
+            for host, repo, _branch, _sha, payload, _stored_at in self.memory.iter_validation_cache_rows():
+                try:
+                    data = json.loads(payload)
+                    rep = data.get("report") if isinstance(data, dict) else None
+                    if not isinstance(rep, dict) or rep.get("error"):
+                        continue
+                    rk, _, _, _ = canonical_key_from_parts(
+                        host or str(rep.get("host") or ""),
+                        str(rep.get("repo") or repo),
+                        str(rep.get("url") or ""),
+                    )
+                    norm_key = self.memory._norm_repo_key(rk)
+                    if norm_key in seen:
+                        continue
+                    seen.add(norm_key)
+                    if rep.get("is_mod"):
+                        covered.add(norm_key)
+                        continue
+                    anchors = data.get("anchors") if isinstance(data.get("anchors"), dict) else {}
+                    if all(anchors.get(slug) == commit for _, slug, commit in snapshots):
+                        covered.add(norm_key)
+                except Exception:
+                    continue
+
+            entries = self.memory.list_ledger_entries(status="active", limit=200)
+            targets = [e for e in entries if self.memory._norm_repo_key(e.repo_key) not in covered]
+            if not targets:
+                return
+
+            logger.info(
+                "Anchor backfill (%s): refreshing %d/%d active ledger entries",
+                claim_key,
+                len(targets),
+                len(entries),
+            )
+            extra_anchors = self.memory.list_anchors()
+            for entry in targets:
+                spec = (entry.url or entry.display_repo or "").strip()
+                if not spec:
+                    continue
+                try:
+                    report = await self.validator.validate(
+                        spec,
+                        channel_id="",
+                        deep=True,
+                        deepseek=self.deepseek,
+                        extra_anchors=extra_anchors,
+                        allow_mod_scans=False,
+                    )
+                    logger.info(
+                        "Anchor backfill done for %s: novel=%s overlaps=%d err=%s",
+                        entry.repo_key,
+                        report.novel_code_pct,
+                        len(report.overlap_matches or []),
+                        bool(report.error),
+                    )
+                except Exception:
+                    logger.exception("Anchor backfill failed for %s", entry.repo_key)
+                await asyncio.sleep(0.5)
+        except Exception:
+            logger.exception("backfill_missing_anchors failed")
 
 
 async def _amain() -> None:
