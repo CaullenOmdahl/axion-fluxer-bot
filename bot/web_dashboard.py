@@ -830,25 +830,6 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     .stat dd { font-size: 1.75rem; line-height: 1.15; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; margin-top: 2px; }
     .stat dd small { font-size: 0.8125rem; font-weight: 400; color: var(--muted); letter-spacing: 0; }
 
-    /* Fidelity profile: one bar per listed build, same order as the ledger below. */
-    .profile { border-top: 1px solid var(--rule); padding: 12px 18px 14px; }
-    .profile-head { display: flex; justify-content: space-between; gap: 4px 20px; flex-wrap: wrap; font-size: 0.8125rem; min-height: 1.5em; }
-    .readout { color: var(--muted); overflow-wrap: anywhere; }
-    .plot { display: grid; grid-template-columns: auto 1fr; gap: 0 10px; margin-top: 10px; }
-    .axis { display: flex; flex-direction: column; justify-content: space-between; height: 76px; margin: -6px 0; text-align: right; font: 400 0.6875rem/12px var(--mono); color: var(--muted); }
-    .bars {
-      display: flex; align-items: flex-end; gap: 2px; height: 64px; overflow-x: auto; overflow-y: hidden;
-      background: linear-gradient(var(--rule), var(--rule)) 0 0 / 100% 1px no-repeat,
-                  linear-gradient(var(--rule), var(--rule)) 0 50% / 100% 1px no-repeat,
-                  linear-gradient(var(--rule-strong), var(--rule-strong)) 0 100% / 100% 1px no-repeat;
-    }
-    /* The full-height column is the hit target; the visible bar is its ::after. */
-    .bars > a { flex: 1 1 0; min-width: 4px; height: 100%; display: flex; align-items: flex-end; justify-content: center; }
-    .bars > a:focus-visible { outline-offset: -2px; background: var(--hover); }
-    .bars > a::after { content: ""; width: 100%; max-width: 24px; height: var(--h); background: var(--c); border-radius: 3px 3px 0 0; forced-color-adjust: none; }
-    .bars > a.none::after { height: 5px; background: repeating-linear-gradient(90deg, var(--rule-strong) 0 2px, transparent 2px 4px); border-radius: 0; }
-    .bars:hover > a:not(:hover)::after { opacity: 0.4; }
-
     /* Controls */
     .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 24px 0 12px; }
     .search, select { height: 44px; background: var(--panel); border: 1px solid var(--rule-strong); border-radius: 4px; padding: 0 12px; }
@@ -1001,14 +982,6 @@ _INDEX_HTML = _compose(r"""<!doctype html>
 
       <section class="band" aria-label="Overview">
         <dl class="stats" id="stats"></dl>
-        <div class="profile">
-          <div class="profile-head"><span>Fidelity of each listed build</span><span class="readout" id="readout" aria-hidden="true"></span></div>
-          <div class="plot">
-            <div class="axis" aria-hidden="true"><span>100</span><span>50</span><span>0</span></div>
-            <!-- One tab stop for the whole chart; arrow keys move between bars. -->
-            <div class="bars" id="bars" role="group" aria-label="Fidelity chart: one link per build, arrow keys to move"></div>
-          </div>
-        </div>
       </section>
 
       <section class="controls" aria-label="Filter and sort">
@@ -1178,9 +1151,6 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       });
       $("count").textContent = list.length === allEntries.length
         ? plural(list.length, "build") : `${list.length} of ${plural(allEntries.length, "build")}`;
-      $("readout").textContent = "";
-      $("bars").innerHTML = list.map((e, i) =>
-        `<a class="${tone(e.verdict)}${has(e.fidelity) ? "" : " none"}" href="${esc(reportPath(e.repo_key))}" tabindex="${i ? -1 : 0}" style="--h:${Math.max(3, pct(e.fidelity))}%" data-key="${esc(e.repo_key)}" aria-label="${esc(summary(e))}"></a>`).join("");
       $("rows").innerHTML = list.map(rowHtml).join("") || (allEntries.length
         ? '<tr role="row"><td role="cell" colspan="8" class="empty">No builds match these filters.<br><button class="btn" id="clearBtn" type="button">Clear filters</button></td></tr>'
         : '<tr role="row"><td role="cell" colspan="8" class="empty">No builds yet. Run !validate on a repository to add the first one.</td></tr>');
@@ -1249,29 +1219,6 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     $("rows").addEventListener("auxclick", (ev) => {
       const tr = ev.button === 1 && rowAt(ev);
       if (tr) openTab(reportPath(tr.dataset.key));
-    });
-
-    const light = (key) => {
-      document.querySelectorAll("tr.lit").forEach((tr) => tr.classList.remove("lit"));
-      const e = key && allEntries.find((x) => x.repo_key === key);
-      $("readout").textContent = e ? summary(e) : "";
-      if (e) $("rows").querySelector(`tr[data-key="${CSS.escape(key)}"]`)?.classList.add("lit");
-    };
-    const lightFrom = (ev) => light(ev.target.closest("[data-key]")?.dataset.key);
-    $("bars").addEventListener("mouseover", lightFrom);
-    $("bars").addEventListener("mouseleave", () => light(null));
-    $("bars").addEventListener("focusin", lightFrom);
-    $("bars").addEventListener("focusout", () => light(null));
-    $("bars").addEventListener("keydown", (ev) => {
-      const bars = Array.from($("bars").children);
-      const at = bars.indexOf(document.activeElement);
-      const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: bars.length - 1 }[ev.key];
-      // A held Alt or Ctrl belongs to the browser: Alt+Left is Back.
-      if (at < 0 || to === undefined || !bars[to] || ev.altKey || ev.ctrlKey || ev.metaKey) return;
-      ev.preventDefault();
-      bars[at].tabIndex = -1;
-      bars[to].tabIndex = 0;
-      bars[to].focus();
     });
 
     // Links posted before reports had their own page used /#build=<key>.
