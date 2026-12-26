@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from bot.lineage import analyze_repo_lineage, build_exclusive_family_breakdown, build_lineage_payload
+from bot.lineage import analyze_repo_lineage, build_exclusive_family_breakdown, build_lineage_payload, compute_closest_relatives
 from bot.memory import MemoryStore
 from bot.repo_validator import ValidationReport, _validation_report_to_dict
 from bot.web_dashboard import _INDEX_HTML, _LINEAGE_HTML, _REPORT_HTML, handle_request
@@ -69,6 +69,57 @@ class TestLineageAndComposition(unittest.TestCase):
         self.assertEqual(lin["composition"], [
             {"id": "original", "label": "Original code", "pct": 100.0, "role": "original", "color": "#22c55e"}
         ])
+
+    def test_closest_relatives_ranks_siblings_and_root_descendants(self) -> None:
+        victory = {
+            "repo_key": "github.com/marvisak/victory",
+            "display_repo": "Marvisak/VIctory",
+            "verdict": "FAIL",
+            "status": "dmca_removed",
+            "novel_pct": 62.9,
+            "overlap_matches": [{"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 121, "total_files": 162, "shared_pct": 37.1}],
+        }
+        nacho1 = {
+            "repo_key": "github.com/halfbak3dnacho/nacho-cheese",
+            "display_repo": "halfbak3dnacho/nacho-cheese",
+            "verdict": "PASS",
+            "status": "active",
+            "novel_pct": 7.3,
+            "overlap_matches": [
+                {"anchor": "kelvaroq", "repo": "fablinoo/kelvaroq", "shared_files": 273, "total_files": 501, "shared_pct": 84.4},
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 405, "total_files": 501, "shared_pct": 74.9},
+            ],
+        }
+        nacho2 = {
+            "repo_key": "github.com/halfbak3dnacho/nacho-test-build",
+            "display_repo": "halfbak3dnacho/nacho-test-build",
+            "verdict": "PASS",
+            "status": "active",
+            "novel_pct": 9.1,
+            "overlap_matches": [
+                {"anchor": "kelvaroq", "repo": "fablinoo/kelvaroq", "shared_files": 270, "total_files": 510, "shared_pct": 84.3},
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 400, "total_files": 510, "shared_pct": 74.4},
+            ],
+        }
+        axion = {
+            "repo_key": "github.com/axionruntime/axion",
+            "display_repo": "AxionRuntime/Axion",
+            "verdict": "PASS",
+            "status": "active",
+            "novel_pct": 100.0,
+            "overlap_matches": [],
+        }
+        all_items = [victory, nacho1, nacho2, axion]
+        # Sibling fork should be #1 for nacho1
+        n_rels = compute_closest_relatives(nacho1, all_items)
+        self.assertEqual(n_rels[0]["repo_key"], "github.com/halfbak3dnacho/nacho-test-build")
+        self.assertIn("Sibling", n_rels[0]["relationship"])
+        # Core root VIctory should list its descendants (not Axion)
+        v_rels = compute_closest_relatives(victory, all_items)
+        self.assertTrue(all(r["repo_key"] != "github.com/axionruntime/axion" for r in v_rels))
+        self.assertGreaterEqual(len(v_rels), 2)
+        # Independent clean-room Axion has zero relatives
+        self.assertEqual(compute_closest_relatives(axion, all_items), [])
 
     def test_lineage_routes_and_api(self) -> None:
         with TemporaryDirectory() as td:
@@ -179,6 +230,57 @@ class TestLineageAndComposition(unittest.TestCase):
         self.assertEqual(lin["composition"], [
             {"id": "original", "label": "Original code", "pct": 100.0, "role": "original", "color": "#22c55e"}
         ])
+
+    def test_closest_relatives_ranks_siblings_and_root_descendants(self) -> None:
+        victory = {
+            "repo_key": "github.com/marvisak/victory",
+            "display_repo": "Marvisak/VIctory",
+            "verdict": "FAIL",
+            "status": "dmca_removed",
+            "novel_pct": 62.9,
+            "overlap_matches": [{"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 121, "total_files": 162, "shared_pct": 37.1}],
+        }
+        nacho1 = {
+            "repo_key": "github.com/halfbak3dnacho/nacho-cheese",
+            "display_repo": "halfbak3dnacho/nacho-cheese",
+            "verdict": "PASS",
+            "status": "active",
+            "novel_pct": 7.3,
+            "overlap_matches": [
+                {"anchor": "kelvaroq", "repo": "fablinoo/kelvaroq", "shared_files": 273, "total_files": 501, "shared_pct": 84.4},
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 405, "total_files": 501, "shared_pct": 74.9},
+            ],
+        }
+        nacho2 = {
+            "repo_key": "github.com/halfbak3dnacho/nacho-test-build",
+            "display_repo": "halfbak3dnacho/nacho-test-build",
+            "verdict": "PASS",
+            "status": "active",
+            "novel_pct": 9.1,
+            "overlap_matches": [
+                {"anchor": "kelvaroq", "repo": "fablinoo/kelvaroq", "shared_files": 270, "total_files": 510, "shared_pct": 84.3},
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 400, "total_files": 510, "shared_pct": 74.4},
+            ],
+        }
+        axion = {
+            "repo_key": "github.com/axionruntime/axion",
+            "display_repo": "AxionRuntime/Axion",
+            "verdict": "PASS",
+            "status": "active",
+            "novel_pct": 100.0,
+            "overlap_matches": [],
+        }
+        all_items = [victory, nacho1, nacho2, axion]
+        # Sibling fork should be #1 for nacho1
+        n_rels = compute_closest_relatives(nacho1, all_items)
+        self.assertEqual(n_rels[0]["repo_key"], "github.com/halfbak3dnacho/nacho-test-build")
+        self.assertIn("Sibling", n_rels[0]["relationship"])
+        # Core root VIctory should list its descendants (not Axion)
+        v_rels = compute_closest_relatives(victory, all_items)
+        self.assertTrue(all(r["repo_key"] != "github.com/axionruntime/axion" for r in v_rels))
+        self.assertGreaterEqual(len(v_rels), 2)
+        # Independent clean-room Axion has zero relatives
+        self.assertEqual(compute_closest_relatives(axion, all_items), [])
 
 
 if __name__ == "__main__":

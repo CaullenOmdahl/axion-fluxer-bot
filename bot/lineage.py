@@ -569,6 +569,26 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
         )
     )
 
+    # Attach raw anchor file-match details (`repo`, `shared_files`, `total_files`, `raw_pct`)
+    # onto each composition slice so hovering a donut wedge shows exact file counts.
+    match_by_node: dict[str, dict[str, Any]] = {}
+    for m in overlap_matches:
+        anc = str(m.get("anchor") or "")
+        rep = str(m.get("repo") or "")
+        nid = anchor_to_node(anc, rep)
+        fid = anchor_to_family(anc, rep)
+        for key in filter(None, (nid, fid)):
+            prev = match_by_node.get(key)
+            if prev is None or float(m.get("shared_pct") or 0.0) > float(prev.get("shared_pct") or 0.0):
+                match_by_node[key] = m
+    for s in composition:
+        m = match_by_node.get(str(s.get("id") or ""))
+        if m:
+            s["repo"] = str(m.get("repo") or "")
+            s["shared_files"] = int(m.get("shared_files") or 0)
+            s["total_files"] = int(m.get("total_files") or 0)
+            s["raw_pct"] = round(float(m.get("shared_pct") or 0.0), 1)
+
     horizontal = [
         {"id": s["id"], "label": s["label"], "pct": s["pct"], "color": s["color"]}
         for s in composition
@@ -588,6 +608,104 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
         "composition": composition,
         "exact_breakdown": bool(raw_breakdown),
     }
+
+
+def compute_closest_relatives(
+    target: dict[str, Any],
+    all_entries: list[dict[str, Any]],
+    *,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Find the closest related builds in the ledger for a 23andMe-style 'Closest Relatives' list.
+
+    - For a Core Root (e.g. `Marvisak/VIctory`), ranks downstream builds in the same Core family.
+    - For a derivative build, compares anchor-overlap profiles (weighted Jaccard / min-overlap
+      similarity) against every other non-mod build so siblings sharing the same parent branch
+      rise to the top.
+    - For Independent / Clean-Room builds with no shared anchors, returns an empty list.
+    """
+    t_key = str(target.get("repo_key") or "").lower()
+    t_lin = target.get("lineage") or analyze_repo_lineage(target)
+    t_fam = str(t_lin.get("primary_family") or "independent")
+    t_parent = t_lin.get("parent_node")
+    t_is_root = bool(t_lin.get("is_core_root"))
+
+    def _vec(entry: dict[str, Any]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for m in (entry.get("overlap_matches") or []):
+            pct = float(m.get("shared_pct") or 0.0)
+            if pct <= 0.0:
+                continue
+            key = anchor_to_node(str(m.get("anchor") or ""), str(m.get("repo") or "")) or anchor_to_family(
+                str(m.get("anchor") or ""), str(m.get("repo") or "")
+            )
+            if pct > out.get(key, 0.0):
+                out[key] = pct
+        return out
+
+    t_vec = _vec(target)
+    if t_fam == "independent" and not t_vec:
+        return []
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for other in all_entries:
+        o_key = str(other.get("repo_key") or "").lower()
+        if not o_key or o_key == t_key or other.get("is_mod"):
+            continue
+        o_lin = other.get("lineage") or analyze_repo_lineage(other)
+        o_fam = str(o_lin.get("primary_family") or "independent")
+        o_parent = o_lin.get("parent_node")
+        o_vec = _vec(other)
+
+        if t_is_root:
+            # For a Core Root, rank builds that belong to this family or pulled code from it.
+            if o_fam != t_fam and t_parent not in o_vec:
+                continue
+            direct_pct = o_vec.get(str(t_parent or ""), 0.0)
+            sim = direct_pct if direct_pct > 0.0 else (
+                float(o_lin.get("parent_pct") or 0.0) if o_fam == t_fam else 0.0
+            )
+            if sim < 5.0:
+                continue
+            path_labels = " → ".join(n["label"] for n in (o_lin.get("path") or []))
+            rel = f"Descendant · {path_labels}" if o_fam == t_fam else f"Cross-family port ({direct_pct:.1f}%)"
+        else:
+            # Weighted Jaccard similarity across anchor overlap vectors: sum(min) / sum(max).
+            keys = set(t_vec) | set(o_vec)
+            if not keys:
+                continue
+            num = sum(min(t_vec.get(k, 0.0), o_vec.get(k, 0.0)) for k in keys)
+            den = sum(max(t_vec.get(k, 0.0), o_vec.get(k, 0.0)) for k in keys)
+            if den <= 0.0:
+                continue
+            sim = round(100.0 * num / den, 1)
+            if sim < 20.0:
+                continue
+            if o_lin.get("is_core_root") and o_fam == t_fam:
+                rel = f"Core ancestor · {o_lin.get('primary_family_label')}"
+            elif t_parent and o_parent == t_parent:
+                rel = f"Sibling · both forked from {t_lin.get('parent_label')}"
+            elif o_fam == t_fam:
+                rel = f"Cousin · {t_lin.get('primary_family_label')} family ({o_lin.get('parent_label')})"
+            else:
+                rel = f"Shared overlap · {o_lin.get('primary_family_label')}"
+
+        scored.append(
+            (
+                sim,
+                {
+                    "repo_key": other.get("repo_key", ""),
+                    "display_repo": other.get("display_repo") or other.get("repo_key", ""),
+                    "verdict": other.get("verdict", "UNVALIDATED"),
+                    "status": other.get("status", "active"),
+                    "similarity_pct": round(sim, 1),
+                    "relationship": rel,
+                },
+            )
+        )
+
+    scored.sort(key=lambda item: (-item[0], item[1]["display_repo"].lower()))
+    return [entry for _, entry in scored[:limit]]
 
 
 def build_lineage_payload(items: list[dict[str, Any]]) -> dict[str, Any]:

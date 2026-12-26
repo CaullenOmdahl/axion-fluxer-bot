@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from .lineage import analyze_repo_lineage, build_lineage_payload
+from .lineage import analyze_repo_lineage, build_lineage_payload, compute_closest_relatives
 from .repo_ledger import canonical_key_from_parts
 from .repo_validator import _validation_report_from_dict
 
@@ -279,6 +279,7 @@ def build_detail_payload(memory: Any, repo_key: str) -> dict[str, Any] | None:
     full = build_dashboard_payload(memory, include_findings=True)
     for item in full["entries"]:
         if item["repo_key"] == entry.repo_key:
+            item["closest_relatives"] = compute_closest_relatives(item, full["entries"], limit=5)
             return item
     return None
 
@@ -1386,7 +1387,25 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     }
     .donut-col { display: flex; flex-direction: column; align-items: center; gap: 10px; }
     .donut-wrap { position: relative; width: 148px; height: 148px; }
-    .donut-wrap svg { display: block; width: 148px; height: 148px; transform: rotate(-90deg); }
+    .donut-wrap svg { display: block; width: 148px; height: 148px; transform: rotate(-90deg); overflow: visible; }
+    .donut-seg { cursor: pointer; transition: stroke-width 0.14s ease, opacity 0.14s ease; }
+    .donut-wrap.hovering .donut-seg { opacity: 0.35; }
+    .donut-wrap.hovering .donut-seg.active { opacity: 1; stroke-width: 22; }
+    .donut-tip {
+      width: 100%; min-height: 44px; padding: 7px 9px; border-radius: 4px;
+      background: var(--ground); border: 1px solid var(--rule);
+      font-size: 0.74rem; line-height: 1.4; color: var(--muted); text-align: center;
+    }
+    .donut-tip strong { display: block; color: var(--ink); font-size: 0.78rem; }
+    .dna-list li { padding: 4px 6px; margin: 0 -6px; border-radius: 4px; cursor: pointer; transition: background 0.12s ease; }
+    .dna-list li.active, .dna-list li:hover { background: var(--ground); }
+    .rel-head { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); margin: 14px 0 6px; }
+    .rel-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--rule); }
+    .rel-row:last-child { border-bottom: 0; }
+    .rel-name { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 7px; font-weight: 600; font-size: 0.88rem; }
+    .rel-name a { color: var(--ink); text-decoration: none; }
+    .rel-name a:hover { color: var(--novel); text-decoration: underline; }
+    .rel-pct { font-family: var(--mono); font-weight: 700; color: var(--novel); white-space: nowrap; }
     .donut-center {
       position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
       text-align: center; pointer-events: none; padding: 0 18px;
@@ -1643,10 +1662,13 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       const move = (word, key, r) => `<li>${word} <code>${esc(key)}</code> (${esc(r.reason)}${r.created_at ? ", " + esc(fmtDate(r.created_at).slice(0, 10)) : ""})</li>`;
       const lineage = (d.relocations_in || []).map((r) => move("Moved from", r.from_repo_key, r))
         .concat((d.relocations_out || []).map((r) => move("Moved to", r.to_repo_key, r))).join("");
-      const overlap = (d.overlap_matches || []).map((o) => `
-        <div class="over-row">
-          <div><strong>${esc(o.anchor)}</strong><div class="item-loc">${esc(o.repo)} · ${esc(o.shared_files)}/${esc(o.total_files)} files</div></div>
-          <b class="num">${esc(o.shared_pct)}%</b>
+      const relatives = (d.closest_relatives || []).map((r) => `
+        <div class="rel-row">
+          <div>
+            <div class="rel-name">${badge(r.verdict)} <a href="${esc("/report/" + String(r.repo_key || "").split("/").map(encodeURIComponent).join("/"))}">${esc(r.display_repo)}</a></div>
+            <div class="item-loc">${esc(r.relationship)}</div>
+          </div>
+          <b class="rel-pct">${esc(r.similarity_pct)}%</b>
         </div>`).join("");
       const lin = d.lineage || null;
       const compSlices = (lin && Array.isArray(lin.composition)) ? lin.composition : [];
@@ -1654,10 +1676,10 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         if (!slices.length) return "";
         const R = 56, C = 2 * Math.PI * R;
         let offset = 0;
-        const arcs = slices.map((s) => {
+        const arcs = slices.map((s, idx) => {
           const frac = Math.max(0, Math.min(100, Number(s.pct) || 0)) / 100;
           const len = frac * C;
-          const seg = `<circle cx="72" cy="72" r="${R}" fill="none" stroke="${esc(s.color || "#64748b")}" stroke-width="18" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"></circle>`;
+          const seg = `<circle class="donut-seg" data-idx="${idx}" tabindex="0" role="button" aria-label="${esc(s.label)} ${esc(s.pct)}%" cx="72" cy="72" r="${R}" fill="none" stroke="${esc(s.color || "#64748b")}" stroke-width="18" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"></circle>`;
           offset += len;
           return seg;
         }).join("");
@@ -1669,8 +1691,8 @@ _REPORT_HTML = _compose(r"""<!doctype html>
           : r === "horizontal"
             ? '<span class="comp-role horiz">Ported in</span>'
             : '<span class="comp-role">Original</span>';
-        const dnaRows = slices.map((s) => `
-          <li>
+        const dnaRows = slices.map((s, idx) => `
+          <li data-idx="${idx}" tabindex="0">
             <div class="dna-row-top">
               <span class="comp-lbl"><span class="comp-dot" style="background:${esc(s.color || "#64748b")}"></span><span>${esc(s.label)}</span> ${roleBadge(s.role)}</span>
               <b class="num">${esc(s.pct)}%</b>
@@ -1694,21 +1716,22 @@ _REPORT_HTML = _compose(r"""<!doctype html>
             </li>`);
         }
         return `
-          <div class="comp-box">
+          <div class="comp-box" id="ancestryCard">
             <div class="donut-col">
-              <div class="donut-wrap" role="img" aria-label="Codebase ancestry: ${esc(slices.map((s) => `${s.label} ${s.pct}%`).join(", "))}">
+              <div class="donut-wrap" id="donutWrap" role="img" aria-label="Codebase ancestry: ${esc(slices.map((s) => `${s.label} ${s.pct}%`).join(", "))}">
                 <svg viewBox="0 0 144 144" aria-hidden="true">
                   <circle cx="72" cy="72" r="${R}" fill="none" stroke="var(--rule)" stroke-width="18"></circle>
                   ${arcs}
                 </svg>
-                <div class="donut-center"><strong>${esc(centerVal)}</strong><span>${esc(centerSub)}</span></div>
+                <div class="donut-center"><strong id="donutVal">${esc(centerVal)}</strong><span id="donutSub">${esc(centerSub)}</span></div>
               </div>
+              <div class="donut-tip" id="donutTip" aria-live="polite">Hover a slice for shared file details</div>
             </div>
             <div class="comp-meta">
               <p class="comp-kicker">Direct Lineage</p>
               <ol class="pedigree" aria-label="Ancestry ladder">${pedSteps.join("")}</ol>
               <p class="comp-kicker">Codebase Composition (100%)</p>
-              <ul class="dna-list">${dnaRows}</ul>
+              <ul class="dna-list" id="dnaList">${dnaRows}</ul>
               ${!lin.exact_breakdown ? '<p class="comp-note">Estimated from cached anchor overlaps (normalized to 100%).</p>' : ""}
             </div>
           </div>`;
@@ -1766,7 +1789,8 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         <div class="grid-2">
           ${panel("Build Metadata", `<dl class="facts">${facts.map(([k, v, mono]) => `<dt>${esc(k)}</dt><dd${mono ? ' class="num"' : ""}>${esc(v)}</dd>`).join("")}</dl>`)}
           ${panel("Overlap & Lineage", compHtml + (lineage ? `<ul class="lineage">${lineage}</ul>` : "")
-            + (overlap || '<p class="muted">No shared-codebase overlap recorded.</p>'))}
+            + `<p class="rel-head">Closest Relatives</p>`
+            + (relatives || '<p class="muted">No close relatives detected in the ledger.</p>'))}
         </div>
 
         ${d.deep_summary ? panel("Deep Analysis Summary", mdToHtml(d.deep_summary)) : ""}
@@ -1852,11 +1876,58 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       setTimeout(() => { $("copyBtn").textContent = "Copy link"; $("copyStatus").textContent = ""; }, 1600);
     }
 
+    function mountDonutHover(d) {
+      const card = $("ancestryCard");
+      const wrap = $("donutWrap");
+      const valEl = $("donutVal");
+      const subEl = $("donutSub");
+      const tipEl = $("donutTip");
+      const slices = (d.lineage && Array.isArray(d.lineage.composition)) ? d.lineage.composition : [];
+      if (!card || !wrap || !slices.length) return;
+      const defVal = valEl.textContent;
+      const defSub = subEl.textContent;
+      const segs = Array.from(wrap.querySelectorAll(".donut-seg"));
+      const rows = Array.from(card.querySelectorAll("#dnaList li"));
+      const activate = (idx) => {
+        const s = slices[idx];
+        if (!s) return;
+        wrap.classList.add("hovering");
+        segs.forEach((el, i) => el.classList.toggle("active", i === idx));
+        rows.forEach((el, i) => el.classList.toggle("active", i === idx));
+        valEl.textContent = `${Number(s.pct).toFixed(1).replace(/\.0$/, "")}%`;
+        subEl.textContent = s.role === "original" ? "original" : s.label;
+        if (s.role === "original") {
+          tipEl.innerHTML = `<strong>Original code (${esc(s.pct)}%)</strong>Unique to this build` + (has(d.source_files) ? ` · ${esc(d.source_files)} source files` : "");
+        } else {
+          const files = has(s.shared_files) && has(s.total_files) ? `${esc(s.shared_files)}/${esc(s.total_files)} files` : "";
+          const raw = has(s.raw_pct) ? `${esc(s.raw_pct)}% total overlap` : "";
+          const detail = [s.repo ? esc(s.repo) : "", files, raw].filter(Boolean).join(" · ");
+          tipEl.innerHTML = `<strong>${esc(s.label)} (${esc(s.pct)}%)</strong>${detail || "Inherited layer"}`;
+        }
+      };
+      const reset = () => {
+        wrap.classList.remove("hovering");
+        segs.forEach((el) => el.classList.remove("active"));
+        rows.forEach((el) => el.classList.remove("active"));
+        valEl.textContent = defVal;
+        subEl.textContent = defSub;
+        tipEl.textContent = "Hover a slice for shared file details";
+      };
+      [...segs, ...rows].forEach((el) => {
+        const idx = Number(el.dataset.idx);
+        el.addEventListener("mouseenter", () => activate(idx));
+        el.addEventListener("focus", () => activate(idx));
+        el.addEventListener("mouseleave", reset);
+        el.addEventListener("blur", reset);
+      });
+    }
+
     try {
       const d = JSON.parse($("reportData").textContent);
       const rank = (f) => f.severity === "FAIL" ? 0 : f.severity === "WARN" ? 1 : 2;
       const findings = (d.findings || []).slice().sort((a, b) => rank(a) - rank(b));
       $("app").innerHTML = reportHtml(d, findings);
+      mountDonutHover(d);
       mountFindings(findings);
       $("copyBtn").addEventListener("click", copyLink);
     } catch (err) {
