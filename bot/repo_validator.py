@@ -1751,6 +1751,19 @@ def line_overlap_ratio(target_text: str, ref_text: str) -> float:
     return _shared_line_ratio(clean_line_counts(target_text), clean_line_counts(ref_text))
 
 
+# Standard vendored third-party directories excluded from overlap/novelty denominators so
+# vendoring large headers/libraries (e.g. Vulkan-Headers, ImGui) cannot dilute a fork into
+# appearing overwhelmingly "novel".
+_VENDORED_DIR_RE = re.compile(
+    r"(?:^|/)(?:third[-_]?party|3rd[-_]?party|vendor|vendored|external|extern|deps|submodules|node_modules)/",
+    re.IGNORECASE,
+)
+
+
+def _is_vendored_path(path: str) -> bool:
+    return bool(_VENDORED_DIR_RE.search(path))
+
+
 def _is_source_file(path: str) -> bool:
     """True when `path` is an actual source code file (excludes LICENSE, README, PNGs, etc.)."""
     lower = path.lower()
@@ -2629,9 +2642,13 @@ class PublicRepoValidator:
         - Deduplicated novel code % takes the per-file max shared ratio across ALL anchors
           (preventing double-counting when a repo vendors multiple anchors).
         """
-        src_blobs = [(p, s, max(1, sz)) for p, s, sz in source_blobs if _is_source_file(p)]
-        if not src_blobs:
+        all_src = [(p, s, max(1, sz)) for p, s, sz in source_blobs if _is_source_file(p)]
+        if not all_src:
             return [], None
+        # Exclude vendored third-party libraries from the overlap/novelty denominator unless
+        # the entire repo lives under a vendored folder.
+        non_vendored = [row for row in all_src if not _is_vendored_path(row[0])]
+        src_blobs = non_vendored or all_src
 
         total_files = len(src_blobs)
         total_bytes = sum(sz for _, _, sz in src_blobs)

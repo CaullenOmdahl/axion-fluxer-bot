@@ -530,6 +530,18 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
         primary_family = "independent"
 
     fam_label, fam_color = family_meta(primary_family)
+    # INVARIANT (clean-room-label): never label a repository with >= 5% matched anchor overlap
+    # as "Independent / Clean-Room" — reserve Clean-Room strictly for < 5% overlap.
+    has_partial_overlap = (
+        primary_family == "independent"
+        and (
+            bool(fam_best and max(fam_best.values()) >= 5.0)
+            or (novel_pct is not None and float(novel_pct) <= 95.0 and bool(overlap_matches))
+        )
+    )
+    if has_partial_overlap:
+        fam_label = "Partial overlap"
+        fam_color = OTHER_COLOR
 
     # Pick the deepest matching backbone node within the primary family.
     parent_node: str | None = None
@@ -555,7 +567,7 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
     path_nodes = (
         node_path(parent_node)
         if parent_node
-        else [{"id": "independent", "label": "Independent / Clean-Room", "slug": "", "color": ORIGINAL_COLOR}]
+        else [{"id": "independent", "label": fam_label, "slug": "", "color": fam_color}]
     )
 
     composition = (
@@ -630,24 +642,34 @@ def compute_closest_relatives(
     t_parent = t_lin.get("parent_node")
     t_is_root = bool(t_lin.get("is_core_root"))
 
-    def _vec(entry: dict[str, Any]) -> dict[str, float]:
+    def _comp_vec(lin: dict[str, Any], entry: dict[str, Any]) -> dict[str, float]:
+        """Return exclusive non-original ancestry shares grouped by Core family (sum <= 100 - novel_pct)."""
         out: dict[str, float] = {}
+        for s in (lin.get("composition") or []):
+            sid = str(s.get("id") or "")
+            if not sid or sid == "original":
+                continue
+            pct = float(s.get("pct") or 0.0)
+            if pct > 0.0:
+                fid = NODE_BY_ID[sid]["family"] if sid in NODE_BY_ID else sid
+                out[fid] = out.get(fid, 0.0) + pct
+        if out:
+            return out
+        # Fallback if composition is empty: use raw anchor vector grouped by Core family.
         for m in (entry.get("overlap_matches") or []):
             pct = float(m.get("shared_pct") or 0.0)
             if pct <= 0.0:
                 continue
-            key = anchor_to_node(str(m.get("anchor") or ""), str(m.get("repo") or "")) or anchor_to_family(
-                str(m.get("anchor") or ""), str(m.get("repo") or "")
-            )
-            if pct > out.get(key, 0.0):
-                out[key] = pct
+            fid = anchor_to_family(str(m.get("anchor") or ""), str(m.get("repo") or ""))
+            if pct > out.get(fid, 0.0):
+                out[fid] = pct
         return out
 
-    t_vec = _vec(target)
-    if t_fam == "independent" and not t_vec:
+    t_vec = _comp_vec(t_lin, target)
+    if not t_vec and not t_is_root:
         return []
 
-    scored: list[tuple[float, dict[str, Any]]] = []
+    scored: list[tuple[float, float, dict[str, Any]]] = []
     for other in all_entries:
         o_key = str(other.get("repo_key") or "").lower()
         if not o_key or o_key == t_key or other.get("is_mod"):
@@ -655,7 +677,8 @@ def compute_closest_relatives(
         o_lin = other.get("lineage") or analyze_repo_lineage(other)
         o_fam = str(o_lin.get("primary_family") or "independent")
         o_parent = o_lin.get("parent_node")
-        o_vec = _vec(other)
+        o_vec = _comp_vec(o_lin, other)
+        tie = 0.0
 
         if t_is_root:
             # For a Core Root, rank builds that belong to this family or pulled code from it.
@@ -670,29 +693,40 @@ def compute_closest_relatives(
             path_labels = " → ".join(n["label"] for n in (o_lin.get("path") or []))
             rel = f"Descendant · {path_labels}" if o_fam == t_fam else f"Cross-family port ({direct_pct:.1f}%)"
         else:
-            # Weighted Jaccard similarity across anchor overlap vectors: sum(min) / sum(max).
+            # INVARIANT (bounded-shared-ancestry): compute shared ancestry over exclusive
+            # non-original composition slices so `sim` is strictly bounded by
+            # `min(100 - target_novel, 100 - other_novel)`. Two 85%-novel repos sharing 15%
+            # of Larp therefore report <= 15% shared ancestry, never 86.6%.
             keys = set(t_vec) | set(o_vec)
             if not keys:
                 continue
-            num = sum(min(t_vec.get(k, 0.0), o_vec.get(k, 0.0)) for k in keys)
+            shared_ancestry = sum(min(t_vec.get(k, 0.0), o_vec.get(k, 0.0)) for k in keys)
+            # Also cap by each build's non-novel share if reported, in case composition fell back.
+            t_nov = target.get("novel_pct")
+            o_nov = other.get("novel_pct")
+            if t_nov is not None:
+                shared_ancestry = min(shared_ancestry, max(0.0, 100.0 - float(t_nov)))
+            if o_nov is not None:
+                shared_ancestry = min(shared_ancestry, max(0.0, 100.0 - float(o_nov)))
+            sim = round(shared_ancestry, 1)
+            if sim < 5.0:
+                continue
+            # Use profile closeness only as a tie-breaker when shared ancestry is equal.
             den = sum(max(t_vec.get(k, 0.0), o_vec.get(k, 0.0)) for k in keys)
-            if den <= 0.0:
-                continue
-            sim = round(100.0 * num / den, 1)
-            if sim < 20.0:
-                continue
+            tie = (shared_ancestry / den) if den > 0.0 else 0.0
             if o_lin.get("is_core_root") and o_fam == t_fam:
                 rel = f"Core ancestor · {o_lin.get('primary_family_label')}"
             elif t_parent and o_parent == t_parent:
                 rel = f"Sibling · both forked from {t_lin.get('parent_label')}"
-            elif o_fam == t_fam:
+            elif o_fam == t_fam and o_fam != "independent":
                 rel = f"Cousin · {t_lin.get('primary_family_label')} family ({o_lin.get('parent_label')})"
             else:
-                rel = f"Shared overlap · {o_lin.get('primary_family_label')}"
+                rel = f"Shared ancestry · {o_lin.get('primary_family_label')}"
 
         scored.append(
             (
                 sim,
+                tie,
                 {
                     "repo_key": other.get("repo_key", ""),
                     "display_repo": other.get("display_repo") or other.get("repo_key", ""),
@@ -704,8 +738,8 @@ def compute_closest_relatives(
             )
         )
 
-    scored.sort(key=lambda item: (-item[0], item[1]["display_repo"].lower()))
-    return [entry for _, entry in scored[:limit]]
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]["display_repo"].lower()))
+    return [entry for _, _, entry in scored[:limit]]
 
 
 def build_lineage_payload(items: list[dict[str, Any]]) -> dict[str, Any]:

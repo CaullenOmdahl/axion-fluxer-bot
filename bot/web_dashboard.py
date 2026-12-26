@@ -1790,7 +1790,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         <div class="grid-2">
           ${panel("Build Metadata", `<dl class="facts">${facts.map(([k, v, mono]) => `<dt>${esc(k)}</dt><dd${mono ? ' class="num"' : ""}>${esc(v)}</dd>`).join("")}</dl>`)}
           ${panel("Overlap & Lineage", compHtml + (lineage ? `<ul class="lineage">${lineage}</ul>` : "")
-            + `<p class="rel-head">Closest Relatives</p>`
+            + `<p class="rel-head">Closest Relatives · Shared Ancestry</p>`
             + (relatives || '<p class="muted">No close relatives detected in the ledger.</p>'))}
         </div>
 

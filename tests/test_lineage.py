@@ -121,6 +121,67 @@ class TestLineageAndComposition(unittest.TestCase):
         # Independent clean-room Axion has zero relatives
         self.assertEqual(compute_closest_relatives(axion, all_items), [])
 
+    def test_closest_relatives_bounded_by_non_novel_and_no_clean_room_contradiction(self) -> None:
+        """Regression test for Absidian/kestrel-next/kelvaroq: shared ancestry cannot exceed
+        min(100 - target_novel, 100 - other_novel), and >=5% overlap is never labeled Clean-Room."""
+        absidian = {
+            "repo_key": "38.180.3.241/tienne001/absidian",
+            "display_repo": "tienne001/Absidian",
+            "verdict": "FAIL",
+            "status": "active",
+            "novel_pct": 82.8,
+            "overlap_matches": [
+                {"anchor": "Larp", "repo": "larp-more-better/larp-more-better", "shared_files": 1331, "total_files": 2145, "shared_pct": 17.2},
+            ],
+        }
+        kestrel = {
+            "repo_key": "github.com/niansi12580/kestrel-next",
+            "display_repo": "niansi12580/kestrel-next",
+            "verdict": "FAIL",
+            "status": "active",
+            "novel_pct": 85.1,
+            "overlap_matches": [
+                {"anchor": "Larp", "repo": "larp-more-better/larp-more-better", "shared_files": 298, "total_files": 483, "shared_pct": 14.9},
+            ],
+        }
+        kelvaroq = {
+            "repo_key": "github.com/fablinoo/kelvaroq",
+            "display_repo": "fablinoo/kelvaroq",
+            "verdict": "FAIL",
+            "status": "active",
+            "novel_pct": 93.5,
+            "overlap_matches": [
+                {"anchor": "Larp", "repo": "larp-more-better/larp-more-better", "shared_files": 324, "total_files": 1886, "shared_pct": 6.4},
+            ],
+        }
+        vdl_fsr = {
+            "repo_key": "github.com/hjy-hajiyang/vdl-fsr",
+            "display_repo": "HJY-hajiyang/VDL-FSR",
+            "verdict": "FAIL",
+            "status": "active",
+            "novel_pct": 39.4,
+            "overlap_matches": [
+                {"anchor": "Larp", "repo": "larp-more-better/larp-more-better", "shared_files": 658, "total_files": 840, "shared_pct": 60.5},
+            ],
+        }
+
+        # kestrel-next (14.9% Larp) and kelvaroq (6.4% Larp) must NOT be labeled Independent / Clean-Room.
+        k_lin = analyze_repo_lineage(kestrel)
+        self.assertEqual(k_lin["primary_family_label"], "Partial overlap")
+        self.assertNotIn("Clean-Room", k_lin["primary_family_label"])
+
+        rels = compute_closest_relatives(absidian, [absidian, kestrel, kelvaroq, vdl_fsr])
+        by_key = {r["repo_key"]: r for r in rels}
+        # Shared ancestry must be strictly bounded by min(100 - target_novel, 100 - other_novel).
+        self.assertLessEqual(by_key["github.com/niansi12580/kestrel-next"]["similarity_pct"], 14.9)
+        self.assertLessEqual(by_key["github.com/fablinoo/kelvaroq"]["similarity_pct"], 6.5)
+        self.assertLessEqual(by_key["github.com/hjy-hajiyang/vdl-fsr"]["similarity_pct"], 17.2)
+        # Heavy Larp sibling VDL-FSR (17.2% shared) must rank ABOVE kestrel-next (14.9%) and kelvaroq (6.4%).
+        self.assertEqual(rels[0]["repo_key"], "github.com/hjy-hajiyang/vdl-fsr")
+        # No relative should contradict itself by saying "Independent / Clean-Room".
+        for r in rels:
+            self.assertNotIn("Clean-Room", r["relationship"])
+
     def test_lineage_routes_and_api(self) -> None:
         with TemporaryDirectory() as td:
             mem = MemoryStore(Path(td) / "test.db")
