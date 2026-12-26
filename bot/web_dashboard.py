@@ -986,7 +986,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         <div class="guide-grid">
           <div>
             <h2>Why DMCA Risk = 100 Happens</h2>
-            <p>A <strong>FAIL</strong> is a legal-exposure warning, not a judgment of engineering skill. Publishers run automated GitHub sweeps for trademarked game names in repo titles, READMEs, and source files — the same pattern behind <strong>Take-Two's takedowns of re3 / reVC (2021)</strong> and multiple console recomp/mod repos. Shipping proprietary binaries, SDK files, or decryption keys was also the core trigger behind <strong>Nintendo's takedowns of Lockpick_RCM (2023), Yuzu (2024), and Citra</strong>.</p>
+            <p>A <strong>FAIL</strong> is calibrated directly against the 28 public Nov–Dec 2026 Take-Two notices in <code>github/dmca</code>: naming the commercial title in source/README/metadata (even a single comment line), crediting or linking previously DMCA-removed repos (<code>VIctory</code>, <code>victory-fork</code>, <code>Leonida</code>, <code>larpcity/larp</code>, <code>vodka</code>), or tracking proprietary game/console assets. Non-cited items (prebuilt binaries, SDK headers, BCPack tables, committed screenshots, or BYOF wording) are marked <strong>WARN</strong> rather than FAIL.</p>
           </div>
           <div>
             <h2>Hardware Fidelity (0–100)</h2>

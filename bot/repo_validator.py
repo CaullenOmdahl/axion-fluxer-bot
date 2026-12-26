@@ -121,27 +121,71 @@ _HELP_CMD_RE = re.compile(
 MAX_CUSTOM_ANCHORS = 10
 
 # --- Rule 1: DMCA / Asset-Policy / Provenance Risk ---
-_SUSPICIOUS_ASSET_EXTS: frozenset[str] = frozenset({
-    # Console images, ROMs, dumps & captures
+# Grounded in the 28 public Nov-Dec 2026 Take-Two DMCA notices in `github/dmca`:
+#   - FAIL: leaked game/console dump/key files, commercial title names, or crediting/linking
+#     previously DMCA-removed repos (`VIctory`, `victory-fork`, `Leonida`, `larpcity/larp`, `vodka`).
+#   - WARN: non-cited items (prebuilt host binaries/archives, compiled shader blobs, SDK/codename
+#     headers, BCPack tables, committed screenshots, single-build `1.0.2.1`/BYOF wording, fork risk).
+_DMCA_FAIL_ASSET_EXTS: frozenset[str] = frozenset({
+    # Console images, ROMs, dumps & proprietary game asset/audio/video containers
     ".xvd", ".xex", ".iso", ".rom", ".nsp", ".xci", ".cia", ".pkg",
-    ".dmp", ".rdc", ".bik", ".bk2", ".dxbc", ".dxil", ".cso", ".spv", ".fxc",
-    # Bundled proprietary binaries & archives
-    ".dll", ".exe", ".so", ".dylib", ".lib", ".pdb", ".msi", ".cab",
-    ".zip", ".7z", ".rar",
-    # Game asset / audio / texture / video containers
-    ".rpf", ".pak", ".vpk", ".wad", ".dds", ".bnk", ".wem", ".xma", ".fsb", ".usm",
-    # Firmware, BIOS, microcode & console executables (generic `.bin` handled separately below)
-    ".fw", ".elf", ".prx", ".sprx", ".self", ".nro", ".nso",
+    ".bik", ".bk2", ".rpf", ".dds", ".bnk", ".wem", ".xma", ".fsb", ".usm",
+    ".prx", ".sprx", ".self", ".nro", ".nso",
 })
+_DMCA_WARN_ASSET_EXTS: frozenset[str] = frozenset({
+    # Host binaries, archives, compiled shaders & debug dumps (not cited in Nov-Dec 2026 DMCAs -> WARN)
+    ".dll", ".exe", ".so", ".dylib", ".lib", ".pdb", ".msi", ".cab",
+    ".zip", ".7z", ".rar", ".dmp", ".rdc", ".dxbc", ".dxil", ".cso", ".spv", ".fxc",
+    ".fw", ".elf", ".pak", ".vpk", ".wad",
+})
+_SUSPICIOUS_ASSET_EXTS: frozenset[str] = _DMCA_FAIL_ASSET_EXTS | _DMCA_WARN_ASSET_EXTS
 # Clearly benign UI/HUD binary assets (e.g. bitmap font atlases) that are not DMCA/game dumps
 _BENIGN_BIN_RE = re.compile(
     r"(?:^|/)(?:font|glyph|atlas|icon|cursor|palette|lut|ui_?font)[^/]*\.bin$",
+    re.IGNORECASE,
+)
+# Hard FAIL path fingerprints: actual keys, bootrom, or game dumps.
+_DMCA_FAIL_PATH_RE = re.compile(
+    r"(?:^|/)(?:prod\.keys|title\.keys|keyset|bootrom|game_dumps?)",
+    re.IGNORECASE,
+)
+# WARN-only path fingerprints: SDK/codename/header/table names not cited as standalone DMCA grounds.
+_DMCA_WARN_PATH_RE = re.compile(
+    r"(?:^|/)(?:bios|firmware|bcpack_?tables?|decode_?tables?|"
+    r"d3d12_xs\.h|xg_xs\.h|dstorage_xs\.h|acphal|bink2|"
+    r"gdkx|scarlett|durango|anaconda|lockhart)",
     re.IGNORECASE,
 )
 _SUSPICIOUS_PATH_RE = re.compile(
     r"(?:^|/)(?:prod\.keys|title\.keys|keyset|bootrom|bios|firmware|"
     r"bcpack_?tables?|decode_?tables?|d3d12_xs\.h|xg_xs\.h|dstorage_xs\.h|acphal|bink2|"
     r"gdkx|scarlett|durango|anaconda|lockhart|game_dumps?|captures?/[^/]+\.(?:png|jpg|rdc|bin))",
+    re.IGNORECASE,
+)
+# Committed screenshot / capture media files (Take-Two cited in-game screenshots in 3 Dec 2026 DMCAs -> WARN).
+_SCREENSHOT_MEDIA_RE = re.compile(
+    r"(?:^|/)(?:captures?|screenshots?|media|images|docs)/[^/]+\.(?:png|jpe?g|webp|gif|mp4|webm)$"
+    r"|(?:^|/)(?:screenshot|ingame|in[-_]?game|gameplay|preview|demo)[^/]*\.(?:png|jpe?g|webp|gif|mp4|webm)$",
+    re.IGNORECASE,
+)
+# Crediting or linking previously DMCA-removed repos in README / CREDITS / THIRD-PARTY / NOTICE
+# (directly cited as the takedown trigger in xcl, kelvaroq, larpcity, flamingo, Copperframe DMCAs -> FAIL 100).
+_DMCA_CREDITED_REPO_RE = re.compile(
+    r"(?:github\.com/(?:ItsNotRexed/Leonida|Marvisak/VIctory|fxceless/victory-fork|larpcity/larp|skuza-oss/vodka)\b"
+    r"|\b(?:modified\s+version\s+of|based\s+on|fork(?:ed)?\s+from|continuation\s+of|built\s+on|derived\s+from|credits?[^.\n]{0,40})\s+"
+    r"(?:VIctory|victory-fork|ItsNotRexed/Leonida|Leonida|larpcity/larp|skuza-oss/vodka)\b"
+    r"|\b(?:Marvisak/VIctory|ItsNotRexed/Leonida|fxceless/victory-fork|larpcity/larp|skuza-oss/vodka)\b)",
+    re.IGNORECASE,
+)
+_DOC_CREDIT_FILE_RE = re.compile(
+    r"(?:^|/)(?:readme|credits?|third[-_]?party|notice|about|acknowledg)[^/]*\.(?:md|txt|rst)$"
+    r"|(?:^|/)(?:credits?|third[-_]?party|notice)$",
+    re.IGNORECASE,
+)
+# Hardcoded leaked-build version or single-title BYOF wording cited in Take-Two notices -> WARN.
+_SINGLE_BUILD_DMCA_RE = re.compile(
+    r"\b1\.0\.2\.1\b"
+    r"|\b(?:bring\s+your\s+own\s+(?:game\s+)?files|from\s+(?:your\s+own\s+copy|files\s+the\s+user\s+supplies)|speciali[sz]ed\s+on\s+one\s+build)\b",
     re.IGNORECASE,
 )
 
@@ -1042,71 +1086,114 @@ def scan_tree_and_files(
             )
         )
 
-    # 2. Tree-level DMCA / asset-policy & provenance check
-    # - Known console/game/SDK/executable extensions -> FAIL (+35 each).
-    # - Generic `.bin` files:
-    #   * Benign UI/HUD assets (`font.bin`, `atlas.bin`, etc.) -> ignored.
-    #   * `bcpack` decode tables -> WARN (+15, Microsoft).
-    #   * Restricted path fingerprints (`bootrom.bin`, `bios.bin`, `captures/*.bin`) -> FAIL (+35).
-    #   * Other opaque `.bin` data tables -> single grouped WARN (+15) so custom index/hash tables
-    #     don't stack to a false 100/100 DMCA FAIL.
+    # 2. Tree-level DMCA / asset-policy & provenance check (calibrated to Nov-Dec 2026 github/dmca notices)
+    # - Leaked game/console dump/key extensions & key/dump paths -> FAIL (+35).
+    # - Non-cited binary/shader/archive extensions & SDK/codename/BCPack paths -> WARN (+15).
+    # - Committed screenshot/capture media -> single grouped WARN (+15; cited in 3 Dec 2026 DMCAs).
     opaque_bins: list[str] = []
+    screenshot_media: list[str] = []
     for path in tree_paths:
         lower = path.lower()
-        for ext in _SUSPICIOUS_ASSET_EXTS:
-            if lower.endswith(ext):
+        matched_fail_ext = next((ext for ext in _DMCA_FAIL_ASSET_EXTS if lower.endswith(ext)), None)
+        if matched_fail_ext:
+            report.findings.append(
+                Finding(
+                    category="dmca",
+                    severity="FAIL",
+                    location=path,
+                    detail=f"Tracked proprietary game/console asset (`{matched_fail_ext}`).",
+                )
+            )
+            continue
+        matched_warn_ext = next((ext for ext in _DMCA_WARN_ASSET_EXTS if lower.endswith(ext)), None)
+        if matched_warn_ext:
+            report.findings.append(
+                Finding(
+                    category="dmca",
+                    severity="WARN",
+                    location=path,
+                    detail=f"Tracked prebuilt binary/shader/archive (`{matched_warn_ext}`; not cited in 2026 DMCA notices, WARN-only).",
+                )
+            )
+            continue
+
+        if _SCREENSHOT_MEDIA_RE.search(path):
+            screenshot_media.append(path)
+            continue
+
+        if lower.endswith(".bin"):
+            if _BENIGN_BIN_RE.search(path):
+                continue
+            if "bcpack" in lower:
+                report.findings.append(
+                    Finding(
+                        category="dmca",
+                        severity="WARN",
+                        location=path,
+                        detail="Tracked BCPack decode table (Microsoft; WARN-only).",
+                    )
+                )
+            elif _DMCA_FAIL_PATH_RE.search(path):
                 report.findings.append(
                     Finding(
                         category="dmca",
                         severity="FAIL",
                         location=path,
-                        detail=f"Tracked proprietary/binary/capture asset (`{ext}`).",
+                        detail="Path matches restricted key/bootrom/game-dump binary.",
                     )
                 )
-                break
-        else:
-            if lower.endswith(".bin"):
-                if _BENIGN_BIN_RE.search(path):
-                    continue
-                if "bcpack" in lower:
-                    report.findings.append(
-                        Finding(
-                            category="dmca",
-                            severity="WARN",
-                            location=path,
-                            detail="Tracked BCPack decode table (Microsoft; WARN-only).",
-                        )
+            elif _DMCA_WARN_PATH_RE.search(path):
+                report.findings.append(
+                    Finding(
+                        category="dmca",
+                        severity="WARN",
+                        location=path,
+                        detail="Path matches SDK/firmware/table binary (WARN-only).",
                     )
-                elif _SUSPICIOUS_PATH_RE.search(path):
-                    report.findings.append(
-                        Finding(
-                            category="dmca",
-                            severity="FAIL",
-                            location=path,
-                            detail="Path matches restricted SDK/key/capture/firmware binary.",
-                        )
-                    )
-                else:
-                    opaque_bins.append(path)
-                continue
+                )
+            else:
+                opaque_bins.append(path)
+            continue
 
-            # Skip clean-room HLE/loader source files (e.g. `acphal.rs`, `bcpack_tables.rs`)
-            # when matching path-keyword fingerprints; only flag non-source assets/headers/keys/dumps.
-            is_clean_source = lower.endswith((".rs", ".py", ".ts", ".js", ".go", ".zig", ".md"))
-            if (not is_clean_source) and _SUSPICIOUS_PATH_RE.search(path):
+        # Skip clean-room HLE/loader source files (e.g. `acphal.rs`, `bcpack_tables.rs`)
+        # when matching path-keyword fingerprints; only flag non-source assets/headers/keys/dumps.
+        is_clean_source = lower.endswith((".rs", ".py", ".ts", ".js", ".go", ".zig", ".md"))
+        if not is_clean_source:
+            if _DMCA_FAIL_PATH_RE.search(path):
+                report.findings.append(
+                    Finding(
+                        category="dmca",
+                        severity="FAIL",
+                        location=path,
+                        detail="Path matches restricted key/bootrom/game-dump fingerprint.",
+                    )
+                )
+            elif _DMCA_WARN_PATH_RE.search(path):
                 is_bcpack_path = "bcpack" in lower
                 report.findings.append(
                     Finding(
                         category="dmca",
-                        severity="WARN" if is_bcpack_path else "FAIL",
+                        severity="WARN",
                         location=path,
                         detail=(
                             "Tracked BCPack decode table (Microsoft; WARN-only)."
                             if is_bcpack_path
-                            else "Path matches restricted SDK/key/capture/codename fingerprint."
+                            else "Path matches SDK/codename/header fingerprint (not cited in 2026 DMCA notices; WARN-only)."
                         ),
                     )
                 )
+
+    if screenshot_media:
+        sample = ", ".join(screenshot_media[:2])
+        more = f" (+{len(screenshot_media) - 2} more)" if len(screenshot_media) > 2 else ""
+        report.findings.append(
+            Finding(
+                category="dmca",
+                severity="WARN",
+                location=screenshot_media[0],
+                detail=f"Committed screenshot/media asset(s) ({sample}{more}) — verify zero in-game captures (cited in Dec 2026 DMCA notices).",
+            )
+        )
 
     if opaque_bins:
         sample = ", ".join(opaque_bins[:2])
@@ -1120,14 +1207,39 @@ def scan_tree_and_files(
             )
         )
 
-    # 3. Content-level checks (copyleft deps, downscaling/FPS cheats, framegen defaults)
+    # 3. Content-level checks (DMCA credits/BYOF wording, copyleft deps, downscaling/FPS cheats, framegen defaults)
+    credited_dmca_flagged = False
+    single_build_flagged = False
     for path, text in file_contents.items():
         lower = path.lower()
         is_manifest = lower.endswith(("cargo.toml", "package.json", "pyproject.toml"))
+        is_doc_credit = bool(_DOC_CREDIT_FILE_RE.search(path))
         for lineno, line in enumerate(text.splitlines(), start=1):
             stripped = line.strip()
             if not stripped:
                 continue
+
+            if is_doc_credit and (not credited_dmca_flagged) and _DMCA_CREDITED_REPO_RE.search(stripped):
+                credited_dmca_flagged = True
+                report.findings.append(
+                    Finding(
+                        category="dmca",
+                        severity="FAIL",
+                        location=f"{path}:{lineno}",
+                        detail=f"Credits or links a previously DMCA-removed repository (cited as takedown grounds in Dec 2026 xcl/kelvaroq/larpcity notices): `{stripped[:90]}`",
+                        max_risk=True,
+                    )
+                )
+            elif is_doc_credit and (not single_build_flagged) and _SINGLE_BUILD_DMCA_RE.search(stripped):
+                single_build_flagged = True
+                report.findings.append(
+                    Finding(
+                        category="dmca",
+                        severity="WARN",
+                        location=f"{path}:{lineno}",
+                        detail=f"Single-build version or 'bring your own files' wording (cited as corroborating evidence in Nov-Dec 2026 DMCA notices): `{stripped[:90]}`",
+                    )
+                )
 
             if is_manifest and (not repo_is_copyleft) and _COPYLEFT_SPDX_RE.search(stripped):
                 report.findings.append(

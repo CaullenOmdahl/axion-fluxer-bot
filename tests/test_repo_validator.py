@@ -133,7 +133,7 @@ class RepoValidatorTests(unittest.TestCase):
         )
         self.assertEqual(gpl_report.category_status("license"), "PASS")
 
-        # Bundled proprietary DLL, game archive, and bcpack table -> DMCA FAIL (85/100: 35+35+15)
+        # Bundled host DLL (WARN +15), game archive (FAIL +35), and bcpack table (WARN +15) -> DMCA FAIL (65/100)
         blob_report = scan_tree_and_files(
             "example/blobs-emu",
             "main",
@@ -142,7 +142,29 @@ class RepoValidatorTests(unittest.TestCase):
             {},
         )
         self.assertEqual(blob_report.category_status("dmca"), "FAIL")
-        self.assertEqual(blob_report.dmca_risk_score, 85)
+        self.assertEqual(blob_report.dmca_risk_score, 65)
+
+        # Crediting a previously DMCA-removed repo in README -> DMCA FAIL 100 (Dec 2026 precedent)
+        credit_report = scan_tree_and_files(
+            "example/credit-fork",
+            "main",
+            "GPL-3.0",
+            ["README.md"],
+            {"README.md": "# My Runner\nA modified version of VIctory for Windows.\n"},
+        )
+        self.assertEqual(credit_report.category_status("dmca"), "FAIL")
+        self.assertEqual(credit_report.dmca_risk_score, 100)
+
+        # Committed screenshots + host DLL + SDK header -> WARN only (not FAIL)
+        warn_only = scan_tree_and_files(
+            "example/warn-only",
+            "main",
+            "MIT",
+            ["vendor/SDL3.dll", "docs/screenshot_menu.png", "include/d3d12_xs.h"],
+            {"README.md": "Bring your own files to run.\n"},
+        )
+        self.assertEqual(warn_only.category_status("dmca"), "WARN")
+        self.assertLess(warn_only.dmca_risk_score, 100)
 
         # Clean-room Rust HLE/loader source files (`acphal.rs`, `bcpack_tables.rs`) must NOT false-positive
         axion_like = scan_tree_and_files(
