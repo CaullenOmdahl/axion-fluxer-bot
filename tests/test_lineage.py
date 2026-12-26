@@ -164,6 +164,22 @@ class TestLineageAndComposition(unittest.TestCase):
         self.assertAlmostEqual(by_id["original"], 7.3, places=1)
         self.assertNotIn("victory", by_id)
 
+    def test_core_root_does_not_inherit_from_descendants(self) -> None:
+        item = {
+            "repo_key": "github.com/marvisak/victory",
+            "display_repo": "Marvisak/VIctory",
+            "novel_pct": 62.9,
+            "overlap_matches": [
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 121, "total_files": 162, "shared_pct": 37.1},
+            ],
+        }
+        lin = analyze_repo_lineage(item)
+        self.assertTrue(lin["is_core_root"])
+        self.assertEqual(lin["primary_family"], "victory")
+        self.assertEqual(lin["composition"], [
+            {"id": "original", "label": "Original code", "pct": 100.0, "role": "original", "color": "#22c55e"}
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

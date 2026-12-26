@@ -438,6 +438,19 @@ def _fallback_composition(
     return slices
 
 
+def is_descendant_of(candidate_id: str, ancestor_id: str) -> bool:
+    """Return True if `candidate_id` is a downstream descendant of `ancestor_id`."""
+    cur: str | None = candidate_id
+    seen: set[str] = set()
+    while cur and cur in NODE_BY_ID and cur not in seen:
+        seen.add(cur)
+        parent = NODE_BY_ID[cur]["parent"]
+        if parent == ancestor_id:
+            return True
+        cur = parent
+    return False
+
+
 def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
     """Compute vertical lineage placement, horizontal ports, and 100% composition for one build."""
     repo_slug = _norm_slug(str(item.get("display_repo") or item.get("repo_key") or ""))
@@ -450,11 +463,18 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
     if own_node_id is not None and NODE_BY_ID[own_node_id]["parent"] is None:
         fam_id = NODE_BY_ID[own_node_id]["family"]
         fam_label, fam_color = family_meta(fam_id)
-        composition = (
-            raw_breakdown
-            if raw_breakdown
-            else _fallback_composition(overlap_matches, novel_pct, fam_id)
-        )
+        # Never attribute a Core Root's code to its own downstream descendants (e.g. VIctory
+        # did not inherit from Vodka — Vodka inherited from VIctory).
+        non_desc_matches = [
+            m
+            for m in overlap_matches
+            if not (
+                (nid := anchor_to_node(str(m.get("anchor") or ""), str(m.get("repo") or ""))) is not None
+                and (nid == own_node_id or is_descendant_of(nid, own_node_id))
+            )
+        ]
+        eff_novel = 100.0 if not non_desc_matches else novel_pct
+        composition = _fallback_composition(non_desc_matches, eff_novel, None)
         horizontal = [
             {"id": s["id"], "label": s["label"], "pct": s["pct"], "color": s["color"]}
             for s in composition
@@ -471,7 +491,7 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
             "path": node_path(own_node_id),
             "horizontal_ports": horizontal,
             "composition": composition,
-            "exact_breakdown": bool(raw_breakdown),
+            "exact_breakdown": True,
         }
 
     # Map each overlap match to its family and backbone node.
