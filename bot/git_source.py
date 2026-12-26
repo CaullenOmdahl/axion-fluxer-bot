@@ -30,7 +30,8 @@ logger = logging.getLogger("axion.git_source")
 MAX_REPO_BYTES = 1024 * 1024 * 1024  # on disk, compressed
 FETCH_SECONDS = 180.0
 QUERY_SECONDS = 30.0
-FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+FULL_SHA_RE = re.compile(r"(?:[0-9a-f]{64}|[0-9a-f]{40})")
+_SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 _RELEASE_RE = re.compile(r"\b(?:v?\d+\.\d+(?:\.\d+)?|release)\b", re.IGNORECASE)
 _GIT = (
     "git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
@@ -159,7 +160,8 @@ class GitRepo:
         """Download one commit, tag or branch with all its files and return its commit id."""
         async with self._lock:
             if not (self._folder / "HEAD").exists():
-                await _git("init", "--quiet", "--bare", str(self._folder))
+                obj_fmt = "sha256" if _SHA256_RE.fullmatch(ref) else "sha1"
+                await _git("init", "--quiet", "--bare", f"--object-format={obj_fmt}", str(self._folder))
             await _git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", f"--depth={depth}", "--", self.url, ref,
                        folder=self._folder, seconds=FETCH_SECONDS)
             return (await _git("rev-parse", "FETCH_HEAD^{commit}", folder=self._folder)).decode().strip()
