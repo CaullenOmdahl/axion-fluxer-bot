@@ -163,6 +163,7 @@ def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
             "stored_at": int(stored_at),
             "cached_branch": branch or report.default_branch,
             "cached_head_sha": head_sha,
+            "resolved_source": report.resolved_source,
         }
     return out
 
@@ -243,6 +244,8 @@ def build_dashboard_payload(memory: Any, *, include_findings: bool = False) -> d
             item["reason_tags"] = cached["reason_tags"]
             item["overlap_matches"] = cached["overlap_matches"]
             item["family_breakdown"] = cached["family_breakdown"]
+            if cached.get("resolved_source"):
+                item["resolved_source"] = cached["resolved_source"]
             if include_findings:
                 item["findings"] = cached["findings"]
                 item["deep_summary"] = cached["deep_summary"]
@@ -1605,6 +1608,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         ["License", !d.license || d.license === "NONE" ? "None detected" : d.license, 1],
         ["Validated", d.last_validated_at ? `${fmtDate(d.last_validated_at)} UTC (${plural(d.validation_count || 0, "run")})` : "Never"],
         ["Files", has(d.files_scanned) ? `${d.files_scanned} scanned · ${d.source_files} source` : "Not recorded", 1],
+        ["Resolved source", d.resolved_source || "", 1],
         ["Name scan", d.name_scan_complete === false ? "Partial (some files unreadable)" : ""]
       ].filter((f) => f[1]);
       const move = (word, key, r) => `<li>${word} <code>${esc(key)}</code> (${esc(r.reason)}${r.created_at ? ", " + esc(fmtDate(r.created_at).slice(0, 10)) : ""})</li>`;

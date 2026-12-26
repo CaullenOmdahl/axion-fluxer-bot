@@ -31,7 +31,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import anchor_snapshot, default_settings, name_scan
+from . import anchor_snapshot, default_settings, name_scan, source_resolver
 from .deepseek import DeepSeekClient
 from .fluxer_client import split_message
 from .git_source import GitError, GitRepo, RepoFile, default_branch as remote_default_branch, find_commit, private_access, remote_refs
@@ -478,6 +478,10 @@ class ValidationReport:
     default_settings: list[default_settings.DefaultSetting] | None = None
     # True once reading them was attempted, so a report can say that it failed.
     settings_attempted: bool = False
+    # Non-empty when source code was resolved automatically from a linked mirror or release archive.
+    resolved_source: str = ""
+    # Fork parent / upstream repository spec reported by the host API (e.g. `owner/repo` or URL).
+    parent_spec: str = ""
 
     @property
     def overall_status(self) -> str:
@@ -624,6 +628,8 @@ def _validation_report_to_dict(report: ValidationReport) -> dict[str, Any]:
             else None
         ),
         "settings_attempted": report.settings_attempted,
+        "resolved_source": report.resolved_source,
+        "parent_spec": report.parent_spec,
     }
 
 
@@ -699,7 +705,37 @@ def _validation_report_from_dict(data: dict[str, Any]) -> ValidationReport:
         name_scan_complete=bool(data.get("name_scan_complete", True)),
         default_settings=settings_list,
         settings_attempted=bool(data.get("settings_attempted")),
+        resolved_source=str(data.get("resolved_source") or ""),
+        parent_spec=str(data.get("parent_spec") or ""),
     )
+
+
+def upstream_specs_from_report(report: ValidationReport) -> list[str]:
+    """Return deduplicated upstream repository specs identified during validation.
+
+    Includes the host-advertised fork parent (`parent_spec`) and every anchor/upstream slug
+    recorded in `overlap_matches` (e.g. `fxceless/victory-fork`, `brcly/TuxBox`), excluding
+    the validated repository itself.
+    """
+    seen: set[str] = set()
+    self_slug = (report.repo or "").strip().lower().rstrip("/")
+    out: list[str] = []
+
+    def _add(raw: str) -> None:
+        spec = (raw or "").strip().rstrip("/")
+        if not spec:
+            return
+        norm = spec.lower()
+        if norm == self_slug or norm in seen:
+            return
+        seen.add(norm)
+        out.append(spec)
+
+    _add(report.parent_spec)
+    for match in report.overlap_matches or ():
+        if len(match) >= 2:
+            _add(str(match[1]))
+    return out
 
 
 def _git_source(spec: str) -> tuple[str, str]:
@@ -1930,6 +1966,8 @@ def _eli5_summary(report: ValidationReport) -> str:
         else:
             bullets.append(f"• **Frame-Gen:** custom upscaling/frame-gen setting detected ({sample}).")
 
+    if report.resolved_source:
+        bullets.append(f"• **Resolved source:** audited via `{report.resolved_source}` (submitted repo had no source tree).")
     if report.fidelity_unverified:
         bullets.append(f"• **Fidelity not scored:** {report.fidelity_unverified[0].lower()}{report.fidelity_unverified[1:]}.")
 
@@ -2872,6 +2910,12 @@ class PublicRepoValidator:
                     details_known=False, deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
                     allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
                 )
+            if meta_resp.status_code == 451:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host,
+                    error="Repository unavailable due to a DMCA / legal takedown (HTTP 451).",
+                )
             if meta_resp.status_code >= 400:
                 return ValidationReport(
                     repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
@@ -2908,6 +2952,97 @@ class PublicRepoValidator:
                 deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
                 allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
             )
+
+    async def _resolve_fallback_source(
+        self,
+        *,
+        host: str,
+        repo: str,
+        copy: GitRepo,
+        files: list[RepoFile],
+        description: str,
+    ) -> tuple[Any, list[RepoFile], list[tuple[str, str, int]], str, bool] | None:
+        """Resolve real source code when a repo has 0 source files across all branches (1 hop max).
+
+        Order:
+        1. Named source archive attached to this repository's own public Releases.
+        2. Linked mirror/upstream repository from `README*` or description (checking its Releases
+           for a named source archive first, then its default git branch).
+
+        Returns `(source_obj, files, source_blobs, resolved_label, from_archive)` or `None`.
+        """
+        def _sources(items: list[RepoFile]) -> list[tuple[str, str, int]]:
+            return [(f.path, f.sha, f.size) for f in items if _is_source_file(f.path)]
+
+        async def _try_release_archive(target_host: str, target_slug: str, *, scheme: str = "https") -> tuple[Any, list[RepoFile], list[tuple[str, str, int]], str, bool] | None:
+            asset = await source_resolver.find_release_source_asset(target_host, target_slug, scheme=scheme)
+            if asset is None:
+                return None
+            arch: source_resolver.ArchiveSource | None = None
+            try:
+                arch = await source_resolver.download_release_archive(asset)
+                arch_files = await arch.files()
+                arch_sources = _sources(arch_files)
+                if arch_sources:
+                    logger.info("Resolved %s/%s via release archive %s (%d source files)", host, repo, asset.label, len(arch_sources))
+                    return arch, arch_files, arch_sources, f"release archive {asset.label}", True
+                arch.close()
+                return None
+            except GitError as exc:
+                logger.warning("Release archive fallback failed for %s: %s", asset.label, exc)
+                if arch is not None:
+                    arch.close()
+                return None
+
+        # Step 1: check this repository's own public Releases for a named source archive.
+        own_arch = await _try_release_archive(host, repo)
+        if own_arch is not None:
+            return own_arch
+
+        # Step 2: extract up to 3 mirror candidates from README files + project description.
+        readme_files = [
+            f for f in files
+            if "/" not in f.path and f.path.lower().startswith("readme")
+        ][:3]
+        readme_texts: list[str] = []
+        for rf in readme_files:
+            try:
+                readme_texts.append(await copy.text(rf.sha, _MAX_FILE_BYTES))
+            except GitError:
+                continue
+
+        candidates = source_resolver.extract_mirror_candidates(
+            host, repo, readme_texts, description, max_candidates=3,
+        )
+        for cand in candidates:
+            if not source_resolver.is_safe_public_host(cand.host):
+                continue
+            # Prefer a named source release archive on the mirror (handles repos where the git tree is stale/empty).
+            cand_arch = await _try_release_archive(cand.host, cand.slug, scheme=cand.scheme)
+            if cand_arch is not None:
+                return cand_arch
+            # Fall back to the mirror's git tree over HTTPS (matching git_source.py's HTTPS-only policy).
+            if cand.scheme != "https":
+                continue
+            mirror_copy: GitRepo | None = None
+            try:
+                mirror_branch = await remote_default_branch(cand.git_url)
+                mirror_head = await find_commit(cand.git_url, mirror_branch)
+                if not mirror_head:
+                    continue
+                mirror_copy = GitRepo(cand.git_url)
+                mirror_files = await mirror_copy.files(await mirror_copy.fetch(mirror_head))
+                mirror_sources = _sources(mirror_files)
+                if mirror_sources:
+                    label = f"mirror {cand.host}/{cand.slug}@{mirror_branch or 'HEAD'}"
+                    logger.info("Resolved %s/%s via %s (%d source files)", host, repo, label, len(mirror_sources))
+                    return mirror_copy, mirror_files, mirror_sources, label, False
+                mirror_copy.close()
+            except GitError as exc:
+                logger.debug("Mirror git fallback failed for %s: %s", cand.url, exc)
+                if mirror_copy is not None:
+                    mirror_copy.close()
+        return None
 
     async def _check_repository(
         self,
@@ -2987,6 +3122,20 @@ class PublicRepoValidator:
                     if stored is not None:
                         return stored
 
+            # Still no source code across all branches: check own Releases and README mirror links (1 hop max).
+            resolved_source = ""
+            resolved_from_archive = False
+            if not source_blobs and not branch_requested:
+                fallback = await self._resolve_fallback_source(
+                    host=host, repo=repo, copy=copy, files=files, description=description,
+                )
+                if fallback is not None:
+                    fb_copy, fb_files, fb_sources, resolved_source, resolved_from_archive = fallback
+                    copy.close()
+                    copy = fb_copy
+                    files = fb_files
+                    source_blobs = fb_sources
+
             if not details_known:
                 run.problems.add("repository details")
             tree_paths = [f.path for f in files]
@@ -3007,6 +3156,21 @@ class PublicRepoValidator:
                 )
             check = scan_mod_tree_and_files if is_mod else scan_tree_and_files
             report = check(display, branch, license_spdx, tree_paths, file_contents)
+            if resolved_source:
+                report.resolved_source = resolved_source
+                if resolved_from_archive:
+                    report.findings.append(
+                        Finding(
+                            category="dmca",
+                            severity="WARN",
+                            location="release-archive",
+                            detail=(
+                                f"Submitted git tree had no source code; audited release archive `{resolved_source}` "
+                                "(release archives cannot be verified against git commit history)."
+                            ),
+                            risk_points=0,
+                        )
+                    )
             if not is_mod:
                 anchors = await self._load_anchors(run, extra_anchors, parent_spec)
                 report.overlap_matches, report.novel_code_pct = await self._compute_line_verified_overlap(
@@ -3025,6 +3189,7 @@ class PublicRepoValidator:
         report.deep = deep
         report.dev_mode = dev_mode
         report.source_files = len(source_blobs)
+        report.parent_spec = parent_spec
         return await self._finish_run(
             run, report, scan, file_contents, deepseek,
             host=host, repo=repo, tree_paths=tree_paths, source_blobs=source_blobs,
@@ -3072,6 +3237,12 @@ class PublicRepoValidator:
                     branch_requested=bool(requested_branch), license_spdx="NONE", description="", parent_spec="",
                     details_known=False, deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
                     allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
+                )
+            if meta_resp.status_code == 451:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host,
+                    error="Repository unavailable due to a DMCA / legal takedown (HTTP 451).",
                 )
             if meta_resp.status_code >= 400:
                 return ValidationReport(
@@ -3139,6 +3310,12 @@ class PublicRepoValidator:
                     repo=rid, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
                     host=seed_host, url=explorer_url,
                     error=f"Radicle repository not found on `{seed_host}` (or not seeded publicly).",
+                )
+            if meta_resp.status_code == 451:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host,
+                    error="Repository unavailable due to a DMCA / legal takedown (HTTP 451).",
                 )
             if meta_resp.status_code >= 400:
                 return ValidationReport(

@@ -30,7 +30,7 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 from bot.access import TIER_LABEL, Tier, resolve_tier
 from bot.admin_tools import Action, AdminTools, names_private_repo, redact_private_repo
@@ -65,6 +65,7 @@ from bot.repo_validator import (
     is_help_command,
     parse_anchor_args,
     parse_validate_options,
+    upstream_specs_from_report,
 )
 from bot.rules import (
     ACTION_CHECK_AI,
@@ -132,8 +133,18 @@ class AxionBot:
         self._last_notice: dict[str, float] = {}
         self._help_usage: dict[str, deque[float]] = defaultdict(deque)
         self._answered_threads: set[str] = set()
+        # Silent background queue for upstream / reference repos that have not been validated yet.
+        self._upstream_queue: asyncio.Queue[str] = asyncio.Queue()
+        self._upstream_queued_keys: set[str] = set()
+        self._upstream_worker_task: asyncio.Task[None] | None = None
 
     async def close(self) -> None:
+        if self._upstream_worker_task is not None and not self._upstream_worker_task.done():
+            self._upstream_worker_task.cancel()
+            try:
+                await self._upstream_worker_task
+            except asyncio.CancelledError:
+                pass
         await self.tools.close()
         await self.repo.close()
         await self.fluxer.close()
@@ -1104,6 +1115,132 @@ class AxionBot:
             await self.fluxer.send_message(channel_id, "", embeds=[card], reply_to_message_id=reply_to_message_id)
         for part in below:
             await self.fluxer.send_message(channel_id, "", embeds=[part])
+        if not report.error:
+            self.enqueue_missing_upstreams(upstream_specs_from_report(report))
+
+    def enqueue_missing_upstreams(self, specs: Iterable[str]) -> list[str]:
+        """Queue any identified upstream/reference repositories that have not been run yet.
+
+        // INVARIANT (bounded-upstream-queue): deduplicates by canonical `repo_key` against both
+        // the persistent ledger and `_upstream_queued_keys`, so a repo already audited (or already
+        // marked `dmca_removed` / `unreachable` / `private`) is never re-queued in a loop.
+        """
+        queued: list[str] = []
+        for raw in specs:
+            spec = (raw or "").strip()
+            if not spec:
+                continue
+            ident = canonical_repo_identity(spec)
+            if ident is None:
+                continue
+            repo_key, _display, _host, _url = ident
+            norm_key = self.memory._norm_repo_key(repo_key)
+            if norm_key in self._upstream_queued_keys:
+                continue
+            if self.memory.get_ledger_entry(repo_key) is not None:
+                continue
+            self._upstream_queued_keys.add(norm_key)
+            self._upstream_queue.put_nowait(spec)
+            queued.append(spec)
+        if queued:
+            logger.info("Queued %d unvalidated upstream repo(s): %s", len(queued), ", ".join(queued))
+            self._ensure_upstream_worker()
+        return queued
+
+    def _ensure_upstream_worker(self) -> None:
+        """Start the single background worker draining `_upstream_queue` when an event loop is running."""
+        if self._upstream_worker_task is not None and not self._upstream_worker_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._upstream_worker_task = loop.create_task(self._upstream_queue_worker(), name="upstream-validation-queue")
+
+    async def _process_queued_upstream(self, spec: str) -> None:
+        """Validate one queued upstream repo silently and record DMCA/unreachable status if gone."""
+        from . import anchor_snapshot
+
+        extra_anchors = self.memory.list_anchors()
+        report = await self.validator.validate(
+            spec,
+            channel_id="",
+            deep=True,
+            deepseek=self.deepseek,
+            extra_anchors=extra_anchors,
+            allow_mod_scans=False,
+        )
+        if not report.error:
+            logger.info(
+                "Queued upstream validation done for %s: verdict=%s dmca=%d source=%d",
+                spec, report.overall_status, report.dmca_risk_score, report.source_files,
+            )
+            self.enqueue_missing_upstreams(upstream_specs_from_report(report))
+            return
+
+        ident = canonical_repo_identity(spec)
+        if ident is None:
+            return
+        repo_key, display_repo, norm_host, norm_url = ident
+        err_l = report.error.lower()
+        has_snapshot = anchor_snapshot.load(display_repo) is not None
+        snap_note = " (anchor snapshot archived for lineage comparison)" if has_snapshot else ""
+        if "451" in err_l or "dmca" in err_l or "legal takedown" in err_l:
+            self.memory.set_ledger_status(
+                repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
+                status="dmca_removed",
+                notes=f"Upstream repo removed via DMCA / HTTP 451{snap_note}.",
+            )
+            logger.info("Queued upstream %s marked dmca_removed%s", repo_key, snap_note)
+        elif "private" in err_l and "not found" not in err_l:
+            self.memory.set_ledger_status(
+                repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
+                status="private",
+                notes=f"Upstream repo is private{snap_note}.",
+            )
+        elif "not found" in err_l:
+            self.memory.set_ledger_status(
+                repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
+                status="unreachable",
+                notes=f"Upstream repo not found / unreachable{snap_note}.",
+            )
+
+    async def _upstream_queue_worker(self) -> None:
+        """Drain `_upstream_queue` sequentially in the background with gentle pacing."""
+        try:
+            while True:
+                spec = await self._upstream_queue.get()
+                try:
+                    await self._process_queued_upstream(spec)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Queued upstream validation failed for %s", spec)
+                finally:
+                    self._upstream_queue.task_done()
+                await asyncio.sleep(1.0)
+        except asyncio.CancelledError:
+            return
+
+    def queue_all_known_upstreams(self) -> list[str]:
+        """Collect all built-in `REFERENCE_REPOS`, custom anchors, and cached upstream links, and queue any not yet run."""
+        specs: list[str] = [slug for _label, slug in REFERENCE_REPOS]
+        specs.extend(slug for _label, slug in self.memory.list_anchors())
+        for _host, _repo, _branch, _sha, payload, _stored_at in self.memory.iter_validation_cache_rows():
+            try:
+                data = json.loads(payload)
+                rep = data.get("report") if isinstance(data, dict) else None
+                if not isinstance(rep, dict) or rep.get("error"):
+                    continue
+                parent = str(rep.get("parent_spec") or "").strip()
+                if parent:
+                    specs.append(parent)
+                for m in rep.get("overlap_matches") or []:
+                    if isinstance(m, list) and len(m) >= 2 and m[1]:
+                        specs.append(str(m[1]))
+            except Exception:
+                continue
+        return self.enqueue_missing_upstreams(specs)
 
     async def resume_pending_validations(self) -> None:
         """Resume any `!validate` placeholders interrupted by a container restart."""
@@ -1144,6 +1281,7 @@ class AxionBot:
         finally:
             self._seed_local_reports()
             await self.backfill_missing_anchors()
+            self.queue_all_known_upstreams()
 
     def _seed_local_reports(self) -> None:
         """Import any one-shot pre-audited local report JSONs from `bot/seed_reports/`.
