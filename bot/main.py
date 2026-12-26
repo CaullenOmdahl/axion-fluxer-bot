@@ -28,6 +28,7 @@ import re
 import signal
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
 
@@ -1141,7 +1142,67 @@ class AxionBot:
         except Exception:
             logger.exception("resume_pending_validations failed")
         finally:
+            self._seed_local_reports()
             await self.backfill_missing_anchors()
+
+    def _seed_local_reports(self) -> None:
+        """Import any one-shot pre-audited local report JSONs from `bot/seed_reports/`.
+
+        Used for archived/DMCA-removed repositories whose source can no longer be fetched online;
+        only the sanitized ValidationReport JSON is deployed via `railway up --no-gitignore`.
+        """
+        try:
+            seed_dir = Path(__file__).with_name("seed_reports")
+            if not seed_dir.is_dir():
+                return
+            for path in sorted(seed_dir.glob("*.json")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    ledger = data.get("ledger") or {}
+                    head_sha = str(data.get("head_sha") or "")
+                    claim_key = f"seed-report:{path.name}:{head_sha[:12]}"
+                    if not self.memory.claim_resumed_once(claim_key):
+                        continue
+                    self.memory.put_validation_cache(
+                        cache_key=str(data["cache_key"]),
+                        scope_key=str(data["scope_key"]),
+                        host=str(data["host"]),
+                        repo=str(data["repo"]),
+                        branch=str(data["branch"]),
+                        head_sha=head_sha,
+                        payload=str(data["payload"]),
+                        max_entries=256,
+                    )
+                    self.memory.record_ledger_validation(
+                        repo_key=str(ledger["repo_key"]),
+                        display_repo=str(ledger["display_repo"]),
+                        host=str(ledger["host"]),
+                        url=str(ledger["url"]),
+                        verdict=str(ledger["verdict"]),
+                        fidelity=ledger.get("fidelity"),
+                        dmca_risk=ledger.get("dmca_risk"),
+                        novel_pct=ledger.get("novel_pct"),
+                        license_spdx=str(ledger.get("license_spdx") or ""),
+                        branch=str(ledger.get("branch") or ""),
+                        head_sha=str(ledger.get("head_sha") or head_sha),
+                        validated_at=ledger.get("validated_at"),
+                    )
+                    status = str(ledger.get("status") or "").strip()
+                    notes = str(ledger.get("notes") or "").strip()
+                    if status and status != "active":
+                        self.memory.set_ledger_status(
+                            repo_key=str(ledger["repo_key"]),
+                            display_repo=str(ledger["display_repo"]),
+                            host=str(ledger["host"]),
+                            url=str(ledger["url"]),
+                            status=status,
+                            notes=notes,
+                        )
+                    logger.info("Seeded archived validation report %s (%s)", ledger.get("repo_key"), status or "active")
+                except Exception:
+                    logger.exception("Failed to seed report %s", path.name)
+        except Exception:
+            logger.exception("_seed_local_reports failed")
 
     async def backfill_missing_anchors(self) -> None:
         """Silently refresh cached ledger entries missing a newly restored anchor snapshot.

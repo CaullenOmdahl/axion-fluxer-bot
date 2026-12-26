@@ -10,3 +10,4 @@ bot/owner_notes.md
 venv/
 # Fingerprints of anchor repos that went offline: deployed with `railway up --no-gitignore`, never published.
 bot/anchor_snapshots/
+bot/seed_reports/
