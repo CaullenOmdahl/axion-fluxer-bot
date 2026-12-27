@@ -45,6 +45,8 @@ _SUBMIT_MAX_CONCURRENT = 2
 _SUBMIT_JOB_TTL_SECS = 900.0
 # Hard cap on queued + running web jobs to bound memory under load.
 _SUBMIT_MAX_PENDING_JOBS = 20
+# Per-repo cooldown for POST /api/refresh (12 hours).
+_REFRESH_COOLDOWN_SECS = 43200.0
 
 
 def _iso_utc(ts: int) -> str:
@@ -295,12 +297,16 @@ def build_dashboard_payload(
         item["mirrors"] = []
         items.append(item)
 
-    # Fold `mirror`-linked repos into their canonical target when the target is present in the ledger.
+    # Fold `mirror`-linked and `relocated` (e.g. GitHub org transfer / rename) repos into
+    # their canonical target when the target is present in the ledger.
     by_key = {item["repo_key"]: item for item in items}
     collapsed_keys: set[str] = set()
     for item in items:
         for edge in item.get("relocations_out") or []:
-            if "mirror" not in str(edge.get("reason") or "").lower():
+            reason_l = str(edge.get("reason") or "").lower()
+            is_mirror = "mirror" in reason_l
+            is_relocated = item.get("status") == "relocated" or "transfer" in reason_l or "rename" in reason_l
+            if not (is_mirror or is_relocated):
                 continue
             target_key = str(edge.get("to_repo_key") or "")
             target = by_key.get(target_key)
@@ -556,6 +562,7 @@ class SubmissionManager:
         rate_limit_secs: float = _SUBMIT_RATE_LIMIT_SECS,
         max_concurrent: int = _SUBMIT_MAX_CONCURRENT,
         job_ttl_secs: float = _SUBMIT_JOB_TTL_SECS,
+        refresh_cooldown_secs: float = _REFRESH_COOLDOWN_SECS,
     ) -> None:
         self.memory = memory
         self.validator = validator
@@ -563,6 +570,7 @@ class SubmissionManager:
         self.rate_limit_secs = rate_limit_secs
         self.max_concurrent = max_concurrent
         self.job_ttl_secs = job_ttl_secs
+        self.refresh_cooldown_secs = refresh_cooldown_secs
         self._sem: asyncio.Semaphore | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
         self._active_by_repo: dict[str, str] = {}
@@ -725,6 +733,43 @@ class SubmissionManager:
         job = self._jobs.get((job_id or "").strip())
         return self._public_job(job) if job is not None else None
 
+    def refresh(
+        self,
+        repo_raw: str,
+        client_ip: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[int, str, dict[str, Any], dict[str, str]]:
+        """Enqueue a re-validation for an existing ledger repo if its 12h cooldown has elapsed."""
+        ts = time.time() if now is None else now
+        raw = (repo_raw or "").strip()
+        if not raw or len(raw) > 512:
+            return (400, "Bad Request", {"error": "Missing or invalid repo_key."}, {})
+
+        entry = self.memory.get_ledger_entry(raw.lower())
+        if entry is None:
+            ident = canonical_repo_identity(raw)
+            if ident is not None:
+                entry = self.memory.get_ledger_entry(ident[0])
+        if entry is None:
+            return (404, "Not Found", {"error": "Repository not found in ledger."}, {})
+
+        if str(getattr(entry, "status", "") or "").lower() == "dmca_removed":
+            return (400, "Bad Request", {"error": "DMCA-removed repositories cannot be refreshed."}, {})
+
+        last_val = int(getattr(entry, "last_validated_at", 0) or 0)
+        if last_val > 0 and (ts - last_val) < self.refresh_cooldown_secs:
+            rem = max(1, int(self.refresh_cooldown_secs - (ts - last_val)))
+            return (
+                429,
+                "Too Many Requests",
+                {"error": "Refresh cooldown active", "retry_after_seconds": rem},
+                {"Retry-After": str(rem)},
+            )
+
+        repo_spec = str(getattr(entry, "url", "") or "").strip() or str(getattr(entry, "display_repo", "") or "").strip() or entry.repo_key
+        return self.submit(repo_spec, client_ip, now=ts)
+
 
 def handle_request(
     memory: Any,
@@ -750,7 +795,7 @@ def handle_request(
     query = parse_qs(parsed.query)
 
     if m == "POST":
-        if path != "/api/submit":
+        if path not in ("/api/submit", "/api/refresh"):
             return as_json(405, "Method Not Allowed", b'{"error":"Method not allowed"}', extra_headers={"Allow": "GET, HEAD"})
         if len(body) > _SUBMIT_MAX_BODY_BYTES:
             return as_json(413, "Payload Too Large", b'{"error":"Request body too large"}')
@@ -758,10 +803,18 @@ def handle_request(
             payload = json.loads(body.decode("utf-8")) if body else {}
         except Exception:
             return as_json(400, "Bad Request", b'{"error":"Invalid JSON body"}')
-        if not isinstance(payload, dict) or not isinstance(payload.get("repo"), str):
-            return as_json(400, "Bad Request", b'{"error":"Missing string field: repo"}')
+        if not isinstance(payload, dict):
+            return as_json(400, "Bad Request", b'{"error":"Expected JSON object"}')
         if submitter is None:
             return as_json(503, "Service Unavailable", b'{"error":"Web submissions are not enabled on this server"}')
+        if path == "/api/refresh":
+            target_repo = payload.get("repo_key") if isinstance(payload.get("repo_key"), str) else payload.get("repo")
+            if not isinstance(target_repo, str) or not target_repo.strip():
+                return as_json(400, "Bad Request", b'{"error":"Missing string field: repo_key"}')
+            status, reason, data, extra = submitter.refresh(target_repo, client_ip)
+            return as_json(status, reason, json.dumps(data, separators=(",", ":")).encode("utf-8"), extra_headers=extra or None)
+        if not isinstance(payload.get("repo"), str):
+            return as_json(400, "Bad Request", b'{"error":"Missing string field: repo"}')
         status, reason, data, extra = submitter.submit(payload["repo"], client_ip)
         return as_json(status, reason, json.dumps(data, separators=(",", ":")).encode("utf-8"), extra_headers=extra or None)
 
@@ -1405,6 +1458,12 @@ _INDEX_HTML = _compose(r"""<!doctype html>
           <option value="private">Private</option>
           <option value="unreachable">Unreachable</option>
         </select>
+        <select id="typeFilter" aria-label="Repository type">
+          <option value="ALL">All types</option>
+          <option value="emulator">Emulators</option>
+          <option value="mod">Mods / Plugins</option>
+          <option value="core_root">Core Roots</option>
+        </select>
         <select id="sortBy" aria-label="Sort builds">
           <option value="validated">Sort: last validated</option>
           <option value="fidelity">Sort: highest fidelity</option>
@@ -1528,6 +1587,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       };
       $("search").value = p.get("q") || "";
       pick("statusFilter", "state", "ALL");
+      pick("typeFilter", "type", "ALL");
       pick("sortBy", "sort", "validated");
       setVerdict(VERDICTS.includes(p.get("verdict")) ? p.get("verdict") : "ALL");
     }
@@ -1536,6 +1596,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       if ($("search").value.trim()) p.set("q", $("search").value.trim());
       if (activeVerdict !== "ALL") p.set("verdict", activeVerdict);
       if ($("statusFilter").value !== "ALL") p.set("state", $("statusFilter").value);
+      if ($("typeFilter").value !== "ALL") p.set("type", $("typeFilter").value);
       if ($("sortBy").value !== "validated") p.set("sort", $("sortBy").value);
       history.replaceState(null, "", location.pathname + (String(p) ? "?" + p : ""));
     }
@@ -1544,10 +1605,14 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     function render() {
       const q = $("search").value.trim().toLowerCase();
       const state = $("statusFilter").value;
+      const repoType = $("typeFilter").value;
       const sortBy = $("sortBy").value;
       const list = allEntries.filter((e) => {
         if (activeVerdict !== "ALL" && e.verdict !== activeVerdict) return false;
         if (state !== "ALL" && e.status !== state) return false;
+        if (repoType === "emulator" && e.is_mod === true) return false;
+        if (repoType === "mod" && e.is_mod !== true) return false;
+        if (repoType === "core_root" && !(e.lineage && e.lineage.is_core_root === true)) return false;
         return !q || [e.repo_key, e.display_repo, e.host, e.license, e.branch, e.head_sha, e.notes].join(" ").toLowerCase().includes(q);
       }).sort(SORTS[sortBy]);
 
@@ -1594,6 +1659,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
 
     $("search").addEventListener("input", debounce(update, 120));
     $("statusFilter").addEventListener("change", update);
+    $("typeFilter").addEventListener("change", update);
     $("sortBy").addEventListener("change", update);
     $("refreshBtn").addEventListener("click", loadBuilds);
     $("verdictPills").addEventListener("click", (ev) => {
@@ -1611,7 +1677,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     const openTab = (path) => window.open(path, "_blank", "noopener");
     $("rows").addEventListener("click", (ev) => {
       if (ev.target.id === "clearBtn") {
-        $("search").value = ""; $("statusFilter").value = "ALL"; setVerdict("ALL"); update(); $("search").focus();
+        $("search").value = ""; $("statusFilter").value = "ALL"; $("typeFilter").value = "ALL"; setVerdict("ALL"); update(); $("search").focus();
         return;
       }
       const tr = rowAt(ev);
@@ -2205,6 +2271,17 @@ _REPORT_HTML = _compose(r"""<!doctype html>
             </div>
           </div>
           <div class="hero-actions">
+            ${d.status !== "dmca_removed" ? (() => {
+              const lastVal = Number(d.last_validated_at || 0);
+              const rem = lastVal > 0 ? Math.max(0, 43200 - (Math.floor(Date.now() / 1000) - lastVal)) : 0;
+              if (rem > 0) {
+                const h = Math.floor(rem / 3600);
+                const m = Math.max(1, Math.ceil((rem % 3600) / 60));
+                const lbl = h > 0 ? `${h}h ${m}m` : `${m}m`;
+                return `<button class="btn" id="refreshBtn" type="button" disabled title="Per-repo 12h refresh cooldown active">Refresh in ${esc(lbl)}</button>`;
+              }
+              return '<button class="btn" id="refreshBtn" type="button">Request refresh</button>';
+            })() : ""}
             <button class="btn" id="copyBtn" type="button">Copy link</button>
             <a class="btn" href="${esc(jsonUrl)}">Full JSON</a>
             <span class="sr" id="copyStatus" role="status"></span>
@@ -2366,6 +2443,66 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       mountDonutHover(d);
       mountFindings(findings);
       $("copyBtn").addEventListener("click", copyLink);
+      const refreshBtn = $("refreshBtn");
+      if (refreshBtn && !refreshBtn.disabled) {
+        const fmtRem = (s) => {
+          const h = Math.floor(s / 3600);
+          const m = Math.max(1, Math.ceil((s % 3600) / 60));
+          return h > 0 ? `${h}h ${m}m` : `${m}m`;
+        };
+        const pollRefresh = async (jobId) => {
+          try {
+            const res = await fetch("/api/submit/status?id=" + encodeURIComponent(jobId), { cache: "no-store" });
+            const st = await res.json();
+            if (!res.ok) {
+              refreshBtn.textContent = "Refresh failed";
+              refreshBtn.disabled = false;
+              return;
+            }
+            if (st.status === "queued" || st.status === "running") {
+              refreshBtn.textContent = "Refreshing…";
+              setTimeout(() => pollRefresh(jobId), 2500);
+            } else if (st.status === "done") {
+              refreshBtn.textContent = "Reloading…";
+              location.reload();
+            } else {
+              refreshBtn.textContent = st.error ? "Refresh failed" : "Request refresh";
+              refreshBtn.title = st.error || "";
+              refreshBtn.disabled = false;
+            }
+          } catch {
+            refreshBtn.textContent = "Request refresh";
+            refreshBtn.disabled = false;
+          }
+        };
+        refreshBtn.addEventListener("click", async () => {
+          refreshBtn.disabled = true;
+          refreshBtn.textContent = "Refreshing…";
+          try {
+            const res = await fetch("/api/refresh", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ repo_key: d.repo_key }),
+            });
+            const data = await res.json();
+            if (res.status === 429 && data.retry_after_seconds) {
+              refreshBtn.textContent = "Refresh in " + fmtRem(Number(data.retry_after_seconds));
+              refreshBtn.title = "Per-repo 12h refresh cooldown active";
+              return;
+            }
+            if (!res.ok || !data.id) {
+              refreshBtn.textContent = "Request refresh";
+              refreshBtn.title = data.error || ("HTTP " + res.status);
+              refreshBtn.disabled = false;
+              return;
+            }
+            pollRefresh(data.id);
+          } catch {
+            refreshBtn.textContent = "Request refresh";
+            refreshBtn.disabled = false;
+          }
+        });
+      }
     } catch (err) {
       console.error(err);
       $("app").innerHTML = '<div role="alert"><h1>This report could not be displayed</h1><p>Reload the page, or go back to all validated builds.</p></div>';

@@ -690,6 +690,81 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
             put("c")
         self.assertEqual([r[0] for r in self.store._conn.execute("SELECT cache_key FROM validation_cache ORDER BY 1")], ["a", "c"])
 
+    async def test_github_org_transfer_marks_old_entry_relocated_and_links_edge(self) -> None:
+        from bot.web_dashboard import build_dashboard_payload
+
+        self.store.record_ledger_validation(
+            repo_key="github.com/oldowner/widget",
+            display_repo="OldOwner/Widget",
+            host="github.com",
+            url="https://github.com/OldOwner/Widget",
+            verdict="PASS",
+            fidelity=100,
+            dmca_risk=0,
+            novel_pct=95.0,
+            license_spdx="MIT",
+            branch="main",
+            head_sha="1111111111111111",
+        )
+        self.store.record_ledger_validation(
+            repo_key="github.com/neworg/widget",
+            display_repo="NewOrg/Widget",
+            host="github.com",
+            url="https://github.com/NewOrg/Widget",
+            verdict="PASS",
+            fidelity=100,
+            dmca_risk=0,
+            novel_pct=95.0,
+            license_spdx="MIT",
+            branch="main",
+            head_sha="2222222222222222",
+        )
+
+        seen_calls: list[tuple[str, dict | None, bool]] = []
+
+        class _FakeResp:
+            status_code = 200
+
+            def json(self) -> dict:
+                return {"full_name": "NewOrg/Widget"}
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs) -> None:
+                self.follow_redirects = bool(kwargs.get("follow_redirects", False))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args) -> None:
+                return None
+
+            async def get(self, url: str, headers: dict | None = None):
+                seen_calls.append((url, headers, self.follow_redirects))
+                return _FakeResp()
+
+        validator = PublicRepoValidator(cache_store=self.store, own_repos=["other/repo"], own_token="secret-token")
+        with mock.patch("bot.repo_validator.httpx.AsyncClient", _FakeClient):
+            await validator._detect_github_relocations(
+                host="github.com",
+                repo="NewOrg/Widget",
+                url="https://github.com/NewOrg/Widget",
+            )
+
+        self.assertEqual(seen_calls, [("https://api.github.com/repos/oldowner/widget", None, True)])
+        old_entry = self.store.get_ledger_entry("github.com/oldowner/widget")
+        self.assertIsNotNone(old_entry)
+        self.assertEqual(old_entry.status, "relocated")
+        rel_map = self.store.list_relocations_map()
+        edges = rel_map.get("github.com/oldowner/widget") or []
+        self.assertEqual(len(edges), 1)
+        self.assertEqual(edges[0].to_repo_key, "github.com/neworg/widget")
+        self.assertEqual(edges[0].reason, "GitHub org transfer / rename")
+
+        payload = build_dashboard_payload(self.store)
+        keys = [e["repo_key"] for e in payload["entries"]]
+        self.assertIn("github.com/neworg/widget", keys)
+        self.assertNotIn("github.com/oldowner/widget", keys)
+
 
 if __name__ == "__main__":
     unittest.main()

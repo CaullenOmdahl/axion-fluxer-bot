@@ -2384,7 +2384,103 @@ class PublicRepoValidator:
             if report.dev_mode and _needs_ai_remediation(report) and report.remediation == _deterministic_remediation(report):
                 unfinished.add("advice")
         self._store_run(run, report, source_blobs, settings_files, sorted(unfinished), host=host, repo=repo)
+        if not report.error and host.lower() == "github.com":
+            await self._detect_github_relocations(host=host, repo=report.repo or repo, url=report.url)
         return report
+
+    async def _detect_github_relocations(self, *, host: str, repo: str, url: str) -> None:
+        """Detect GitHub repo renames / org transfers against existing ledger entries.
+
+        When `github.com/<new_owner>/<name>` finishes validating cleanly, check for any
+        other non-`relocated` ledger entry matching `github.com/<old_owner>/<same_name>`
+        (case-insensitive `<name>`, different `<old_owner>`). Querying GitHub's REST API
+        for the old slug transparently follows 301 redirects; if `full_name` resolves to
+        `<new_owner>/<name>`, mark the old entry `relocated` and link `old_key -> new_key`
+        so the dashboard collapses the stale duplicate automatically.
+        """
+        if self._cache_store is None or host.lower() != "github.com":
+            return
+        if not (
+            hasattr(self._cache_store, "list_ledger_entries")
+            and hasattr(self._cache_store, "link_repo_relocation")
+        ):
+            return
+        clean_slug = (repo or "").strip().strip("/")
+        if "/" not in clean_slug:
+            return
+        new_owner, new_name = clean_slug.split("/", 1)
+        if not new_owner or not new_name or "/" in new_name:
+            return
+
+        from .repo_ledger import canonical_key_from_parts
+
+        new_key, new_display, new_host, new_url = canonical_key_from_parts(host, clean_slug, url)
+        try:
+            entries = self._cache_store.list_ledger_entries(limit=500)
+        except Exception as exc:
+            logger.debug("Relocation check could not list ledger entries: %s", exc)
+            return
+
+        candidates: list[tuple[Any, str]] = []
+        for entry in entries:
+            if getattr(entry, "status", "") == "relocated":
+                continue
+            entry_key = str(getattr(entry, "repo_key", "") or "").lower()
+            entry_host = str(getattr(entry, "host", "") or "").lower()
+            if entry_host != "github.com" or not entry_key.startswith("github.com/") or entry_key == new_key:
+                continue
+            old_slug = entry_key[len("github.com/"):]
+            if "/" not in old_slug:
+                continue
+            old_owner, old_name = old_slug.split("/", 1)
+            if not old_owner or not old_name or "/" in old_name:
+                continue
+            if old_name.lower() == new_name.lower() and old_owner.lower() != new_owner.lower():
+                candidates.append((entry, old_slug))
+
+        if not candidates:
+            return
+
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "axion-fluxer-bot-validator/1.0",
+        }
+        expected_full_name = f"{new_owner}/{new_name}".lower()
+        try:
+            # INVARIANT (github-redirect-follow): httpx defaults follow_redirects=False;
+            # enable it explicitly so GitHub's 301 for renamed/transferred repos resolves to 200.
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
+                for entry, old_slug in candidates:
+                    api_url = f"https://api.github.com/repos/{old_slug}"
+                    # Use own_token ONLY if the old slug is in `own_repos`.
+                    token = self._own_token if old_slug.lower() in self._own_repos else ""
+                    try:
+                        resp = await client.get(api_url)
+                        if token and resp.status_code in (403, 404, 429):
+                            resp = await client.get(api_url, headers={"Authorization": f"Bearer {token}"})
+                        if resp.status_code != 200:
+                            continue
+                        data = resp.json()
+                        resolved_name = str(data.get("full_name") or "").strip().lower()
+                        if resolved_name != expected_full_name:
+                            continue
+                        self._cache_store.link_repo_relocation(
+                            from_key=entry.repo_key,
+                            from_display=entry.display_repo,
+                            from_host=entry.host,
+                            from_url=entry.url,
+                            to_key=new_key,
+                            to_display=new_display,
+                            to_host=new_host,
+                            to_url=new_url,
+                            reason="GitHub org transfer / rename",
+                            added_by="validator",
+                        )
+                        logger.info("Detected GitHub org transfer / rename: %s -> %s", entry.repo_key, new_key)
+                    except Exception as exc:
+                        logger.debug("GitHub relocation probe failed for %s: %s", old_slug, exc)
+        except Exception as exc:
+            logger.debug("GitHub relocation detection failed for %s: %s", new_key, exc)
 
     def _load_saved(self, cache_key: str) -> _SavedRun | None:
         if self._cache_store is None:

@@ -96,6 +96,10 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn(b"/api/builds", html_resp)
         self.assertIn(b'href="/lineage"', html_resp)
         self.assertIn(b"Submit a Repository to Validate", html_resp)
+        self.assertIn(b'id="typeFilter"', html_resp)
+        self.assertIn(b'value="emulator"', html_resp)
+        self.assertIn(b'value="mod"', html_resp)
+        self.assertIn(b'value="core_root"', html_resp)
 
     def test_api_builds_and_detail(self) -> None:
         payload = build_dashboard_payload(self.memory)
@@ -328,6 +332,94 @@ class WebDashboardTests(unittest.TestCase):
         # Unsupported method DELETE -> 405
         r_405 = handle_request(self.memory, "DELETE", "/api/submit", submitter=submitter)
         self.assertTrue(r_405.startswith(b"HTTP/1.1 405 Method Not Allowed"))
+
+    def test_relocated_repo_collapses_into_target(self) -> None:
+        self._add("old-widget")
+        self._add("new-widget")
+        self.memory.link_repo_relocation(
+            from_key="github.com/example/old-widget",
+            from_display="example/old-widget",
+            from_host="github.com",
+            from_url="https://github.com/example/old-widget",
+            to_key="github.com/example/new-widget",
+            to_display="example/new-widget",
+            to_host="github.com",
+            to_url="https://github.com/example/new-widget",
+            reason="GitHub org transfer / rename",
+            added_by="validator",
+        )
+        collapsed = build_dashboard_payload(self.memory, collapse_mirrors=True)
+        keys = [e["repo_key"] for e in collapsed["entries"]]
+        self.assertIn("github.com/example/new-widget", keys)
+        self.assertNotIn("github.com/example/old-widget", keys)
+        # Direct report page for the relocated key still resolves.
+        detail_resp = handle_request(self.memory, "GET", "/report/github.com/example/old-widget")
+        self.assertTrue(detail_resp.startswith(b"HTTP/1.1 200 OK"))
+
+    def test_refresh_endpoint_cooldown_and_dmca_guard(self) -> None:
+        import time
+
+        class _FakeValidator:
+            async def validate(self, *args, **kwargs):
+                raise AssertionError("not awaited in synchronous refresh unit test")
+
+        submitter = SubmissionManager(self.memory, _FakeValidator(), rate_limit_secs=60.0)
+        now = int(time.time())
+
+        # Recently validated (< 12h ago) -> 429 with Retry-After and retry_after_seconds
+        self._add("fresh-repo", validated_at=now - 3600)
+        r_429 = handle_request(
+            self.memory,
+            "POST",
+            "/api/refresh",
+            body=b'{"repo_key":"github.com/example/fresh-repo"}',
+            client_ip="10.0.0.1",
+            submitter=submitter,
+        )
+        self.assertTrue(r_429.startswith(b"HTTP/1.1 429 Too Many Requests"))
+        self.assertIn(b"Retry-After:", r_429)
+        body_429 = json.loads(r_429.split(b"\r\n\r\n", 1)[1])
+        self.assertEqual(body_429["error"], "Refresh cooldown active")
+        self.assertGreater(body_429["retry_after_seconds"], 39000)
+
+        # Older than 12h (>= 43200s) -> 202 Accepted with job id
+        self._add("stale-repo", validated_at=now - 50000)
+        r_202 = handle_request(
+            self.memory,
+            "POST",
+            "/api/refresh",
+            body=b'{"repo_key":"github.com/example/stale-repo"}',
+            client_ip="10.0.0.2",
+            submitter=submitter,
+        )
+        self.assertTrue(r_202.startswith(b"HTTP/1.1 202 Accepted"))
+        body_202 = json.loads(r_202.split(b"\r\n\r\n", 1)[1])
+        self.assertEqual(body_202["status"], "queued")
+        self.assertTrue(body_202["id"])
+
+        # DMCA-removed repo -> 400 Bad Request
+        self._add("dmca-repo", validated_at=now - 50000)
+        self.memory.set_ledger_status(
+            repo_key="github.com/example/dmca-repo",
+            display_repo="example/dmca-repo",
+            host="github.com",
+            url="https://github.com/example/dmca-repo",
+            status="dmca_removed",
+            notes="Taken down",
+        )
+        r_400 = handle_request(
+            self.memory,
+            "POST",
+            "/api/refresh",
+            body=b'{"repo_key":"github.com/example/dmca-repo"}',
+            client_ip="10.0.0.3",
+            submitter=submitter,
+        )
+        self.assertTrue(r_400.startswith(b"HTTP/1.1 400 Bad Request"))
+
+        # Report page renders Request refresh button hook
+        page = handle_request(self.memory, "GET", "/report/github.com/example/stale-repo")
+        self.assertIn(b"Request refresh", page)
 
 
 if __name__ == "__main__":
