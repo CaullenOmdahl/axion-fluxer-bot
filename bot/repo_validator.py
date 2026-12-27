@@ -1152,6 +1152,10 @@ def scan_tree_and_files(
     opaque_bins: list[str] = []
     warn_binaries: list[tuple[str, str]] = []
     screenshot_media: list[str] = []
+    tree_lower_set = {p.lower() for p in tree_paths}
+    _SYNTHETIC_SHADER_EXTS = (".dxil", ".spv", ".cso", ".dxbc")
+    _SHADER_SRC_EXTS = (".hlsl", ".glsl", ".wgsl", ".metal", ".slang")
+    _SYNTHETIC_SHADER_DIR_PARTS = ("/tests/", "/test/", "/fixtures/", "/testdata/", "/benches/", "/benchmarks/")
     for path in tree_paths:
         lower = path.lower()
         matched_fail_ext = next((ext for ext in _DMCA_FAIL_ASSET_EXTS if lower.endswith(ext)), None)
@@ -1168,6 +1172,21 @@ def scan_tree_and_files(
             continue
         matched_warn_ext = next((ext for ext in _DMCA_WARN_ASSET_EXTS if lower.endswith(ext)), None)
         if matched_warn_ext:
+            # Exempt project-authored synthetic test/benchmark compiled shaders (e.g.
+            # `tests/fixtures/*.dxil`, `*_bench.dxil`, or binaries paired with matching
+            # shader source in the same tree) so clean repos don't get false-positive WARNs.
+            if matched_warn_ext in _SYNTHETIC_SHADER_EXTS:
+                stem = lower[: -len(matched_warn_ext)]
+                fname = lower.rsplit("/", 1)[-1]
+                fstem = fname[: -len(matched_warn_ext)]
+                has_src = any(f"{stem}{src_ext}" in tree_lower_set for src_ext in _SHADER_SRC_EXTS)
+                in_test_or_bench_dir = any(part in f"/{lower}" for part in _SYNTHETIC_SHADER_DIR_PARTS)
+                is_bench_or_test_name = (
+                    fstem.endswith(("_bench", "-bench", "_test", "-test"))
+                    or fstem.startswith(("bench_", "test_"))
+                )
+                if has_src or in_test_or_bench_dir or is_bench_or_test_name:
+                    continue
             warn_binaries.append((path, matched_warn_ext))
             continue
 
