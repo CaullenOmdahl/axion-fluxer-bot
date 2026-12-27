@@ -409,6 +409,7 @@ class TestLineageAndComposition(unittest.TestCase):
         v_lin = analyze_repo_lineage(vodka)
         self.assertEqual(v_lin["parent_node"], "vodka")
         self.assertFalse(v_lin["is_core_root"])
+        self.assertTrue(v_lin["is_backbone_self"])
         # Downstream descendant `kelvaroq_vodka` must be filtered out of Vodka's composition.
         v_ids = {s["id"] for s in v_lin["composition"]}
         self.assertNotIn("kelvaroq_vodka", v_ids)

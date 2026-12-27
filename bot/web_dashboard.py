@@ -2131,18 +2131,19 @@ _REPORT_HTML = _compose(r"""<!doctype html>
             <div class="dna-track" aria-hidden="true"><span class="dna-fill" style="width:${pct(s.pct)}%;background:${esc(s.color || "#64748b")}"></span></div>
           </li>`).join("");
         const famColor = lin.primary_family_color || "#3b82f6";
+        const isSelfNode = Boolean(lin.is_core_root || lin.is_backbone_self);
         const pathArr = lin.path || [];
         const pedSteps = pathArr.map((n, i) => {
-          const isCurRoot = Boolean(lin.is_core_root && i === pathArr.length - 1);
+          const isCurSelf = Boolean(isSelfNode && i === pathArr.length - 1);
           return `
-          <li class="ped-step${isCurRoot ? " cur" : ""}">
-            <span class="ped-dot"${isCurRoot ? "" : ` style="border-color:${esc(n.color || famColor)}"`}></span>
+          <li class="ped-step${isCurSelf ? " cur" : ""}">
+            <span class="ped-dot"${isCurSelf ? "" : ` style="border-color:${esc(n.color || famColor)}"`}></span>
             <span class="ped-name">${esc(n.label)}</span>
-            ${n.slug ? `<span class="ped-sub">${esc(n.slug)}</span>` : (i === 0 && n.id === "independent" ? '<span class="ped-sub">No upstream fork detected</span>' : "")}
+            ${n.slug ? `<span class="ped-sub">${esc(n.slug)}${isCurSelf ? " · current build" : ""}</span>` : (i === 0 && n.id === "independent" ? '<span class="ped-sub">No upstream fork detected</span>' : "")}
           </li>`;
         });
         const shortName = String(d.display_repo || d.repo_key || "");
-        if (!lin.is_core_root) {
+        if (!isSelfNode) {
           pedSteps.push(`
             <li class="ped-step cur">
               <span class="ped-dot"></span>
