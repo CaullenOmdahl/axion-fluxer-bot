@@ -1467,7 +1467,7 @@ async def _amain() -> None:
 
     web_server = None
     if os.environ.get("WEB_DASHBOARD_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
-        web_server = await start_web_dashboard(bot.memory)
+        web_server = await start_web_dashboard(bot.memory, validator=bot.validator, deepseek=bot.deepseek)
 
     resume_task = asyncio.create_task(bot.resume_pending_validations())
     gw_task = asyncio.create_task(bot.fluxer.run_gateway(bot.handle_event))

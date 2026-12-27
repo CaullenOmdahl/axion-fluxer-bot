@@ -53,6 +53,10 @@ class AnchorSnapshot:
     def paths(self) -> list[str]:
         return list(self._files)
 
+    def file_shas(self) -> list[tuple[str, str]]:
+        """Return `(path, blob_sha)` pairs so callers can filter paths before collecting SHAs."""
+        return [(path, entry[0]) for path, entry in self._files.items()]
+
     def line_counts(self, path: str) -> Counter[str]:
         joined = self._files.get(path, ["", ""])[1]
         return Counter(joined[i : i + 16] for i in range(0, len(joined), 16))

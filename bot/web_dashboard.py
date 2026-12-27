@@ -1,11 +1,13 @@
-"""Read-only HTTP dashboard & JSON API for Axion Fluxer Bot validated builds.
+"""HTTP dashboard, JSON API & public submission endpoint for Axion Fluxer Bot validated builds.
 
 Serves directly from the bot's existing asyncio event loop and SQLite `MemoryStore`
 (`/data/axion-memory.db`) with zero external dependencies beyond Python's stdlib.
 
-INVARIANT: Strictly read-only (`GET` / `HEAD`). Only exposes public `repo_ledger`,
-`repo_relocations`, and sanitized `validation_cache` report summaries — never
-conversation turns, memories, contributor links, or credentials.
+INVARIANT: Public read routes (`GET` / `HEAD`) only expose `repo_ledger`, `repo_relocations`,
+and sanitized `validation_cache` report summaries — never conversation turns, memories,
+contributor links, or credentials. `POST /api/submit` is rate-limited per IP, concurrency-capped,
+single-flight deduplicated, and delegates to `PublicRepoValidator` (which enforces the `own_repos`
+allowlist so `GITHUB_TOKEN` is never leaked to arbitrary repositories).
 """
 
 from __future__ import annotations
@@ -19,19 +21,30 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .lineage import analyze_repo_lineage, build_lineage_payload, compute_closest_relatives
-from .repo_ledger import canonical_key_from_parts
-from .repo_validator import _validation_report_from_dict
+from .repo_ledger import canonical_key_from_parts, canonical_repo_identity
+from .repo_validator import _validation_report_from_dict, parse_validate_args
 
 logger = logging.getLogger("axion.web_dashboard")
 
 # Maximum HTTP request header size accepted (16 KiB) to prevent abuse.
 _MAX_REQUEST_BYTES = 16384
+# Maximum JSON body accepted by POST /api/submit (4 KiB).
+_SUBMIT_MAX_BODY_BYTES = 4096
+# Per-IP cooldown between new validation submissions (seconds).
+_SUBMIT_RATE_LIMIT_SECS = 60.0
+# Maximum concurrent background validations triggered via the web UI.
+_SUBMIT_MAX_CONCURRENT = 2
+# Completed/errored submission jobs are evicted after 15 minutes.
+_SUBMIT_JOB_TTL_SECS = 900.0
+# Hard cap on queued + running web jobs to bound memory under load.
+_SUBMIT_MAX_PENDING_JOBS = 20
 
 
 def _iso_utc(ts: int) -> str:
@@ -71,13 +84,24 @@ def _summarize_reason_tags(findings: list[dict[str, Any]]) -> list[dict[str, str
     return tags[:4]
 
 
-def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
+def _load_latest_reports_by_key(
+    memory: Any,
+    *,
+    preferred_shas: dict[str, str] | None = None,
+    only_key: str | None = None,
+) -> dict[str, dict[str, Any]]:
     """Build a map of canonical `repo_key -> sanitized report details` from `validation_cache`.
 
-    `iter_validation_cache_rows()` returns rows newest-first (`ORDER BY stored_at DESC`),
-    so the first valid non-error report per canonical `repo_key` is the latest report.
+    `iter_validation_cache_rows()` returns rows newest-first (`ORDER BY stored_at DESC`).
+    When `preferred_shas` is provided, a cache row whose `head_sha` matches `e.last_head_sha`
+    is preferred over a newer or older row with a different SHA, falling back to the latest
+    `stored_at` row if no SHA matches.
     """
     out: dict[str, dict[str, Any]] = {}
+    sha_matched: set[str] = set()
+    pref = preferred_shas or {}
+    norm_only = memory._norm_repo_key(only_key) if only_key else None
+
     for host, repo, branch, head_sha, payload, stored_at in memory.iter_validation_cache_rows():
         try:
             data = json.loads(payload)
@@ -94,8 +118,16 @@ def _load_latest_reports_by_key(memory: Any) -> dict[str, dict[str, Any]]:
             host or report.host, report.repo or repo, report.url
         )
         norm_key = memory._norm_repo_key(repo_key)
-        if norm_key in out:
+        if norm_only is not None and norm_key != norm_only:
             continue
+        if norm_key in sha_matched:
+            continue
+        wanted_sha = pref.get(norm_key, "")
+        is_exact_sha = bool(wanted_sha and head_sha and head_sha == wanted_sha)
+        if norm_key in out and not is_exact_sha:
+            continue
+        if is_exact_sha:
+            sha_matched.add(norm_key)
 
         findings = [
             {
@@ -190,13 +222,10 @@ def build_dashboard_payload(
                 }
             )
 
-    cached_by_key = _load_latest_reports_by_key(memory)
+    preferred_shas = {e.repo_key: e.last_head_sha for e in entries if e.last_head_sha}
+    cached_by_key = _load_latest_reports_by_key(memory, preferred_shas=preferred_shas)
 
     items: list[dict[str, Any]] = []
-    verdict_counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "OTHER": 0}
-    status_counts: dict[str, int] = {}
-    fidelity_vals: list[int] = []
-    clean_room_count = 0
 
     from . import anchor_snapshot
     from .repo_validator import _is_source_file
@@ -205,16 +234,6 @@ def build_dashboard_payload(
         v = (e.last_verdict or "").upper()
         if not v and e.status == "dmca_removed":
             v = "FAIL"
-        if v in ("PASS", "WARN", "FAIL"):
-            verdict_counts[v] += 1
-        else:
-            verdict_counts["OTHER"] += 1
-
-        status_counts[e.status] = status_counts.get(e.status, 0) + 1
-        if e.last_fidelity is not None:
-            fidelity_vals.append(e.last_fidelity)
-        if e.last_dmca_risk == 0:
-            clean_room_count += 1
 
         cached = cached_by_key.get(e.repo_key)
         snap = anchor_snapshot.load(e.display_repo) if (not e.last_head_sha and e.status == "dmca_removed") else None
@@ -317,19 +336,21 @@ def build_dashboard_payload(
 
     if collapse_mirrors and collapsed_keys:
         items = [item for item in items if item["repo_key"] not in collapsed_keys]
-        verdict_counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "OTHER": 0}
-        status_counts = {}
-        fidelity_vals = []
-        clean_room_count = 0
-        for item in items:
-            v = str(item.get("verdict") or "").upper()
-            verdict_counts[v if v in ("PASS", "WARN", "FAIL") else "OTHER"] += 1
-            st = str(item.get("status") or "active")
-            status_counts[st] = status_counts.get(st, 0) + 1
-            if item.get("fidelity") is not None and not item.get("is_mod") and not item.get("fidelity_unverified"):
-                fidelity_vals.append(int(item["fidelity"]))
-            if item.get("dmca_risk") == 0 and item.get("status") == "active":
-                clean_room_count += 1
+
+    # Compute aggregate stats once with a unified filter regardless of whether mirrors collapsed.
+    verdict_counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "OTHER": 0}
+    status_counts: dict[str, int] = {}
+    fidelity_vals: list[int] = []
+    clean_room_count = 0
+    for item in items:
+        v = str(item.get("verdict") or "").upper()
+        verdict_counts[v if v in ("PASS", "WARN", "FAIL") else "OTHER"] += 1
+        st = str(item.get("status") or "active")
+        status_counts[st] = status_counts.get(st, 0) + 1
+        if item.get("fidelity") is not None and not item.get("is_mod") and not item.get("fidelity_unverified"):
+            fidelity_vals.append(int(item["fidelity"]))
+        if item.get("dmca_risk") == 0 and item.get("status") == "active":
+            clean_room_count += 1
 
     return {
         "generated_at": _iso_utc(int(time.time())),
@@ -353,9 +374,21 @@ def build_detail_payload(memory: Any, repo_key: str) -> dict[str, Any] | None:
     entry = memory.get_ledger_entry(norm_key)
     if entry is None:
         return None
-    full = build_dashboard_payload(memory, include_findings=True, collapse_mirrors=False)
+    # Avoid loading findings across all ledger entries; attach full findings only to the target.
+    full = build_dashboard_payload(memory, include_findings=False, collapse_mirrors=False)
     for item in full["entries"]:
         if item["repo_key"] == entry.repo_key:
+            pref = {entry.repo_key: entry.last_head_sha} if entry.last_head_sha else None
+            cached = _load_latest_reports_by_key(memory, preferred_shas=pref, only_key=entry.repo_key).get(entry.repo_key)
+            if cached:
+                item["findings"] = cached["findings"]
+                item["deep_summary"] = cached["deep_summary"]
+                item["default_settings"] = cached["default_settings"]
+                item["settings_attempted"] = cached["settings_attempted"]
+                item["security_capabilities"] = cached["security_capabilities"]
+                item["remediation"] = cached["remediation"]
+                item["name_scan_complete"] = cached["name_scan_complete"]
+                item["dev_mode"] = cached["dev_mode"]
             item["closest_relatives"] = compute_closest_relatives(item, full["entries"], limit=5)
             return item
     return None
@@ -507,15 +540,207 @@ def _render_report_page(repo_key: str, detail: dict[str, Any] | None) -> str:
     )
 
 
-def handle_request(memory: Any, method: str, target: str, *, if_none_match: str = "") -> bytes:
+class SubmissionManager:
+    """Rate-limited, single-flight background validation queue for `POST /api/submit`.
+
+    INVARIANT: Enforces per-IP cooldown (60s), max 2 concurrent validations via an asyncio
+    Semaphore, single-flight deduplication on normalized repo key, and 15-minute TTL cleanup.
+    """
+
+    def __init__(
+        self,
+        memory: Any,
+        validator: Any,
+        deepseek: Any = None,
+        *,
+        rate_limit_secs: float = _SUBMIT_RATE_LIMIT_SECS,
+        max_concurrent: int = _SUBMIT_MAX_CONCURRENT,
+        job_ttl_secs: float = _SUBMIT_JOB_TTL_SECS,
+    ) -> None:
+        self.memory = memory
+        self.validator = validator
+        self.deepseek = deepseek
+        self.rate_limit_secs = rate_limit_secs
+        self.max_concurrent = max_concurrent
+        self.job_ttl_secs = job_ttl_secs
+        self._sem: asyncio.Semaphore | None = None
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._active_by_repo: dict[str, str] = {}
+        self._ip_last_submit: dict[str, float] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    def _prune_old_jobs(self, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        expired = [
+            jid
+            for jid, job in self._jobs.items()
+            if job.get("status") in ("done", "error")
+            and (ts - float(job.get("_finished_mono") or ts)) >= self.job_ttl_secs
+        ]
+        for jid in expired:
+            self._jobs.pop(jid, None)
+
+    @staticmethod
+    def _public_job(job: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": job["id"],
+            "repo": job["repo"],
+            "status": job["status"],
+            "created_at": job["created_at"],
+        }
+        if job.get("repo_key"):
+            out["repo_key"] = job["repo_key"]
+        if job.get("report_url"):
+            out["report_url"] = job["report_url"]
+        if job.get("verdict"):
+            out["verdict"] = job["verdict"]
+        if job.get("error"):
+            out["error"] = job["error"]
+        return out
+
+    def submit(
+        self,
+        repo_raw: str,
+        client_ip: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[int, str, dict[str, Any], dict[str, str]]:
+        """Validate, deduplicate, rate-limit, and enqueue a repository validation job."""
+        ts = time.time() if now is None else now
+        self._prune_old_jobs(ts)
+
+        raw = (repo_raw or "").strip()
+        if not raw or len(raw) > 512:
+            return (400, "Bad Request", {"error": "Please enter a valid repository URL or owner/repo."}, {})
+
+        # Reuse `parse_validate_args` so web submissions accept the exact same hosts/specs as `!validate`.
+        parsed = parse_validate_args(f"!validate {raw}")
+        if parsed is None or not parsed[0]:
+            return (
+                400,
+                "Bad Request",
+                {"error": "Unsupported or invalid repository URL. Try owner/repo, github.com/..., codefloe.com/..., codeberg.org/..., or gitlab.com/..."},
+                {},
+            )
+        repo_spec = parsed[0]
+        ident = canonical_repo_identity(repo_spec)
+        norm_repo = ident[0] if ident else repo_spec.lower()
+
+        # Single-flight dedup: return the existing queued/running job without consuming rate limit.
+        existing_id = self._active_by_repo.get(norm_repo)
+        if existing_id and existing_id in self._jobs:
+            existing = self._jobs[existing_id]
+            if existing.get("status") in ("queued", "running"):
+                return (202, "Accepted", self._public_job(existing), {})
+
+        # Per-IP rate limit (1 new scan per 60s per IP).
+        ip_key = (client_ip or "unknown").strip() or "unknown"
+        prev_ts = self._ip_last_submit.get(ip_key)
+        if prev_ts is not None:
+            elapsed = ts - prev_ts
+            if elapsed < self.rate_limit_secs:
+                retry_after = max(1, int(self.rate_limit_secs - elapsed) + 1)
+                return (
+                    429,
+                    "Too Many Requests",
+                    {"error": f"Rate limit: please wait {retry_after}s before submitting another repository.", "retry_after": retry_after},
+                    {"Retry-After": str(retry_after)},
+                )
+
+        active_count = sum(1 for j in self._jobs.values() if j.get("status") in ("queued", "running"))
+        if active_count >= _SUBMIT_MAX_PENDING_JOBS:
+            return (
+                429,
+                "Too Many Requests",
+                {"error": "Validation queue is currently full. Please try again in a minute.", "retry_after": 30},
+                {"Retry-After": "30"},
+            )
+
+        self._ip_last_submit[ip_key] = ts
+        job_id = secrets.token_hex(8)
+        job: dict[str, Any] = {
+            "id": job_id,
+            "repo": repo_spec,
+            "norm_repo": norm_repo,
+            "status": "queued",
+            "created_at": int(ts),
+            "repo_key": "",
+            "report_url": "",
+            "verdict": "",
+            "error": "",
+            "_finished_mono": 0.0,
+        }
+        self._jobs[job_id] = job
+        self._active_by_repo[norm_repo] = job_id
+
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self._run_job(job_id, repo_spec, norm_repo, ip_key))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        except RuntimeError:
+            # Synchronous unit tests without a running event loop still get the queued job state.
+            pass
+
+        return (202, "Accepted", self._public_job(job), {})
+
+    async def _run_job(self, job_id: str, repo_spec: str, norm_repo: str, client_ip: str) -> None:
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(self.max_concurrent)
+        job = self._jobs.get(job_id)
+        if job is None:
+            return
+        try:
+            async with self._sem:
+                job["status"] = "running"
+                report = await self.validator.validate(
+                    repo_spec,
+                    channel_id=f"web:{client_ip}",
+                    deep=True,
+                    deepseek=self.deepseek,
+                    extra_anchors=self.memory.list_anchors(),
+                )
+                if getattr(report, "error", ""):
+                    job["status"] = "error"
+                    job["error"] = str(report.error)
+                else:
+                    repo_key, _disp, _host, _url = canonical_key_from_parts(
+                        getattr(report, "host", ""), getattr(report, "repo", "") or repo_spec, getattr(report, "url", "")
+                    )
+                    job["status"] = "done"
+                    job["repo_key"] = repo_key
+                    job["report_url"] = _report_path(repo_key)
+                    job["verdict"] = str(getattr(report, "verdict", "") or "")
+        except Exception as exc:
+            logger.exception("Web submission validation failed for %s", repo_spec)
+            job["status"] = "error"
+            job["error"] = f"Validation failed: {exc}"
+        finally:
+            job["_finished_mono"] = time.time()
+            if self._active_by_repo.get(norm_repo) == job_id:
+                self._active_by_repo.pop(norm_repo, None)
+
+    def get_status(self, job_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+        self._prune_old_jobs(now)
+        job = self._jobs.get((job_id or "").strip())
+        return self._public_job(job) if job is not None else None
+
+
+def handle_request(
+    memory: Any,
+    method: str,
+    target: str,
+    *,
+    if_none_match: str = "",
+    body: bytes = b"",
+    client_ip: str = "",
+    submitter: SubmissionManager | None = None,
+) -> bytes:
     """Pure synchronous router for unit testing and asyncio socket dispatch."""
     m = method.upper()
     send = functools.partial(_http_response, head=m == "HEAD", if_none_match=if_none_match)
     as_json = functools.partial(send, content_type="application/json; charset=utf-8")
     as_html = functools.partial(send, content_type="text/html; charset=utf-8")
-
-    if m not in ("GET", "HEAD"):
-        return as_json(405, "Method Not Allowed", b'{"error":"Method not allowed"}', extra_headers={"Allow": "GET, HEAD"})
 
     try:
         parsed = urlsplit(target)
@@ -524,8 +749,38 @@ def handle_request(memory: Any, method: str, target: str, *, if_none_match: str 
     path = parsed.path or "/"
     query = parse_qs(parsed.query)
 
+    if m == "POST":
+        if path != "/api/submit":
+            return as_json(405, "Method Not Allowed", b'{"error":"Method not allowed"}', extra_headers={"Allow": "GET, HEAD"})
+        if len(body) > _SUBMIT_MAX_BODY_BYTES:
+            return as_json(413, "Payload Too Large", b'{"error":"Request body too large"}')
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:
+            return as_json(400, "Bad Request", b'{"error":"Invalid JSON body"}')
+        if not isinstance(payload, dict) or not isinstance(payload.get("repo"), str):
+            return as_json(400, "Bad Request", b'{"error":"Missing string field: repo"}')
+        if submitter is None:
+            return as_json(503, "Service Unavailable", b'{"error":"Web submissions are not enabled on this server"}')
+        status, reason, data, extra = submitter.submit(payload["repo"], client_ip)
+        return as_json(status, reason, json.dumps(data, separators=(",", ":")).encode("utf-8"), extra_headers=extra or None)
+
+    if m not in ("GET", "HEAD"):
+        return as_json(405, "Method Not Allowed", b'{"error":"Method not allowed"}', extra_headers={"Allow": "GET, HEAD"})
+
     if path == "/healthz":
         return as_json(200, "OK", b'{"ok":true}')
+
+    if path == "/api/submit/status":
+        job_id = (query.get("id") or [""])[0].strip()
+        if not job_id:
+            return as_json(400, "Bad Request", b'{"error":"Missing id parameter"}')
+        if submitter is None:
+            return as_json(404, "Not Found", b'{"error":"Job not found"}')
+        status_obj = submitter.get_status(job_id)
+        if status_obj is None:
+            return as_json(404, "Not Found", b'{"error":"Job not found"}')
+        return as_json(200, "OK", json.dumps(status_obj, separators=(",", ":")).encode("utf-8"))
 
     if path == "/api/builds":
         payload = build_dashboard_payload(memory, include_findings=False)
@@ -598,9 +853,12 @@ async def start_web_dashboard(
     *,
     host: str = "0.0.0.0",
     port: int | None = None,
+    validator: Any = None,
+    deepseek: Any = None,
 ) -> asyncio.AbstractServer:
     """Start the non-blocking HTTP dashboard server on `host:port`."""
     resolved_port = port if port is not None else int(os.environ.get("PORT", "8080"))
+    submitter = SubmissionManager(memory, validator, deepseek) if validator is not None else None
 
     async def _client_cb(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -618,16 +876,49 @@ async def start_web_dashboard(
             if len(parts) < 2:
                 resp = _http_response(400, "Bad Request", b"Bad Request", content_type="text/plain; charset=utf-8")
             else:
-                try:
-                    resp = handle_request(
-                        memory, parts[0], parts[1], if_none_match=_request_header(raw, "if-none-match")
-                    )
-                except Exception:
-                    # Answer instead of dropping the connection, which a proxy reports as a 502.
-                    logger.exception("Web dashboard request failed")
+                body = b""
+                too_large = False
+                if parts[0].upper() == "POST":
+                    cl_raw = _request_header(raw, "content-length")
+                    try:
+                        cl = int(cl_raw) if cl_raw else 0
+                    except ValueError:
+                        cl = -1
+                    if cl < 0 or cl > _SUBMIT_MAX_BODY_BYTES:
+                        too_large = True
+                    elif cl > 0:
+                        try:
+                            body = await asyncio.wait_for(reader.readexactly(cl), timeout=5.0)
+                        except Exception:
+                            body = b""
+                if too_large:
                     resp = _http_response(
-                        500, "Internal Server Error", b"Internal Server Error", content_type="text/plain; charset=utf-8"
+                        413,
+                        "Payload Too Large",
+                        b'{"error":"Request body too large"}',
+                        content_type="application/json; charset=utf-8",
                     )
+                else:
+                    xff = _request_header(raw, "x-forwarded-for")
+                    peer = writer.get_extra_info("peername")
+                    peer_ip = str(peer[0]) if isinstance(peer, (tuple, list)) and peer else "127.0.0.1"
+                    client_ip = xff.split(",")[0].strip() if xff else peer_ip
+                    try:
+                        resp = handle_request(
+                            memory,
+                            parts[0],
+                            parts[1],
+                            if_none_match=_request_header(raw, "if-none-match"),
+                            body=body,
+                            client_ip=client_ip,
+                            submitter=submitter,
+                        )
+                    except Exception:
+                        # Answer instead of dropping the connection, which a proxy reports as a 502.
+                        logger.exception("Web dashboard request failed")
+                        resp = _http_response(
+                            500, "Internal Server Error", b"Internal Server Error", content_type="text/plain; charset=utf-8"
+                        )
             writer.write(resp)
             await writer.drain()
         except Exception:
@@ -898,6 +1189,27 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     .r-tag.t-FAIL { border-color: color-mix(in srgb, var(--fail) 45%, var(--rule)); color: var(--fail); }
     .r-tag.t-WARN { border-color: color-mix(in srgb, var(--warn) 45%, var(--rule)); color: var(--warn); }
 
+    /* Submission box */
+    .submit-box {
+      margin-top: 20px; background: var(--panel); border: 1px solid var(--rule);
+      border-top: 2px solid var(--signal); border-radius: 4px; padding: 14px 16px;
+    }
+    .submit-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 14px; margin-bottom: 10px; }
+    .submit-head h2 {
+      font-family: var(--display); font-size: 1.05rem; font-weight: 800; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--ink);
+    }
+    .submit-hint { font-size: 0.8rem; color: var(--muted); }
+    .submit-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .submit-row input { flex: 1 1 320px; height: 44px; background: var(--ground); border: 1px solid var(--rule-strong); border-radius: 4px; padding: 0 12px; font-family: var(--mono); font-size: 0.85rem; }
+    .submit-row input::placeholder { color: var(--muted); opacity: 1; font-family: var(--sans); }
+    .submit-row input:hover { border-color: var(--signal); }
+    .submit-btn { border-color: var(--signal); color: var(--ink); padding: 0 18px; }
+    .submit-btn:hover { background: color-mix(in srgb, var(--signal) 15%, var(--control)); }
+    .submit-status { margin-top: 8px; font-size: 0.82rem; color: var(--muted); min-height: 1.2em; }
+    .submit-status.ok { color: var(--pass); }
+    .submit-status.bad { color: var(--fail); }
+
     /* Readout band */
     .band { margin-top: 28px; background: var(--panel); border-top: 2px solid var(--rule-strong); border-bottom: 1px solid var(--rule); }
     .stats { display: grid; grid-template-columns: 1.3fr repeat(6, 1fr); }
@@ -1029,7 +1341,10 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       <div class="actions">
         <span id="updatedAt" role="status">Loading…</span>
         <button class="btn" id="refreshBtn" type="button">Refresh</button>
-        <nav aria-label="Data"><a class="btn" href="/api/builds">JSON API</a></nav>
+        <nav class="actions" aria-label="Navigation">
+          <a class="btn" href="/lineage">Genealogy</a>
+          <a class="btn" href="/api/builds">JSON API</a>
+        </nav>
       </div>
     </header>
 
@@ -1056,6 +1371,18 @@ _INDEX_HTML = _compose(r"""<!doctype html>
           </div>
         </div>
       </details>
+
+      <section class="submit-box" aria-label="Submit a repository to validate">
+        <div class="submit-head">
+          <h2>Submit a Repository to Validate</h2>
+          <span class="submit-hint">Public GitHub, Codefloe, Codeberg, GitLab, Forgejo, or Radicle repos</span>
+        </div>
+        <div class="submit-row">
+          <input id="submitRepo" type="text" aria-label="Repository URL or owner/repo" placeholder="https://github.com/owner/repo, codefloe.com/owner/repo, codeberg.org/..." autocomplete="off" spellcheck="false" />
+          <button class="btn submit-btn" id="submitBtn" type="button">Validate</button>
+        </div>
+        <p id="submitStatus" class="submit-status" role="status" aria-live="polite"></p>
+      </section>
 
       <section class="band" aria-label="Overview">
         <dl class="stats" id="stats"></dl>
@@ -1304,6 +1631,79 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     if (location.hash.startsWith("#build=")) {
       try { location.replace(reportPath(decodeURIComponent(location.hash.slice(7)))); } catch { /* Malformed escape: show the ledger. */ }
     }
+
+    // Public repository submission box (POST /api/submit + GET /api/submit/status)
+    let submitPollTimer = null;
+    function setSubmitStatus(html, cls = "") {
+      const el = $("submitStatus");
+      el.className = "submit-status" + (cls ? " " + cls : "");
+      el.innerHTML = html;
+    }
+    async function pollSubmitJob(jobId) {
+      try {
+        const res = await fetch("/api/submit/status?id=" + encodeURIComponent(jobId), { cache: "no-store" });
+        const data = await res.json();
+        if (!res.ok) {
+          setSubmitStatus(esc(data.error || ("Status check failed (HTTP " + res.status + ")")), "bad");
+          $("submitBtn").disabled = false;
+          return;
+        }
+        if (data.status === "queued") {
+          setSubmitStatus(`Queued <code>${esc(data.repo)}</code> — waiting for a validation slot…`);
+          submitPollTimer = setTimeout(() => pollSubmitJob(jobId), 2500);
+        } else if (data.status === "running") {
+          setSubmitStatus(`Auditing <code>${esc(data.repo)}</code> (deep scan &amp; line-verified overlap)…`);
+          submitPollTimer = setTimeout(() => pollSubmitJob(jobId), 2500);
+        } else if (data.status === "done") {
+          $("submitBtn").disabled = false;
+          const url = data.report_url || reportPath(data.repo_key || "");
+          setSubmitStatus(`Validation complete (${esc(data.verdict || "DONE")}): <a href="${esc(url)}">Open full report →</a>`, "ok");
+          loadBuilds();
+        } else {
+          $("submitBtn").disabled = false;
+          setSubmitStatus(esc(data.error || "Validation failed."), "bad");
+        }
+      } catch (err) {
+        $("submitBtn").disabled = false;
+        setSubmitStatus("Could not check validation status (" + esc(err.message) + ").", "bad");
+      }
+    }
+    async function submitRepo() {
+      const input = $("submitRepo");
+      const btn = $("submitBtn");
+      const repo = (input.value || "").trim();
+      if (!repo) {
+        setSubmitStatus("Enter a repository URL or owner/repo first.", "bad");
+        input.focus();
+        return;
+      }
+      if (submitPollTimer) { clearTimeout(submitPollTimer); submitPollTimer = null; }
+      btn.disabled = true;
+      setSubmitStatus(`Submitting <code>${esc(repo)}</code>…`);
+      try {
+        const res = await fetch("/api/submit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ repo })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          btn.disabled = false;
+          setSubmitStatus(esc(data.error || ("Submission failed (HTTP " + res.status + ")")), "bad");
+          return;
+        }
+        setSubmitStatus(`Queued <code>${esc(data.repo)}</code> — starting audit…`);
+        pollSubmitJob(data.id);
+      } catch (err) {
+        btn.disabled = false;
+        setSubmitStatus("Submission failed (" + esc(err.message) + ").", "bad");
+      }
+    }
+    $("submitBtn").addEventListener("click", submitRepo);
+    $("submitRepo").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); submitRepo(); }
+    });
+
     readFilters();
     loadBuilds();
   </script>
@@ -1519,7 +1919,10 @@ _REPORT_HTML = _compose(r"""<!doctype html>
   <div class="wrap">
     <header>
       <nav class="topbar" aria-label="Site">
-        <a class="btn" href="/">← All Validated Builds</a>
+        <div class="hero-actions">
+          <a class="btn" href="/">← All Validated Builds</a>
+          <a class="btn" href="/lineage">Genealogy</a>
+        </div>
         <a class="brand-mini" href="/" aria-label="AXION Validator home">
           <!--MARK_SVG-->
           <span class="word">A<span class="ax-x">X</span>ION</span>
@@ -1707,7 +2110,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         const arcs = slices.map((s, idx) => {
           const frac = Math.max(0, Math.min(100, Number(s.pct) || 0)) / 100;
           const len = frac * C;
-          const seg = `<circle class="donut-seg" data-idx="${idx}" tabindex="0" role="button" aria-label="${esc(s.label)} ${esc(s.pct)}%" cx="72" cy="72" r="${R}" fill="none" stroke="${esc(s.color || "#64748b")}" stroke-width="18" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"></circle>`;
+          const seg = `<circle class="donut-seg" data-idx="${idx}" aria-label="${esc(s.label)} ${esc(s.pct)}%" cx="72" cy="72" r="${R}" fill="none" stroke="${esc(s.color || "#64748b")}" stroke-width="18" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"></circle>`;
           offset += len;
           return seg;
         }).join("");
@@ -1728,17 +2131,21 @@ _REPORT_HTML = _compose(r"""<!doctype html>
             <div class="dna-track" aria-hidden="true"><span class="dna-fill" style="width:${pct(s.pct)}%;background:${esc(s.color || "#64748b")}"></span></div>
           </li>`).join("");
         const famColor = lin.primary_family_color || "#3b82f6";
-        const pedSteps = (lin.path || []).map((n, i) => `
-          <li class="ped-step">
-            <span class="ped-dot" style="border-color:${esc(n.color || famColor)}"></span>
+        const pathArr = lin.path || [];
+        const pedSteps = pathArr.map((n, i) => {
+          const isCurRoot = Boolean(lin.is_core_root && i === pathArr.length - 1);
+          return `
+          <li class="ped-step${isCurRoot ? " cur" : ""}">
+            <span class="ped-dot"${isCurRoot ? "" : ` style="border-color:${esc(n.color || famColor)}"`}></span>
             <span class="ped-name">${esc(n.label)}</span>
-            ${n.slug ? `<span class="ped-sub">${esc(n.slug)}</span>` : (i === 0 ? '<span class="ped-sub">No upstream fork detected</span>' : "")}
-          </li>`);
+            ${n.slug ? `<span class="ped-sub">${esc(n.slug)}</span>` : (i === 0 && n.id === "independent" ? '<span class="ped-sub">No upstream fork detected</span>' : "")}
+          </li>`;
+        });
         const shortName = String(d.display_repo || d.repo_key || "");
         if (!lin.is_core_root) {
           pedSteps.push(`
             <li class="ped-step cur">
-              <span class="ped-dot" style="background:#22c55e;border-color:#22c55e"></span>
+              <span class="ped-dot"></span>
               <span class="ped-name">${esc(shortName)}</span>
               <span class="ped-sub">${has(lin.parent_pct) ? `${esc(lin.parent_pct)}% match · current build` : "current build"}</span>
             </li>`);
@@ -1925,12 +2332,12 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         valEl.textContent = `${Number(s.pct).toFixed(1).replace(/\.0$/, "")}%`;
         subEl.textContent = s.role === "original" ? "original" : s.label;
         if (s.role === "original") {
-          tipEl.innerHTML = `<strong>Original code (${esc(s.pct)}%)</strong>Unique to this build` + (has(d.source_files) ? ` · ${esc(d.source_files)} source files` : "");
+          tipEl.innerHTML = `<strong>Original code (${esc(s.pct)}%)</strong>` + (has(d.source_files) ? `Across ${esc(d.source_files)} audited source files` : "Unique to this build");
         } else {
           const files = has(s.shared_files) && has(s.total_files) ? `${esc(s.shared_files)}/${esc(s.total_files)} files` : "";
           const raw = has(s.raw_pct) ? `${esc(s.raw_pct)}% total overlap` : "";
           const detail = [s.repo ? esc(s.repo) : "", files, raw].filter(Boolean).join(" · ");
-          tipEl.innerHTML = `<strong>${esc(s.label)} (${esc(s.pct)}%)</strong>${detail || "Inherited layer"}`;
+          tipEl.innerHTML = `<strong>${esc(s.label)} (${esc(s.pct)}%)</strong>${detail || (s.role === "horizontal" ? "Cross-family port" : "Inherited layer")}`;
         }
       };
       const reset = () => {
@@ -2170,7 +2577,7 @@ _LINEAGE_HTML = _compose(r"""<!doctype html>
 
     function renderChrome() {
       const s = payload.stats || {};
-      const activeFams = (payload.families || []).filter((f) => f.id !== "independent" && f.total_builds > 0).length;
+      const activeFams = (payload.families || []).filter((f) => f.id !== "independent" && f.id !== "partial" && f.total_builds > 0).length;
       $("kpis").innerHTML = [
         ["Builds mapped", s.total_builds || 0],
         ["Independent / Clean-Room", s.independent || 0],

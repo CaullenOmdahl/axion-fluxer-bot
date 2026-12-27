@@ -318,38 +318,53 @@ class TestLineageAndComposition(unittest.TestCase):
             {"id": "original", "label": "Original code", "pct": 100.0, "role": "original", "color": "#22c55e"}
         ])
 
-    def test_closest_relatives_ranks_siblings_and_root_descendants(self) -> None:
-        victory = {
-            "repo_key": "github.com/marvisak/victory",
-            "display_repo": "Marvisak/VIctory",
-            "verdict": "FAIL",
-            "status": "dmca_removed",
-            "novel_pct": 62.9,
-            "overlap_matches": [{"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 121, "total_files": 162, "shared_pct": 37.1}],
-        }
-        nacho1 = {
-            "repo_key": "github.com/halfbak3dnacho/nacho-cheese",
-            "display_repo": "halfbak3dnacho/nacho-cheese",
-            "verdict": "PASS",
-            "status": "active",
-            "novel_pct": 7.3,
+    def test_v3_breakdown_drops_sub_5_pct_boilerplate_noise_for_clean_room(self) -> None:
+        """Clean-room builds with <5% coincidental boilerplate overlap must stay 100% original."""
+        src_blobs = [("src/a.rs", "s1", 9940), ("src/boiler.rs", "s2", 60)]
+        best_shared = {"src/boiler.rs": 1.0}
+        per_file_node = {"src/boiler.rs": {"victory": 1.0}}
+        slices = build_exclusive_family_breakdown(src_blobs, best_shared, per_file_node)
+        self.assertEqual(len(slices), 1)
+        self.assertEqual(slices[0]["id"], "original")
+        self.assertEqual(slices[0]["pct"], 100.0)
+        self.assertEqual(slices[0]["v"], 3)
+
+    def test_tooltip_isolation_does_not_leak_descendant_match_into_victory(self) -> None:
+        """match_by_node['victory'] must stay isolated from Vodka/Larp matches in match_by_family."""
+        item = {
+            "repo_key": "github.com/example/vodka-only",
+            "display_repo": "example/vodka-only",
+            "novel_pct": 20.0,
             "overlap_matches": [
-                {"anchor": "kelvaroq", "repo": "fablinoo/kelvaroq", "shared_files": 273, "total_files": 501, "shared_pct": 84.4},
-                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 405, "total_files": 501, "shared_pct": 74.9},
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 80, "total_files": 100, "shared_pct": 80.0},
+            ],
+            "family_breakdown": [
+                {"id": "victory", "label": "VIctory", "pct": 10.0, "role": "primary", "color": "#2563eb", "v": 3},
+                {"id": "vodka", "label": "Vodka", "pct": 70.0, "role": "primary", "color": "#0ea5e9", "v": 3},
+                {"id": "original", "label": "Original code", "pct": 20.0, "role": "original", "color": "#22c55e", "v": 3},
             ],
         }
-        nacho2 = {
-            "repo_key": "github.com/halfbak3dnacho/nacho-test-build",
-            "display_repo": "halfbak3dnacho/nacho-test-build",
-            "verdict": "PASS",
+        lin = analyze_repo_lineage(item)
+        by_id = {s["id"]: s for s in lin["composition"]}
+        # Cached victory slice refreshes color to unified #3b82f6 and does NOT inherit Vodka's repo/counts.
+        self.assertEqual(by_id["victory"]["color"], "#3b82f6")
+        self.assertNotIn("repo", by_id["victory"])
+        self.assertEqual(by_id["vodka"]["repo"], "skuza-oss/vodka")
+        self.assertEqual(by_id["vodka"]["shared_files"], 80)
+
+    def test_partial_overlap_10_to_14_9_gets_dedicated_lineage_section(self) -> None:
+        """10%–14.9% overlap classifies as primary_family='partial' and separates from Clean-Room."""
+        partial_item = {
+            "repo_key": "github.com/example/partial-repo",
+            "display_repo": "example/partial-repo",
+            "verdict": "WARN",
             "status": "active",
-            "novel_pct": 9.1,
+            "novel_pct": 87.5,
             "overlap_matches": [
-                {"anchor": "kelvaroq", "repo": "fablinoo/kelvaroq", "shared_files": 270, "total_files": 510, "shared_pct": 84.3},
-                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 400, "total_files": 510, "shared_pct": 74.4},
+                {"anchor": "Larp", "repo": "larp-more-better/larp-more-better", "shared_files": 25, "total_files": 200, "shared_pct": 12.5},
             ],
         }
-        axion = {
+        clean_item = {
             "repo_key": "github.com/axionruntime/axion",
             "display_repo": "AxionRuntime/Axion",
             "verdict": "PASS",
@@ -357,17 +372,54 @@ class TestLineageAndComposition(unittest.TestCase):
             "novel_pct": 100.0,
             "overlap_matches": [],
         }
-        all_items = [victory, nacho1, nacho2, axion]
-        # Sibling fork should be #1 for nacho1
-        n_rels = compute_closest_relatives(nacho1, all_items)
-        self.assertEqual(n_rels[0]["repo_key"], "github.com/halfbak3dnacho/nacho-test-build")
-        self.assertIn("Sibling", n_rels[0]["relationship"])
-        # Core root VIctory should list its descendants (not Axion)
-        v_rels = compute_closest_relatives(victory, all_items)
-        self.assertTrue(all(r["repo_key"] != "github.com/axionruntime/axion" for r in v_rels))
-        self.assertGreaterEqual(len(v_rels), 2)
-        # Independent clean-room Axion has zero relatives
-        self.assertEqual(compute_closest_relatives(axion, all_items), [])
+        lin = analyze_repo_lineage(partial_item)
+        self.assertEqual(lin["primary_family"], "partial")
+        self.assertEqual(lin["primary_family_label"], "Partial overlap")
+        payload = build_lineage_payload([partial_item, clean_item])
+        fam_by_id = {f["id"]: f for f in payload["families"]}
+        self.assertIn("partial", fam_by_id)
+        self.assertEqual(fam_by_id["partial"]["label"], "Partial Overlap & Other Upstreams")
+        self.assertEqual(fam_by_id["partial"]["total_builds"], 1)
+        self.assertEqual(fam_by_id["independent"]["total_builds"], 1)
+
+    def test_backbone_intermediate_self_placement_and_hyphenn_vodka_cousin_similarity(self) -> None:
+        """Backbone nodes filter own descendants and compute cousin similarity at LCA(hyphenn, vodka)=victory."""
+        hyphenn = {
+            "repo_key": "github.com/fxceless/victory-fork",
+            "display_repo": "fxceless/victory-fork",
+            "verdict": "FAIL",
+            "status": "dmca_removed",
+            "novel_pct": 60.0,
+            "overlap_matches": [
+                {"anchor": "VIctory", "repo": "Marvisak/VIctory", "shared_files": 64, "total_files": 160, "shared_pct": 40.0},
+            ],
+        }
+        vodka = {
+            "repo_key": "github.com/skuza-oss/vodka",
+            "display_repo": "skuza-oss/vodka",
+            "verdict": "FAIL",
+            "status": "dmca_removed",
+            "novel_pct": 10.0,
+            "overlap_matches": [
+                {"anchor": "kelvaroq", "repo": "fablinoo/kelvaroq", "shared_files": 300, "total_files": 400, "shared_pct": 85.0},
+                {"anchor": "Larp", "repo": "larp-more-better/larp-more-better", "shared_files": 200, "total_files": 400, "shared_pct": 50.0},
+                {"anchor": "VIctory", "repo": "Marvisak/VIctory", "shared_files": 140, "total_files": 400, "shared_pct": 35.0},
+            ],
+        }
+        v_lin = analyze_repo_lineage(vodka)
+        self.assertEqual(v_lin["parent_node"], "vodka")
+        self.assertFalse(v_lin["is_core_root"])
+        # Downstream descendant `kelvaroq_vodka` must be filtered out of Vodka's composition.
+        v_ids = {s["id"] for s in v_lin["composition"]}
+        self.assertNotIn("kelvaroq_vodka", v_ids)
+        self.assertIn("victory", v_ids)
+
+        # Cousin similarity between hyphenn and Vodka is computed at LCA(hyphenn, vodka) = victory (~35%).
+        rels = compute_closest_relatives(hyphenn, [hyphenn, vodka])
+        self.assertEqual(len(rels), 1)
+        self.assertEqual(rels[0]["repo_key"], "github.com/skuza-oss/vodka")
+        self.assertAlmostEqual(rels[0]["similarity_pct"], 35.0, places=1)
+        self.assertIn("Cousin", rels[0]["relationship"])
 
 
 if __name__ == "__main__":

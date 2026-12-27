@@ -62,6 +62,20 @@ class TestRulesFilter(unittest.TestCase):
         )
         self.assertEqual(res.action, ACTION_ALLOW)
 
+    def test_codefloe_codeberg_gitlab_links_allowed_for_everyone(self):
+        for url in (
+            "https://codefloe.com/owner/project",
+            "https://codeberg.org/owner/project",
+            "https://gitlab.com/owner/project",
+        ):
+            res = evaluate_message(
+                f"Check out {url}",
+                [],
+                is_staff=False,
+                is_contributor=False,
+            )
+            self.assertEqual(res.action, ACTION_ALLOW, f"expected ALLOW for {url}")
+
     def test_thin_line_keywords_route_to_ai(self):
         res = evaluate_message(
             "Can we decompile the shader and clean up the output for Axion?",

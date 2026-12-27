@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 from bot.memory import MemoryStore
-from bot.web_dashboard import build_dashboard_payload, handle_request
+from bot.web_dashboard import SubmissionManager, build_dashboard_payload, handle_request
 
 
 class WebDashboardTests(unittest.TestCase):
@@ -94,6 +94,8 @@ class WebDashboardTests(unittest.TestCase):
         self.assertTrue(html_resp.startswith(b"HTTP/1.1 200 OK"))
         self.assertIn(b"Axion Validator", html_resp)
         self.assertIn(b"/api/builds", html_resp)
+        self.assertIn(b'href="/lineage"', html_resp)
+        self.assertIn(b"Submit a Repository to Validate", html_resp)
 
     def test_api_builds_and_detail(self) -> None:
         payload = build_dashboard_payload(self.memory)
@@ -258,6 +260,74 @@ class WebDashboardTests(unittest.TestCase):
             self.assertEqual(actual, expected, source)
         self.assertEqual(result["plain"], "glob **/*.dll and *.exe in <code>a_b</code>")
         self.assertLess(result["ms"], 5000)
+
+
+    def test_submit_endpoint_validation_dedup_ratelimit_and_status(self) -> None:
+        class _FakeValidator:
+            async def validate(self, *args, **kwargs):
+                raise AssertionError("not awaited in synchronous submit unit test")
+
+        submitter = SubmissionManager(self.memory, _FakeValidator(), rate_limit_secs=60.0)
+
+        # Invalid JSON / empty / invalid repo URL -> 400
+        r_bad_json = handle_request(self.memory, "POST", "/api/submit", body=b"{not-json", client_ip="1.2.3.4", submitter=submitter)
+        self.assertTrue(r_bad_json.startswith(b"HTTP/1.1 400 Bad Request"))
+
+        r_empty = handle_request(self.memory, "POST", "/api/submit", body=b'{"repo":""}', client_ip="1.2.3.4", submitter=submitter)
+        self.assertTrue(r_empty.startswith(b"HTTP/1.1 400 Bad Request"))
+
+        r_invalid = handle_request(self.memory, "POST", "/api/submit", body=b'{"repo":"not a valid repo"}', client_ip="1.2.3.4", submitter=submitter)
+        self.assertTrue(r_invalid.startswith(b"HTTP/1.1 400 Bad Request"))
+
+        # Valid submission -> 202 Accepted
+        r_ok = handle_request(
+            self.memory,
+            "POST",
+            "/api/submit",
+            body=b'{"repo":"https://codefloe.com/owner/project"}',
+            client_ip="1.2.3.4",
+            submitter=submitter,
+        )
+        self.assertTrue(r_ok.startswith(b"HTTP/1.1 202 Accepted"))
+        job = json.loads(r_ok.split(b"\r\n\r\n", 1)[1])
+        self.assertEqual(job["status"], "queued")
+        self.assertEqual(job["repo"], "https://codefloe.com/owner/project")
+
+        # Single-flight dedup returns same job_id without hitting rate limit
+        r_dup = handle_request(
+            self.memory,
+            "POST",
+            "/api/submit",
+            body=b'{"repo":"codefloe.com/owner/project"}',
+            client_ip="1.2.3.4",
+            submitter=submitter,
+        )
+        self.assertTrue(r_dup.startswith(b"HTTP/1.1 202 Accepted"))
+        job2 = json.loads(r_dup.split(b"\r\n\r\n", 1)[1])
+        self.assertEqual(job2["id"], job["id"])
+
+        # Different repo from same IP within 60s -> 429 Too Many Requests with Retry-After
+        r_429 = handle_request(
+            self.memory,
+            "POST",
+            "/api/submit",
+            body=b'{"repo":"AxionRuntime/Axion"}',
+            client_ip="1.2.3.4",
+            submitter=submitter,
+        )
+        self.assertTrue(r_429.startswith(b"HTTP/1.1 429 Too Many Requests"))
+        self.assertIn(b"Retry-After:", r_429)
+
+        # Status polling via GET /api/submit/status?id=<job_id>
+        r_st = handle_request(self.memory, "GET", f"/api/submit/status?id={job['id']}", submitter=submitter)
+        self.assertTrue(r_st.startswith(b"HTTP/1.1 200 OK"))
+        st = json.loads(r_st.split(b"\r\n\r\n", 1)[1])
+        self.assertEqual(st["id"], job["id"])
+        self.assertEqual(st["status"], "queued")
+
+        # Unsupported method DELETE -> 405
+        r_405 = handle_request(self.memory, "DELETE", "/api/submit", submitter=submitter)
+        self.assertTrue(r_405.startswith(b"HTTP/1.1 405 Method Not Allowed"))
 
 
 if __name__ == "__main__":

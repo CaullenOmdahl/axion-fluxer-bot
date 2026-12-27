@@ -394,7 +394,7 @@ def _digest(*parts: str) -> str:
 
 # Taken from the code itself, so changing a rule, price or prompt cannot leave old results in use.
 # Two values because reading the launch settings is by far the dearest part: other changes keep it.
-_RULES = _digest(*(Path(__file__).with_name(n).read_text("utf-8") for n in ("repo_validator.py", "name_scan.py", "anchor_snapshot.py", "git_source.py")))
+_RULES = _digest(*(Path(__file__).with_name(n).read_text("utf-8") for n in ("repo_validator.py", "name_scan.py", "anchor_snapshot.py", "git_source.py", "lineage.py")))
 _SETTINGS_RULES = _digest(
     Path(__file__).with_name("default_settings.py").read_text("utf-8"), inspect.getsource(DeepSeekClient.investigate)
 )
@@ -2546,7 +2546,15 @@ class PublicRepoValidator:
             # The live repository is gone or blocked: compare with our saved fingerprints instead.
             snapshot = self._snapshot(spec)
             assert snapshot is not None  # `head` came from it
-            anchor = _Anchor(snapshot, slug, snapshot.commit, snapshot.shas, self._path_map(snapshot.paths))
+            # Exclude vendored third-party libraries from anchor SHAs/paths to prevent false matches.
+            non_vendored = [(p, sha) for p, sha in snapshot.file_shas() if not _is_vendored_path(p)]
+            anchor = _Anchor(
+                snapshot,
+                slug,
+                snapshot.commit,
+                {sha for _, sha in non_vendored},
+                self._path_map(p for p, _ in non_vendored),
+            )
         else:
             repo = GitRepo(url)
             try:
@@ -2569,7 +2577,8 @@ class PublicRepoValidator:
         return found
 
     async def _read_anchor(self, repo: GitRepo, slug: str, commit: str) -> _Anchor:
-        files = await repo.files(commit)
+        # Exclude vendored third-party libraries from anchor SHAs/paths so shared deps never inflate overlap.
+        files = [f for f in await repo.files(commit) if not _is_vendored_path(f.path)]
         return _Anchor(repo, slug, commit, {f.sha for f in files}, self._path_map(f.path for f in files))
 
     async def _older_anchors(self, spec: str, current: _Anchor) -> list[_Anchor]:
@@ -2700,10 +2709,20 @@ class PublicRepoValidator:
             if ratio > slot.get(fam_id, 0.0):
                 slot[fam_id] = ratio
 
+        target_nid = _lineage.anchor_to_node("", target_slug)
+        # Collect per-anchor verified file ratios first so families whose repo-wide raw overlap
+        # is < `min_pct` (5.0%) are excluded from `best_file_shared` and `per_file_family`.
+        anchor_contributions: list[tuple[str, dict[str, float]]] = []
+
         for label, (spec, anchor) in anchors.items():
             if anchor.slug.lower() == target_lower:
                 continue
-            fam_id = _lineage.anchor_to_node(label, anchor.slug) or _lineage.anchor_to_family(label, anchor.slug)
+            anc_nid = _lineage.anchor_to_node(label, anchor.slug)
+            # INVARIANT (no-descendant-attribution): never compare a backbone node against itself
+            # or any downstream descendant (e.g. VIctory must not inherit from Vodka).
+            if target_nid and anc_nid and (anc_nid == target_nid or _lineage.is_descendant_of(anc_nid, target_nid)):
+                continue
+            fam_id = anc_nid or _lineage.anchor_to_family(label, anchor.slug)
 
             # Version-drift check: if target has substantial path overlap with this anchor but
             # <80% exact SHA matches against its current version, look at up to 3 older versions and
@@ -2718,34 +2737,45 @@ class PublicRepoValidator:
             uniq_base = _unique_basenames(ref_norm_map)
             exact_bytes = 0
             exact_files = 0
-            modified: list[tuple[str, str, int]] = []  # (target_path, ref_path, size)
+            # (target_path, ref_path, size, is_basename_only)
+            modified: list[tuple[str, str, int, bool]] = []
+            anchor_file_ratios: dict[str, float] = {}
 
             for path, sha, sz in src_blobs:
                 if sha in ref_shas:
                     exact_bytes += sz
                     exact_files += 1
-                    best_file_shared[path] = 1.0
-                    _record_family_ratio(path, fam_id, 1.0)
+                    anchor_file_ratios[path] = 1.0
                 else:
                     ref_orig = ref_norm_map.get(_normalize_path(path))
-                    if not ref_orig:
-                        ref_orig = uniq_base.get(path.rsplit("/", 1)[-1].lower())
                     if ref_orig:
-                        modified.append((path, ref_orig, sz))
+                        modified.append((path, ref_orig, sz, False))
+                    else:
+                        ref_base = uniq_base.get(path.rsplit("/", 1)[-1].lower())
+                        if ref_base:
+                            modified.append((path, ref_base, sz, True))
 
             # Sample top 40 largest modified path-matched files in parallel for accurate line diffing
             modified.sort(key=lambda x: -x[2])
             sampled = modified[:40]
             rest = modified[40:]
 
-            sampled_shared_bytes = 0.0
-            sampled_total_bytes = 0
+            path_sampled_shared = 0.0
+            path_sampled_total = 0
+            base_sampled_shared = 0.0
+            base_sampled_total = 0
+            shared_mod_files = 0
             if sampled:
                 diff_sem = asyncio.Semaphore(12)
 
                 async def _pair_ratio(
-                    t_path: str, r_path: str, sz: int, anchor: _Anchor = anchor, gate: asyncio.Semaphore = diff_sem
-                ) -> tuple[str, float, int]:
+                    t_path: str,
+                    r_path: str,
+                    sz: int,
+                    is_base: bool,
+                    anchor: _Anchor = anchor,
+                    gate: asyncio.Semaphore = diff_sem,
+                ) -> tuple[str, float, int, bool]:
                     async with gate:
                         if t_path not in target_text_cache:
                             target_text_cache[t_path] = await _text(target, target_shas[t_path])
@@ -2754,31 +2784,80 @@ class PublicRepoValidator:
                             hashed: Counter[str] = Counter()
                             for line, count in clean_line_counts(t_txt).items():
                                 hashed[anchor_snapshot.line_key(line)] += count
-                            return (t_path, _shared_line_ratio(hashed, anchor.source.line_counts(r_path)), sz)
+                            return (t_path, _shared_line_ratio(hashed, anchor.source.line_counts(r_path)), sz, is_base)
                         r_txt = await _text(anchor.source, f"{anchor.commit}:{r_path}")
                     if not t_txt or not r_txt:
-                        return (t_path, 0.0, sz)
-                    return (t_path, line_overlap_ratio(t_txt, r_txt), sz)
+                        return (t_path, 0.0, sz, is_base)
+                    return (t_path, line_overlap_ratio(t_txt, r_txt), sz, is_base)
 
-                results = await asyncio.gather(*(_pair_ratio(tp, rp, sz) for tp, rp, sz in sampled))
-                for t_path, ratio, sz in results:
-                    sampled_shared_bytes += ratio * sz
-                    sampled_total_bytes += sz
-                    if ratio > best_file_shared.get(t_path, 0.0):
-                        best_file_shared[t_path] = ratio
-                    _record_family_ratio(t_path, fam_id, ratio)
+                results = await asyncio.gather(*(_pair_ratio(tp, rp, sz, is_b) for tp, rp, sz, is_b in sampled))
+                for t_path, raw_ratio, sz, is_base in results:
+                    # INVARIANT (boilerplate-noise-floor): non-exact-SHA ratio < 0.15 (or < 0.25
+                    # for basename-only matches) is coincidental boilerplate noise, not copied code.
+                    min_ratio = 0.25 if is_base else 0.15
+                    ratio = raw_ratio if raw_ratio >= min_ratio else 0.0
+                    if is_base:
+                        base_sampled_shared += ratio * sz
+                        base_sampled_total += sz
+                    else:
+                        path_sampled_shared += ratio * sz
+                        path_sampled_total += sz
+                    if ratio >= 0.15:
+                        shared_mod_files += 1
+                        if ratio > anchor_file_ratios.get(t_path, 0.0):
+                            anchor_file_ratios[t_path] = ratio
 
-            avg_mod_ratio = (sampled_shared_bytes / sampled_total_bytes) if sampled_total_bytes else 0.0
-            for t_path, _, _ in rest:
-                if avg_mod_ratio > best_file_shared.get(t_path, 0.0):
-                    best_file_shared[t_path] = avg_mod_ratio
-                _record_family_ratio(t_path, fam_id, avg_mod_ratio)
-            rest_shared_bytes = sum(sz for _, _, sz in rest) * avg_mod_ratio
+            # Compute extrapolated modified ratios separately for path vs basename matches.
+            avg_path_ratio = (path_sampled_shared / path_sampled_total) if path_sampled_total else 0.0
+            avg_base_ratio = (base_sampled_shared / base_sampled_total) if base_sampled_total else 0.0
+            if avg_path_ratio < 0.15:
+                avg_path_ratio = 0.0
+            if avg_base_ratio < 0.25:
+                avg_base_ratio = 0.0
+
+            rest_shared_bytes = 0.0
+            for t_path, _, sz, is_base in rest:
+                extrap = avg_base_ratio if is_base else avg_path_ratio
+                if extrap >= 0.15:
+                    shared_mod_files += 1
+                    rest_shared_bytes += sz * extrap
+                    if extrap > anchor_file_ratios.get(t_path, 0.0):
+                        anchor_file_ratios[t_path] = extrap
+
+            sampled_shared_bytes = path_sampled_shared + base_sampled_shared
             total_shared_bytes = exact_bytes + sampled_shared_bytes + rest_shared_bytes
             pct = (100.0 * total_shared_bytes) / total_bytes if total_bytes else 0.0
-            shared_files = exact_files + len(modified)
+            shared_files = exact_files + shared_mod_files
             if pct >= min_pct:
                 matches.append((label, ref_slug, shared_files, total_files, pct))
+            if anchor_file_ratios:
+                anchor_contributions.append((fam_id, anchor_file_ratios))
+
+        # Exclude families whose repo-wide raw overlap is < min_pct (5.0%) from best_file_shared
+        # and per_file_family so <5% boilerplate noise never erodes novel_pct or leaks phantom slices.
+        fam_per_file: dict[str, dict[str, float]] = {}
+        for fam_id, file_ratios in anchor_contributions:
+            core_fid = _lineage.NODE_BY_ID[fam_id]["family"] if fam_id in _lineage.NODE_BY_ID else fam_id
+            fmap = fam_per_file.setdefault(core_fid, {})
+            for t_path, ratio in file_ratios.items():
+                if ratio > fmap.get(t_path, 0.0):
+                    fmap[t_path] = ratio
+
+        active_fams: set[str] = set()
+        if total_bytes > 0:
+            for core_fid, fmap in fam_per_file.items():
+                fam_bytes = sum(sz * fmap.get(p, 0.0) for p, _, sz in src_blobs)
+                if (100.0 * fam_bytes / total_bytes) >= min_pct:
+                    active_fams.add(core_fid)
+
+        for fam_id, file_ratios in anchor_contributions:
+            core_fid = _lineage.NODE_BY_ID[fam_id]["family"] if fam_id in _lineage.NODE_BY_ID else fam_id
+            if core_fid not in active_fams:
+                continue
+            for t_path, ratio in file_ratios.items():
+                if ratio > best_file_shared.get(t_path, 0.0):
+                    best_file_shared[t_path] = ratio
+                _record_family_ratio(t_path, fam_id, ratio)
 
         matches.sort(key=lambda item: (-item[4], item[0]))
         union_shared_bytes = sum(sz * best_file_shared.get(p, 0.0) for p, _, sz in src_blobs)
