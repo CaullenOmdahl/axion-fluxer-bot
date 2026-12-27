@@ -1700,6 +1700,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
 
     // Public repository submission box (POST /api/submit + GET /api/submit/status)
     let submitPollTimer = null;
+    let submitInFlight = false;
     function setSubmitStatus(html, cls = "") {
       const el = $("submitStatus");
       el.className = "submit-status" + (cls ? " " + cls : "");
@@ -1711,6 +1712,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         const data = await res.json();
         if (!res.ok) {
           setSubmitStatus(esc(data.error || ("Status check failed (HTTP " + res.status + ")")), "bad");
+          submitInFlight = false;
           $("submitBtn").disabled = false;
           return;
         }
@@ -1721,20 +1723,24 @@ _INDEX_HTML = _compose(r"""<!doctype html>
           setSubmitStatus(`Auditing <code>${esc(data.repo)}</code> (deep scan &amp; line-verified overlap)…`);
           submitPollTimer = setTimeout(() => pollSubmitJob(jobId), 2500);
         } else if (data.status === "done") {
+          submitInFlight = false;
           $("submitBtn").disabled = false;
           const url = data.report_url || reportPath(data.repo_key || "");
           setSubmitStatus(`Validation complete (${esc(data.verdict || "DONE")}): <a href="${esc(url)}">Open full report →</a>`, "ok");
           loadBuilds();
         } else {
+          submitInFlight = false;
           $("submitBtn").disabled = false;
           setSubmitStatus(esc(data.error || "Validation failed."), "bad");
         }
       } catch (err) {
+        submitInFlight = false;
         $("submitBtn").disabled = false;
         setSubmitStatus("Could not check validation status (" + esc(err.message) + ").", "bad");
       }
     }
     async function submitRepo() {
+      if (submitInFlight) return;
       const input = $("submitRepo");
       const btn = $("submitBtn");
       const repo = (input.value || "").trim();
@@ -1743,8 +1749,9 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         input.focus();
         return;
       }
-      if (submitPollTimer) { clearTimeout(submitPollTimer); submitPollTimer = null; }
+      submitInFlight = true;
       btn.disabled = true;
+      if (submitPollTimer) { clearTimeout(submitPollTimer); submitPollTimer = null; }
       setSubmitStatus(`Submitting <code>${esc(repo)}</code>…`);
       try {
         const res = await fetch("/api/submit", {
@@ -1754,6 +1761,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         });
         const data = await res.json();
         if (!res.ok) {
+          submitInFlight = false;
           btn.disabled = false;
           setSubmitStatus(esc(data.error || ("Submission failed (HTTP " + res.status + ")")), "bad");
           return;
@@ -1761,6 +1769,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         setSubmitStatus(`Queued <code>${esc(data.repo)}</code> — starting audit…`);
         pollSubmitJob(data.id);
       } catch (err) {
+        submitInFlight = false;
         btn.disabled = false;
         setSubmitStatus("Submission failed (" + esc(err.message) + ").", "bad");
       }
@@ -2445,6 +2454,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       $("copyBtn").addEventListener("click", copyLink);
       const refreshBtn = $("refreshBtn");
       if (refreshBtn && !refreshBtn.disabled) {
+        let refreshInFlight = false;
         const fmtRem = (s) => {
           const h = Math.floor(s / 3600);
           const m = Math.max(1, Math.ceil((s % 3600) / 60));
@@ -2455,6 +2465,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
             const res = await fetch("/api/submit/status?id=" + encodeURIComponent(jobId), { cache: "no-store" });
             const st = await res.json();
             if (!res.ok) {
+              refreshInFlight = false;
               refreshBtn.textContent = "Refresh failed";
               refreshBtn.disabled = false;
               return;
@@ -2466,16 +2477,20 @@ _REPORT_HTML = _compose(r"""<!doctype html>
               refreshBtn.textContent = "Reloading…";
               location.reload();
             } else {
+              refreshInFlight = false;
               refreshBtn.textContent = st.error ? "Refresh failed" : "Request refresh";
               refreshBtn.title = st.error || "";
               refreshBtn.disabled = false;
             }
           } catch {
+            refreshInFlight = false;
             refreshBtn.textContent = "Request refresh";
             refreshBtn.disabled = false;
           }
         };
         refreshBtn.addEventListener("click", async () => {
+          if (refreshInFlight || refreshBtn.disabled) return;
+          refreshInFlight = true;
           refreshBtn.disabled = true;
           refreshBtn.textContent = "Refreshing…";
           try {
@@ -2491,6 +2506,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
               return;
             }
             if (!res.ok || !data.id) {
+              refreshInFlight = false;
               refreshBtn.textContent = "Request refresh";
               refreshBtn.title = data.error || ("HTTP " + res.status);
               refreshBtn.disabled = false;
@@ -2498,6 +2514,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
             }
             pollRefresh(data.id);
           } catch {
+            refreshInFlight = false;
             refreshBtn.textContent = "Request refresh";
             refreshBtn.disabled = false;
           }
