@@ -3727,15 +3727,17 @@ async def _run_deep_audit(
             + "\nBe strictly fair, do not expound on clean 100/100 fidelity or 0/100 DMCA scores, and cite file names only when directly confirmed."
         )
     try:
-        # 2048 tokens leaves ample headroom for reasoning_content + final 3-bullet content
-        # on reasoning models (e.g. DeepSeek V4.1 via Command Code) so content is never empty.
-        out = await deepseek._chat(
-            "You are a fair, concise ELI5 security and code auditor. Never invent findings not present in the provided snippets.",
-            prompt,
-            max_tokens=2048,
+        # Reasoning models (e.g. DeepSeek V4.1) count reasoning_content + final content against
+        # max_tokens. Use 6144 tokens up front and retry once at 12288 if reasoning exhausts the
+        # first budget so large repos (like AxionRuntime/Axion) never end up with empty content.
+        system_msg = (
+            "You are a fair, concise ELI5 security and code auditor. "
+            "Never invent findings not present in the provided snippets."
         )
-        if out and out.strip():
-            return out.strip()
+        for budget in (6144, 12288):
+            out = await deepseek._chat(system_msg, prompt, max_tokens=budget)
+            if out and out.strip():
+                return out.strip()
         logger.warning("Deep audit returned empty content for %s", report.repo)
         return "Deep AI audit returned an empty response; deterministic scores above still apply."
     except Exception as exc:

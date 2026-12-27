@@ -223,7 +223,19 @@ class DeepSeekClient:
         )
         resp.raise_for_status()
         data = resp.json()
-        return str(data["choices"][0]["message"]["content"]).strip()
+        choice = data["choices"][0]
+        msg = choice.get("message") or {}
+        content = (msg.get("content") or "").strip()
+        if not content:
+            # Surface finish_reason and token usage when a reasoning model exhausts max_tokens
+            # inside reasoning_content so empty responses are immediately diagnosable.
+            logger.warning(
+                "DeepSeek _chat returned empty content (finish_reason=%s, max_tokens=%d, usage=%s)",
+                choice.get("finish_reason"),
+                max_tokens,
+                data.get("usage"),
+            )
+        return content
 
     async def investigate(
         self,
