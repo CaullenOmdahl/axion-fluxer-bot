@@ -421,6 +421,141 @@ class WebDashboardTests(unittest.TestCase):
         page = handle_request(self.memory, "GET", "/report/github.com/example/stale-repo")
         self.assertIn(b"Request refresh", page)
 
+    def test_lineage_radicle_rid_wrap_css_and_novel_donut_parity(self) -> None:
+        """Long Radicle RIDs wrap inside DIRECT LINEAGE and table novel_pct matches donut original_pct."""
+        repo_key = "oak.radicle.garden/pengvin (rad:z2k8fticzsezb5pf9ydfk2ghy3v3b)"
+        display_repo = "PengVIn (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b)"
+        self.memory.record_ledger_validation(
+            repo_key=repo_key,
+            display_repo=display_repo,
+            host="oak.radicle.garden",
+            url="https://app.radicle.xyz/nodes/oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+            verdict="PASS",
+            fidelity=100,
+            dmca_risk=0,
+            novel_pct=97.2,
+            license_spdx="MIT",
+            branch="main",
+            head_sha="a" * 40,
+            validated_at=1766603000,
+        )
+        self.memory.put_validation_cache(
+            cache_key=f"{repo_key}@main:{'a' * 40}",
+            scope_key=f"{repo_key}@main",
+            host="oak.radicle.garden",
+            repo="pengvin (rad:z2k8fticzsezb5pf9ydfk2ghy3v3b)",
+            branch="main",
+            head_sha="a" * 40,
+            payload=json.dumps({
+                "report": {
+                    "repo": display_repo,
+                    "default_branch": "main",
+                    "license_spdx": "MIT",
+                    "files_scanned": 12,
+                    "tree_entries": 40,
+                    "host": "oak.radicle.garden",
+                    "url": "https://app.radicle.xyz/nodes/oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+                    "source_files": 25,
+                    "novel_code_pct": 97.2,
+                    "overlap_matches": [],
+                    "family_breakdown": [
+                        {"id": "victory", "label": "VIctory", "pct": 1.3, "role": "horizontal", "color": "#2563eb", "v": 2},
+                        {"id": "larp", "label": "Larp", "pct": 0.7, "role": "horizontal", "color": "#6366f1", "v": 2},
+                        {"id": "original", "label": "Original code", "pct": 98.0, "role": "original", "color": "#22c55e", "v": 2},
+                    ],
+                    "findings": [],
+                }
+            }),
+            max_entries=100,
+        )
+        payload = build_dashboard_payload(self.memory)
+        entry = next(e for e in payload["entries"] if e["repo_key"] == repo_key)
+        comp = entry["lineage"]["composition"]
+        orig_slice = next(s for s in comp if s["id"] == "original")
+        self.assertEqual(orig_slice["pct"], 100.0)
+        self.assertEqual(entry["novel_pct"], orig_slice["pct"])
+
+        page = handle_request(
+            self.memory,
+            "GET",
+            "/report/oak.radicle.garden/pengvin%20(rad%3Az2k8fticzsezb5pf9ydfk2ghy3v3b)",
+        )
+        self.assertTrue(page.startswith(b"HTTP/1.1 200 OK"))
+        self.assertIn(b".ped-step { position: relative; padding: 0 0 12px 22px; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }", page)
+        self.assertIn(b".ped-name { font-size: 0.86rem; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; word-break: break-word; }", page)
+
+    def test_seed_local_reports_upgrades_dmca_removed_zero_run_row(self) -> None:
+        """`_seed_local_reports` upgrades existing `dmca_removed` rows with 0 runs and stays frozen."""
+        from pathlib import Path
+        from unittest.mock import patch
+        from bot.main import AxionBot
+
+        repo_key = "github.com/example/archived-dmca"
+        self.memory.set_ledger_status(
+            repo_key=repo_key,
+            display_repo="example/archived-dmca",
+            host="github.com",
+            url="https://github.com/example/archived-dmca",
+            status="dmca_removed",
+            notes="Removed via DMCA",
+        )
+        before = self.memory.get_ledger_entry(repo_key)
+        self.assertEqual(before.validation_count, 0)
+
+        seed_dir = Path(self._tmp.name) / "seed_reports"
+        seed_dir.mkdir()
+        seed_file = seed_dir / "github.com__example__archived-dmca.json"
+        seed_file.write_text(
+            json.dumps({
+                "cache_key": "[\"github.com\",\"example/archived-dmca\",\"main\",false,\"auto\",\"\",\"deadbeef\"]",
+                "scope_key": "[\"github.com\",\"example/archived-dmca\",\"main\",false,\"auto\",\"\"]",
+                "host": "github.com",
+                "repo": "example/archived-dmca",
+                "branch": "main",
+                "head_sha": "deadbeef" * 5,
+                "payload": json.dumps({"report": {"repo": "example/archived-dmca", "default_branch": "main", "license_spdx": "MIT", "files_scanned": 5, "tree_entries": 10, "findings": [], "source_files": 5, "novel_code_pct": 100.0}}),
+                "ledger": {
+                    "repo_key": repo_key,
+                    "display_repo": "example/archived-dmca",
+                    "host": "github.com",
+                    "url": "https://github.com/example/archived-dmca",
+                    "status": "dmca_removed",
+                    "notes": "Audited from archived snapshot.",
+                    "verdict": "FAIL",
+                    "fidelity": 100,
+                    "dmca_risk": 100,
+                    "novel_pct": 100.0,
+                    "license_spdx": "MIT",
+                    "branch": "main",
+                    "head_sha": "deadbeef" * 5,
+                    "validated_at": 1798350000,
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        # Simulate a previously claimed key to prove the dmca_removed + 0-run upgrade still fires.
+        self.memory.claim_resumed_once(f"seed-report:{seed_file.name}:deadbeefdead")
+
+        bot_stub = object.__new__(AxionBot)
+        bot_stub.memory = self.memory
+        with patch("bot.main.Path") as mock_path_cls:
+            mock_path_cls.return_value.with_name.return_value = seed_dir
+            bot_stub._seed_local_reports()
+
+        after = self.memory.get_ledger_entry(repo_key)
+        self.assertEqual(after.status, "dmca_removed")
+        self.assertEqual(after.validation_count, 1)
+        self.assertEqual(after.last_fidelity, 100)
+        self.assertEqual(after.last_novel_pct, 100.0)
+        self.assertEqual(after.last_license, "MIT")
+
+        # Second invocation must NOT re-import or bump validation_count again.
+        with patch("bot.main.Path") as mock_path_cls:
+            mock_path_cls.return_value.with_name.return_value = seed_dir
+            bot_stub._seed_local_reports()
+        self.assertEqual(self.memory.get_ledger_entry(repo_key).validation_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

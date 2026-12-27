@@ -294,6 +294,24 @@ def build_dashboard_payload(
                 item["name_scan_complete"] = cached["name_scan_complete"]
                 item["dev_mode"] = cached["dev_mode"]
         item["lineage"] = analyze_repo_lineage(item)
+        # INVARIANT (novel-donut-parity): keep the homepage table's `novel_pct` in lockstep with
+        # the report page's `OVERLAP & LINEAGE` donut `original` slice whenever lineage produced
+        # a real composition (from `family_breakdown`, `overlap_matches`, `exact_breakdown`, or
+        # an independent build whose sub-threshold noise was absorbed into 100% original).
+        comp = item["lineage"].get("composition") or []
+        has_lineage_evidence = bool(
+            item.get("family_breakdown")
+            or item.get("overlap_matches")
+            or item["lineage"].get("exact_breakdown")
+            or (
+                item["lineage"].get("primary_family") == "independent"
+                and item["novel_pct"] is not None
+                and item["novel_pct"] >= 95.0
+            )
+        )
+        if item["novel_pct"] is not None and comp and has_lineage_evidence:
+            orig_slice = next((s for s in comp if s.get("id") == "original"), None)
+            item["novel_pct"] = round(float(orig_slice["pct"]), 1) if orig_slice is not None else 0.0
         item["mirrors"] = []
         items.append(item)
 
@@ -1918,8 +1936,8 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); margin: 0 0 8px;
     }
     /* Vertical top-down ancestry ladder: Core Root -> Branch -> ... -> Current Build */
-    .pedigree { list-style: none; margin: 0 0 16px; padding: 0; }
-    .ped-step { position: relative; padding: 0 0 12px 22px; }
+    .pedigree { list-style: none; margin: 0 0 16px; padding: 0; min-width: 0; }
+    .ped-step { position: relative; padding: 0 0 12px 22px; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
     .ped-step:last-child { padding-bottom: 0; }
     .ped-step::before {
       content: ""; position: absolute; left: 5px; top: 14px; bottom: 0;
@@ -1931,9 +1949,9 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       background: var(--ground); border: 2px solid var(--rule-strong);
     }
     .ped-step.cur .ped-dot { background: var(--signal); border-color: var(--signal); box-shadow: 0 0 0 3px color-mix(in srgb, var(--signal) 25%, transparent); }
-    .ped-name { font-size: 0.86rem; font-weight: 600; color: var(--ink); }
+    .ped-name { font-size: 0.86rem; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; word-break: break-word; }
     .ped-step.cur .ped-name { font-weight: 700; }
-    .ped-sub { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); margin-left: 6px; }
+    .ped-sub { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); margin-left: 6px; overflow-wrap: anywhere; word-break: break-word; }
     .dna-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 9px; font-size: 0.82rem; }
     .dna-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
     .comp-lbl { display: inline-flex; align-items: center; gap: 7px; min-width: 0; color: var(--ink); font-weight: 600; }

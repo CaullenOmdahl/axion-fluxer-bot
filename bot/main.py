@@ -1310,10 +1310,22 @@ class AxionBot:
                 try:
                     data = json.loads(path.read_text(encoding="utf-8"))
                     ledger = data.get("ledger") or {}
+                    repo_key = str(ledger["repo_key"])
                     head_sha = str(data.get("head_sha") or "")
                     claim_key = f"seed-report:{path.name}:{head_sha[:12]}"
-                    if not self.memory.claim_resumed_once(claim_key):
+                    # INVARIANT (dmca-seed-upgrade): always upgrade a frozen `dmca_removed` ledger
+                    # row that still has `validation_count == 0` (even if a prior claim existed),
+                    # while keeping `status = "dmca_removed"` frozen and never re-fetching online.
+                    existing = self.memory.get_ledger_entry(repo_key)
+                    needs_dmca_upgrade = (
+                        existing is not None
+                        and existing.status == "dmca_removed"
+                        and existing.validation_count == 0
+                    )
+                    if not needs_dmca_upgrade and not self.memory.claim_resumed_once(claim_key):
                         continue
+                    if needs_dmca_upgrade:
+                        self.memory.claim_resumed_once(claim_key)
                     self.memory.put_validation_cache(
                         cache_key=str(data["cache_key"]),
                         scope_key=str(data["scope_key"]),
@@ -1325,7 +1337,7 @@ class AxionBot:
                         max_entries=256,
                     )
                     self.memory.record_ledger_validation(
-                        repo_key=str(ledger["repo_key"]),
+                        repo_key=repo_key,
                         display_repo=str(ledger["display_repo"]),
                         host=str(ledger["host"]),
                         url=str(ledger["url"]),
