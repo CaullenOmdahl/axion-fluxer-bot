@@ -822,10 +822,10 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
                 'fn set_drs() { let _ = "NvAPI_DRS_SetSetting"; }\n'
             ),
             "engine/src/d3d.rs": (
-                'fn init() { let _ = "D3D12CreateDevice"; let _ = "CreateWindowExW"; '
+                'fn init() { D3D12CreateDevice(0); let _ = "CreateWindowExW"; '
                 'let _ = "nvngx_dlss.dll"; let _ = "amd_fidelityfx_upscaler"; }\n'
             ),
-            "engine/src/gpu.rs": 'fn check(v: u32) -> bool { v == 0x1002 || v == 0x8086 }\n',
+            "engine/src/gpu.rs": 'fn check(v: u32) -> &\'static str { match v { 0x1002 => "AMD", 0x8086 => "Intel", _ => "other" } }\n',
         })
         self.hosts.commit(self.APP, files)
         report = await self._run()
@@ -839,14 +839,18 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.release_provenance.get("kind"), "manual_releases")
 
         # D3D12-only engine with umu-run/Proton wrapper is Windows native + Linux wrapper (never Linux native).
+        # Vendor-name logger tables (`0x1002 => "AMD"`, `0x8086 => "Intel"`) must not grant Intel support
+        # or override an NVIDIA-locked gate; explicit FSR SDK yields AMD `partial` on a hybrid repo.
+        self.assertEqual(report.compatibility["v"], 2)
         self.assertEqual(report.compatibility["os"], {"windows": "native", "linux": "wrapper", "macos": "none"})
-        self.assertEqual(report.compatibility["gpus"]["nvidia"], "supported")
-        self.assertEqual(report.compatibility["gpus"]["amd"], "supported")
+        self.assertEqual(report.compatibility["gpus"], {"nvidia": "targeted", "amd": "partial", "intel": "none", "apple": "none"})
+        self.assertTrue(report.compatibility["shader_pipeline"]["nvidia_lock"])
         self.assertIn("D3D12", report.compatibility["apis"])
         self.assertIn("DLSS", report.compatibility["upscalers"])
         self.assertIn("FSR", report.compatibility["upscalers"])
 
-        # Cross-platform clean-room runner (Vulkan + D3D12 + Metal + AMD Direct DRM + Series S 8 GB profile)
+        # Cross-platform clean-room runner (Vulkan + Metal + AMD Direct DRM + Series S 8 GB profile).
+        # Without Wave32/DLSS or Intel Arc code, NVIDIA & Intel stay honestly `unverified`.
         cross = scan_tree_and_files(
             "example/cross",
             "main",
@@ -862,10 +866,68 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cross.compatibility["os"], {"windows": "native", "linux": "native", "macos": "native"})
         self.assertEqual(
             cross.compatibility["gpus"],
-            {"nvidia": "supported", "amd": "supported", "intel": "supported", "apple": "supported"},
+            {"nvidia": "unverified", "amd": "targeted", "intel": "unverified", "apple": "targeted"},
         )
+        self.assertTrue(cross.compatibility["shader_pipeline"]["wave64"])
+        self.assertFalse(cross.compatibility["shader_pipeline"]["wave32"])
         self.assertTrue(cross.compatibility["series_s_mode"])
         self.assertEqual(cross.compatibility["min_vram_gb"], 8)
+
+    async def test_evidence_only_compat_rejects_readme_github_probe_and_trace_noise(self) -> None:
+        # Windows-only D3D12 repo stuffed with misleading README claims, `.github/` Proton template,
+        # bare `wine_get_version`, a HardwareProbe referencing Vulkan, and a vendor-ID logger table.
+        noisy = scan_tree_and_files(
+            "example/noisy",
+            "main",
+            "MIT",
+            [
+                "README.md",
+                ".github/ISSUE_TEMPLATE/bug_report.yml",
+                "launcher/HardwareProbe.cs",
+                "crates/gpu/src/dxgi.rs",
+                "crates/runtime/src/wine_check.rs",
+                "crates/runtime/src/trace.rs",
+            ],
+            {
+                "README.md": "Full NVIDIA, AMD, Intel Arc, and native Linux Proton support! NVIDIA Edition!",
+                ".github/ISSUE_TEMPLATE/bug_report.yml": "options:\n  - Windows\n  - Linux (Proton)\n",
+                "launcher/HardwareProbe.cs": "void Probe() { vkCreateInstance(); var v = VK_DRIVER_ID_INTEL; }",
+                "crates/gpu/src/dxgi.rs": (
+                    'fn name(id: u32) -> &\'static str { match id { 0x10de => "NVIDIA", 0x1002 => "AMD", 0x8086 => "Intel", _ => "?" } }\n'
+                    'fn init() { CreateDXGIFactory2(0); }\n'
+                ),
+                "crates/runtime/src/wine_check.rs": 'fn is_wine() { let _ = "wine_get_version"; let _ = "vkd3d-proton"; }\n',
+                "crates/runtime/src/trace.rs": 'const LABEL: &str = "ID3D12CommandQueue::ExecuteCommandLists";\n',
+            },
+        )
+        c = noisy.compatibility
+        self.assertEqual(c["v"], 2)
+        self.assertEqual(c["apis"], ["D3D12"])
+        self.assertEqual(c["os"], {"windows": "native", "linux": "none", "macos": "none"})
+        self.assertEqual(c["gpus"], {"nvidia": "unverified", "amd": "unverified", "intel": "unverified", "apple": "none"})
+
+        # Quoted guest COM trace label alone must not claim host D3D12 on a Vulkan shader translator.
+        vk_wave = scan_tree_and_files(
+            "example/vk-wave",
+            "main",
+            "Apache-2.0",
+            ["crates/runtime/src/trace.rs", "crates/shader/src/translate.rs", "crates/gpu/src/arc.rs"],
+            {
+                "crates/runtime/src/trace.rs": 'const LABEL: &str = "ID3D12CommandQueue::ExecuteCommandLists";\n',
+                "crates/shader/src/translate.rs": (
+                    "fn lower() { vkCreateDevice(); let wave32 = true; let _ = ImageGatherBiasLodAMD; }\n"
+                ),
+                "crates/gpu/src/arc.rs": "pub fn intel_arc_workaround() {}\n",
+            },
+        )
+        vc = vk_wave.compatibility
+        self.assertEqual(vc["apis"], ["Vulkan"])
+        self.assertTrue(vc["shader_pipeline"]["wave32"])
+        self.assertTrue(vc["shader_pipeline"]["intel_explicit"])
+        self.assertTrue(vc["shader_pipeline"]["amd_spv_ext_only"])
+        self.assertEqual(vc["gpus"]["nvidia"], "partial")
+        self.assertEqual(vc["gpus"]["intel"], "targeted")
+        self.assertEqual(vc["gpus"]["amd"], "unverified")
 
     async def test_lightweight_backfill_offline_dmca_and_live_active_repos(self) -> None:
         import json as _json
@@ -942,7 +1004,7 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         rid = "rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho"
         self.hosts.commit("oak.radicle.garden/z3LpR11DDTA6XyYrPfBAXGt4DGCho", {
             "src/main.rs": (
-                'fn main() { let _ = "D3D12CreateDevice"; let _ = "CreateWindowExW"; '
+                'fn main() { D3D12CreateDevice(0); let _ = "CreateWindowExW"; '
                 'std::process::Command::new("bg").creation_flags(0x0800_0000); }\n'
             ),
         })

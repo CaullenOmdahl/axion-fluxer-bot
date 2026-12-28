@@ -20,7 +20,7 @@ from typing import Any, Iterator
 
 # Bump whenever `detect_platform_compatibility` output schema or core heuristics change so
 # deterministic cache backfills upgrade older cached rows idempotently.
-COMPAT_SCHEMA_VERSION = 1
+COMPAT_SCHEMA_VERSION = 2
 
 # Paths excluded from runtime capability/malware heuristics so unit-test fixtures, documentation,
 # build-only xtask helpers, static websites, and vendored third-party trees do not produce false flags.
@@ -130,6 +130,30 @@ _LOCAL_RELEASE_SCRIPT_RE = re.compile(
 )
 
 # --- Platform & GPU Compatibility Patterns ---
+# INVARIANT (evidence-only-compat-v2):
+# - Never read README prose, `.github/` templates, diagnostic/doctor probes, or PCI vendor-ID name
+#   lookup tables (`0x1002 => "AMD"`, `0x8086 => "Intel"`) as proof of hardware or OS support.
+# - Never default NVIDIA, AMD, or Intel to supported: static code checks can only mark a vendor
+#   `targeted` when explicit backend/shader/SDK code exists, `partial` when support is hybrid or
+#   limited, `none` when excluded by a hard gate, and `unverified` otherwise.
+_META_DIR_PREFIXES: tuple[str, ...] = (".github/", ".gitlab/", ".forgejo/", ".gitea/")
+# Diagnostic/hardware-probe files commonly enumerate Vulkan/DXGI/vendor IDs for bug reports without
+# implementing a host renderer for those APIs or vendors.
+_DIAGNOSTIC_PROBE_PATH_RE = re.compile(
+    r"(?:^|/)(?:hardwareprobe|hardware_probe|system_probe|doctor|diagnose|adapters?_?(?:info|log)?)"
+    r"\.(?:cs|rs|cpp|cc|c|py)$",
+    re.IGNORECASE,
+)
+# Matches PCI vendor-ID display-name lookup arms (e.g. `0x1002 => "AMD"`, `case 0x8086:`).
+_VENDOR_NAME_TABLE_LINE_RE = re.compile(
+    r"""(?:0x(?:10de|1002|8086)\s*(?:=>|:|,)\s*["'](?:nvidia|amd|ati|intel)|"""
+    r"""case\s+0x(?:10de|1002|8086)\s*:\s*return\s+["'](?:nvidia|amd|ati|intel))""",
+    re.IGNORECASE,
+)
+# Matches quoted guest COM method trace strings (e.g. `"ID3D12CommandQueue::ExecuteCommandLists"`),
+# which are guest API telemetry names rather than host D3D12 calls.
+_GUEST_COM_TRACE_LABEL_RE = re.compile(r'"ID3D12[A-Za-z0-9_]+::')
+
 # Guest Xbox `d3d12x` / HLE COM bridge modules export `D3D12CreateDevice` / `ID3D12Device` to guest
 # titles even when the host renderer uses Vulkan/Metal/DRM; host D3D12 requires either non-HLE D3D12
 # symbols or explicit host DXGI/D3D12MA/Win32 Direct3D12 bindings.
@@ -138,12 +162,12 @@ _GUEST_D3D12X_SHIM_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _API_D3D12_HOST_STRICT_RE = re.compile(
-    r"\b(?:CreateDXGIFactory[12]?|D3D12MemAlloc|D3D12Core\.dll|"
-    r"Win32_Graphics_Direct3D12|D3D12EnableExperimentalFeatures)\b",
+    r"\b(?:CreateDXGIFactory[12]?\s*\(|D3D12MemAlloc|D3D12Core\.dll|"
+    r"Win32_Graphics_Direct3D12|D3D12EnableExperimentalFeatures|d3d12\.lib|d3d12ma)\b",
 )
 _API_D3D12_RE = re.compile(
-    r"\b(?:D3D12CreateDevice|ID3D12Device|ID3D12CommandQueue|D3D12Core\.dll|Direct3D12|"
-    r"CreateDXGIFactory[12]?|IDXGISwapChain[134]?|D3D12MemAlloc)\b",
+    r"\b(?:D3D12CreateDevice\s*\(|ID3D12Device\b(?!::)|ID3D12CommandQueue\b(?!::)|D3D12Core\.dll|"
+    r"Direct3D12|CreateDXGIFactory[12]?\s*\(|D3D12MemAlloc)\b",
 )
 _API_VULKAN_RE = re.compile(
     r"\b(?:vkCreateDevice|vkCreateInstance|VK_KHR_swapchain|VK_API_VERSION_1_[23]|"
@@ -158,6 +182,18 @@ _API_METAL_RE = re.compile(
 _API_AMDGPU_DRM_RE = re.compile(
     r"\b(?:DRM_IOCTL_AMDGPU|amdgpu_cs_submit|AMDGPU_INFO_DEV_INFO|axion[-_]amdgpu)\b"
     r"|\bamdgpu-gfx103\b",
+)
+
+# Dedicated Intel Arc / Xe backend or workaround source file.
+_INTEL_EXPLICIT_PATH_RE = re.compile(
+    r"(?:^|/)(?:arc|intel_arc|intel_gpu|xe_gpu)\.(?:rs|c|cc|cpp|h|hpp)$",
+    re.IGNORECASE,
+)
+# Real Linux Wine/Proton runner/launcher paths (excludes `.github/`, `docs/`, `evidence/`).
+_LINUX_LAUNCHER_PATH_RE = re.compile(
+    r"(?:^|/)(?:launcher-linux/|linux/[^/]*(?:proton|wine|run)[^/]*\.sh$|"
+    r"[^/]*proton_setup\.rs$|[^/]*proton[^/]*\.(?:rs|py|sh)$)",
+    re.IGNORECASE,
 )
 
 # Path-only fallback patterns used ONLY when source file contents are unavailable (e.g. archived /
@@ -197,11 +233,13 @@ _HOST_WINDOWS_RE = re.compile(
 )
 _HOST_LINUX_NATIVE_RE = re.compile(
     r"\b(?:VK_KHR_wayland_surface|VK_KHR_xcb_surface|VK_KHR_xlib_surface|UFFDIO_REGISTER|"
-    r"PAGEMAP_SCAN|userfaultfd|DRM_IOCTL_AMDGPU|x86_64-unknown-linux-gnu)\b"
+    r"PAGEMAP_SCAN|userfaultfd|DRM_IOCTL_AMDGPU|libaxion_gpu\.so|x86_64-unknown-linux-gnu)\b"
     r'|target_os\s*=\s*"linux"',
 )
+# Require an actual Linux launcher/wrapper invocation rather than bare `wine_get_version` or
+# `vkd3d-proton` diagnostic string checks inherited by Windows-only forks.
 _HOST_LINUX_WRAPPER_RE = re.compile(
-    r"\b(?:umu-run|wine_get_version|vkd3d-proton|PROTON_PATH|STEAM_COMPAT_DATA_PATH)\b",
+    r"\b(?:umu-run|PROTON_PATH|STEAM_COMPAT_DATA_PATH|WINEPREFIX)\b|proton\s+waitforexitandrun",
     re.IGNORECASE,
 )
 _HOST_MACOS_NATIVE_RE = re.compile(
@@ -214,19 +252,41 @@ _HOST_MACOS_WRAPPER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Vendor lock-in & multi-engine signals
-_NVIDIA_ONLY_TEXT_RE = re.compile(
-    r"\bNVIDIA\s+Edition\b|only\s+(?:for|supports?)\s+NVIDIA\s+(?:cards?|GPUs?)"
-    r"|Suspect\s+Classic\s+for\s+NVIDIA|REQUIRED_HEAP_MB\s*:\s*u32\s*=\s*2048",
+# Shader pipeline & vendor-specific evidence (Wave32 lowering, Wave64/RDNA, AMD-only SPIR-V, Intel Arc).
+_SHADER_WAVE32_RE = re.compile(
+    r"\b(?:WaveSize\s*\(\s*32\s*\)|RequiredSubgroupSize|CS_W32_EN|emulate_wave64|"
+    r"split_wave64|paired_wave64|wave32|Wave32|wave_32|lanes32|Lanes32)\b"
+    r"|required_subgroup_size[^\n]{0,40}32|SubgroupSize[^\n]{0,40}32",
+)
+_SHADER_WAVE64_RE = re.compile(
+    r"\b(?:WaveSize\s*\(\s*64\s*\)|TRIANGLE_SUBGRP_64|wave64|Wave64|wave_64|lanes64|Lanes64)\b"
+    r"|required_subgroup_size[^\n]{0,40}64|SubgroupSize[^\n]{0,40}64",
+)
+_SPV_AMD_EXT_RE = re.compile(
+    r"\b(?:ImageGatherBiasLodAMD|SPV_AMD_texture_gather_bias_lod|ImageGatherBiasLodAmd)\b"
+)
+_SPV_AMD_FALLBACK_RE = re.compile(
+    r"\b(?:supports_gather_bias_lod_amd|allow_gather_bias_lod_amd|gather_bias_lod_fallback|"
+    r"lower_gather_lod)\b"
+)
+# Hard NVIDIA-only code gate (never `== 0x10de` adapter identification or PCI name tables).
+_NVIDIA_LOCK_RE = re.compile(
+    r"\b(?:NvAPI_DRS_SetSetting|REQUIRED_HEAP_MB\s*:\s*u32\s*=\s*2048)\b"
+    r"|vendor(?:_id)?\s*!=\s*0x10de\b",
     re.IGNORECASE,
 )
-_NVIDIA_VENDOR_GATE_RE = re.compile(
-    r"vendor(?:_id)?\s*[!=]=\s*0x10de\b",
+_NVIDIA_VENDOR_CODE_RE = re.compile(
+    r"\b(?:NvAPI|nvapi_QueryInterface|VK_DRIVER_ID_NVIDIA|nvprofile|NVSDK_NGX)\b",
     re.IGNORECASE,
 )
-_MULTI_VENDOR_GPU_RE = re.compile(
-    r"0x1002\b|0x8086\b|\bpc\.features\.native\b|\bbuild-native\.ps1\b"
-    r"|\bsupports_gather_bias_lod_amd\b|\bVK_DRIVER_ID_",
+_AMD_VENDOR_CODE_RE = re.compile(
+    r"\b(?:VK_DRIVER_ID_MESA_RADV|VK_DRIVER_ID_AMD(?:_PROPRIETARY|_OPEN_SOURCE)?|agsInitialize|"
+    r"amdgpu-gfx\d+|axion[-_]amdgpu|RDNA[234])\b",
+    re.IGNORECASE,
+)
+_INTEL_EXPLICIT_CODE_RE = re.compile(
+    r"\b(?:VK_DRIVER_ID_INTEL(?:_PROPRIETARY_WINDOWS|_OPEN_SOURCE_MESA)?|"
+    r"is_intel|intel_arc|SIMD16)\b",
     re.IGNORECASE,
 )
 
@@ -458,12 +518,17 @@ def detect_platform_compatibility(
     is_mod: bool = False,
     offline_inferred: bool = False,
 ) -> dict[str, Any]:
-    """Infer supported host OSes (native vs Wine/Proton wrapper), GPU vendors, APIs, and VRAM floor.
+    """Infer strictly code-evidenced host OSes, graphics backends, shader pipeline targets, and VRAM floor.
 
     INVARIANT (native-graphics-api-gate):
     - D3D12 exists natively only on Windows. A runner whose sole graphics backend is D3D12 can never
       be classified as `linux = "native"` or `macos = "native"`, even if it ships a native Linux
       launcher GUI (e.g. Tauri) that invokes `umu-run` / Proton / Wine.
+
+    INVARIANT (evidence-only-compat-v2):
+    - Never reads README claims, `.github/` templates, diagnostic probes, or PCI vendor-ID name
+      tables. GPU vendors default to `"unverified"` unless explicit backend/shader/SDK code proves
+      otherwise (`"targeted"`, `"partial"`, `"unverified"`, or `"none"`).
     """
     api_ev: dict[str, str] = {}
     win_ev = ""
@@ -471,32 +536,37 @@ def detect_platform_compatibility(
     linux_wrap_ev = ""
     mac_native_ev = ""
     mac_wrap_ev = ""
-    nv_only_ev = ""
-    multi_vendor_ev = ""
+    wave32_ev = ""
+    wave64_ev = ""
+    spv_amd_ext_ev = ""
+    spv_amd_fallback_ev = ""
+    nvidia_lock_ev = ""
+    nvidia_vendor_ev = ""
+    amd_vendor_ev = ""
+    intel_explicit_ev = ""
     series_s_ev = ""
     upscalers_found: dict[str, str] = {}
     scanned_code_files = 0
 
     for path in tree_paths:
         low = path.lower()
+        if low.startswith(_META_DIR_PREFIXES) or _NON_RUNTIME_PATH_RE.search(path):
+            continue
         if low.endswith((".asi", ".vcxproj", ".sln")) and not win_ev:
             win_ev = path
-        if ("proton" in low or "umu" in low) and not _NON_RUNTIME_PATH_RE.search(path) and not linux_wrap_ev:
+        if _LINUX_LAUNCHER_PATH_RE.search(path) and not linux_wrap_ev:
             linux_wrap_ev = path
-        if low.endswith(".metal") and not _NON_RUNTIME_PATH_RE.search(path):
+        if low.endswith(".metal"):
             api_ev.setdefault("Metal", path)
             if not mac_native_ev:
                 mac_native_ev = path
+        if _INTEL_EXPLICIT_PATH_RE.search(path) and not intel_explicit_ev:
+            intel_explicit_ev = path
 
     for path, raw_text in iter_repo_texts(repo_files, fallback):
         low = path.lower()
-        base = low.rsplit("/", 1)[-1]
-        is_readme = base in ("readme.md", "readme.txt")
-        if is_readme:
-            if not nv_only_ev and _NVIDIA_ONLY_TEXT_RE.search(raw_text[:6000]):
-                nv_only_ev = path
+        if low.startswith(_META_DIR_PREFIXES):
             continue
-
         if _DOC_OR_LOCK_EXT_RE.search(low) or not _CODE_SCAN_EXT_RE.search(path):
             continue
         if _NON_RUNTIME_PATH_RE.search(path):
@@ -504,32 +574,58 @@ def detect_platform_compatibility(
 
         scanned_code_files += 1
         text = raw_text.split("\n#[cfg(test)]", 1)[0] if low.endswith(".rs") else raw_text
+        is_probe = bool(_DIAGNOSTIC_PROBE_PATH_RE.search(path))
 
-        def _cite(pattern: re.Pattern[str]) -> str:
+        def _cite(pattern: re.Pattern[str], *, skip_trace: bool = False, skip_vendor_table: bool = False) -> str:
             if not pattern.search(text):
                 return ""
             for idx, ln in enumerate(text.splitlines(), start=1):
-                if not _is_comment_or_regex_def(ln.strip()) and pattern.search(ln):
+                stripped = ln.strip()
+                if _is_comment_or_regex_def(stripped):
+                    continue
+                if skip_trace and _GUEST_COM_TRACE_LABEL_RE.search(ln):
+                    continue
+                if skip_vendor_table and _VENDOR_NAME_TABLE_LINE_RE.search(ln):
+                    continue
+                if pattern.search(ln):
                     return f"{path}:{idx}"
             return ""
 
-        if "D3D12" not in api_ev:
-            d3d_re = _API_D3D12_HOST_STRICT_RE if _GUEST_D3D12X_SHIM_PATH_RE.search(path) else _API_D3D12_RE
-            loc = _cite(d3d_re)
-            if loc:
-                api_ev["D3D12"] = loc
-        if "Vulkan" not in api_ev:
-            loc = _cite(_API_VULKAN_RE)
-            if loc:
-                api_ev["Vulkan"] = loc
-        if "Metal" not in api_ev:
-            loc = _cite(_API_METAL_RE)
-            if loc:
-                api_ev["Metal"] = loc
-        if "AMD Direct DRM" not in api_ev:
-            loc = _cite(_API_AMDGPU_DRM_RE)
-            if loc:
-                api_ev["AMD Direct DRM"] = loc
+        if not is_probe:
+            if "D3D12" not in api_ev:
+                d3d_re = _API_D3D12_HOST_STRICT_RE if _GUEST_D3D12X_SHIM_PATH_RE.search(path) else _API_D3D12_RE
+                loc = _cite(d3d_re, skip_trace=True)
+                if loc:
+                    api_ev["D3D12"] = loc
+            if "Vulkan" not in api_ev:
+                loc = _cite(_API_VULKAN_RE)
+                if loc:
+                    api_ev["Vulkan"] = loc
+            if "Metal" not in api_ev:
+                loc = _cite(_API_METAL_RE)
+                if loc:
+                    api_ev["Metal"] = loc
+            if "AMD Direct DRM" not in api_ev:
+                loc = _cite(_API_AMDGPU_DRM_RE)
+                if loc:
+                    api_ev["AMD Direct DRM"] = loc
+
+            if not wave32_ev:
+                wave32_ev = _cite(_SHADER_WAVE32_RE)
+            if not wave64_ev:
+                wave64_ev = _cite(_SHADER_WAVE64_RE)
+            if not spv_amd_ext_ev:
+                spv_amd_ext_ev = _cite(_SPV_AMD_EXT_RE)
+            if not spv_amd_fallback_ev:
+                spv_amd_fallback_ev = _cite(_SPV_AMD_FALLBACK_RE)
+            if not nvidia_lock_ev:
+                nvidia_lock_ev = _cite(_NVIDIA_LOCK_RE)
+            if not nvidia_vendor_ev:
+                nvidia_vendor_ev = _cite(_NVIDIA_VENDOR_CODE_RE, skip_vendor_table=True)
+            if not amd_vendor_ev:
+                amd_vendor_ev = _cite(_AMD_VENDOR_CODE_RE, skip_vendor_table=True)
+            if not intel_explicit_ev:
+                intel_explicit_ev = _cite(_INTEL_EXPLICIT_CODE_RE, skip_vendor_table=True)
 
         if not win_ev:
             win_ev = _cite(_HOST_WINDOWS_RE)
@@ -541,11 +637,6 @@ def detect_platform_compatibility(
             mac_native_ev = _cite(_HOST_MACOS_NATIVE_RE)
         if not mac_wrap_ev:
             mac_wrap_ev = _cite(_HOST_MACOS_WRAPPER_RE)
-
-        if not nv_only_ev:
-            nv_only_ev = _cite(_NVIDIA_ONLY_TEXT_RE) or _cite(_NVIDIA_VENDOR_GATE_RE)
-        if not multi_vendor_ev:
-            multi_vendor_ev = _cite(_MULTI_VENDOR_GPU_RE)
         if not series_s_ev:
             series_s_ev = _cite(_SERIES_S_PROFILE_RE)
 
@@ -559,6 +650,8 @@ def detect_platform_compatibility(
     # longer retrievable online (only `source_blobs` / `anchor_snapshots` paths + short setting quotes).
     if offline_inferred or scanned_code_files < 10:
         for path in tree_paths:
+            if path.lower().startswith(_META_DIR_PREFIXES):
+                continue
             if "Vulkan" not in api_ev and _OFFLINE_PATH_VULKAN_RE.search(path):
                 api_ev["Vulkan"] = path
             if "D3D12" not in api_ev and _OFFLINE_PATH_D3D12_RE.search(path):
@@ -567,12 +660,24 @@ def detect_platform_compatibility(
                 win_ev = path
             if not linux_wrap_ev and _OFFLINE_PATH_LINUX_WRAP_RE.search(path):
                 linux_wrap_ev = path
+            if not intel_explicit_ev and _INTEL_EXPLICIT_PATH_RE.search(path):
+                intel_explicit_ev = path
             for up_label, up_path_re in _OFFLINE_PATH_UPSCALERS:
                 if up_label not in upscalers_found and up_path_re.search(path):
                     upscalers_found[up_label] = path
 
     apis = [name for name in ("D3D12", "Vulkan", "Metal", "AMD Direct DRM") if name in api_ev]
     upscalers = [name for name, _ in _UPSCALER_PATTERNS if name in upscalers_found]
+
+    # Bind explicit shader/SDK signals into per-vendor evidence.
+    if not wave64_ev and "AMD Direct DRM" in api_ev:
+        wave64_ev = api_ev["AMD Direct DRM"]
+    if not nvidia_vendor_ev:
+        nvidia_vendor_ev = wave32_ev or upscalers_found.get("DLSS") or upscalers_found.get("DLSS-FG") or upscalers_found.get("DLSS-RR") or ""
+    if not amd_vendor_ev:
+        amd_vendor_ev = api_ev.get("AMD Direct DRM") or wave64_ev or upscalers_found.get("FSR") or upscalers_found.get("FSR-FG") or ""
+
+    amd_spv_ext_only = bool(spv_amd_ext_ev and not spv_amd_fallback_ev and "Vulkan" in api_ev)
 
     # Resolve OS support under the native-graphics-api invariant.
     has_win_graphics = ("D3D12" in api_ev) or ("Vulkan" in api_ev and bool(win_ev))
@@ -599,40 +704,63 @@ def detect_platform_compatibility(
         else:
             os_macos = "none"
 
-    # Resolve GPU vendor matrix.
+    # Resolve strictly code-evidenced 4-state GPU vendor matrix: targeted | partial | unverified | none.
     notes: list[str] = []
     has_cross_api = ("D3D12" in api_ev) or ("Vulkan" in api_ev)
     amd_drm_only = ("AMD Direct DRM" in api_ev) and not has_cross_api and ("Metal" not in api_ev)
 
     if amd_drm_only:
-        gpu_nvidia, gpu_amd, gpu_intel = "none", "supported", "none"
+        gpu_nvidia, gpu_amd, gpu_intel = "none", "targeted", "none"
         notes.append("Direct Linux amdgpu DRM backend only (requires supported AMD Radeon GPU).")
     elif has_cross_api:
-        has_alt_vendor = bool(multi_vendor_ev) or ("FSR" in upscalers_found and "Vulkan" in api_ev)
-        if nv_only_ev and not has_alt_vendor:
-            gpu_nvidia, gpu_amd, gpu_intel = "supported", "none", "none"
-            notes.append(f"NVIDIA-locked build (`{nv_only_ev}`); AMD and Intel GPUs are not supported.")
-        elif nv_only_ev and has_alt_vendor:
-            gpu_nvidia, gpu_amd, gpu_intel = "supported", "supported", "supported"
+        if amd_spv_ext_only and "D3D12" not in api_ev:
+            gpu_nvidia = "partial"
             notes.append(
-                f"Multi-engine / hybrid vendor support: includes an NVIDIA-locked path (`{nv_only_ev}`) "
-                f"alongside cross-vendor GPU support (`{multi_vendor_ev}`)."
+                f"Emits AMD-only SPIR-V extension (`{spv_amd_ext_ev}`) without core Vulkan fallback; "
+                "NVIDIA and Intel GPUs may fail shader compilation."
             )
+        elif nvidia_vendor_ev or nvidia_lock_ev:
+            gpu_nvidia = "targeted"
         else:
-            gpu_nvidia, gpu_amd, gpu_intel = "supported", "supported", "supported"
+            gpu_nvidia = "unverified"
+
+        if nvidia_lock_ev and not amd_vendor_ev:
+            gpu_amd = "none"
+            notes.append(f"NVIDIA-locked code gate (`{nvidia_lock_ev}`); AMD and Intel GPUs are not targeted.")
+        elif nvidia_lock_ev and amd_vendor_ev:
+            gpu_amd = "partial"
+            notes.append(
+                f"Hybrid / multi-engine repo: contains an NVIDIA-locked path (`{nvidia_lock_ev}`) "
+                f"alongside AMD-targeted code (`{amd_vendor_ev}`)."
+            )
+        elif amd_vendor_ev:
+            gpu_amd = "targeted"
+        else:
+            gpu_amd = "unverified"
+
+        if nvidia_lock_ev and not intel_explicit_ev:
+            gpu_intel = "none"
+        elif intel_explicit_ev:
+            gpu_intel = "targeted"
+        elif "XeSS" in upscalers_found:
+            gpu_intel = "partial"
+        else:
+            gpu_intel = "unverified"
     elif is_mod and os_windows == "native":
-        gpu_nvidia = "supported"
-        gpu_amd = "none" if nv_only_ev and not multi_vendor_ev else "supported"
-        gpu_intel = "none" if nv_only_ev and not multi_vendor_ev else "supported"
+        gpu_nvidia = "targeted" if (nvidia_vendor_ev or nvidia_lock_ev) else "unverified"
+        gpu_amd = "none" if (nvidia_lock_ev and not amd_vendor_ev) else ("targeted" if amd_vendor_ev else "unverified")
+        gpu_intel = "none" if (nvidia_lock_ev and not intel_explicit_ev) else ("targeted" if intel_explicit_ev else "unverified")
     else:
         gpu_nvidia, gpu_amd, gpu_intel = "none", "none", "none"
 
-    gpu_apple = "supported" if ("Metal" in api_ev or os_macos == "native") else "none"
+    gpu_apple = "targeted" if "Metal" in api_ev else "none"
 
     if os_linux == "wrapper":
-        notes.append(f"Linux runs the Windows binary through Wine/Proton (`{linux_wrap_ev}`); no native Linux graphics backend.")
+        notes.append(f"Linux ships a Wine/Proton launcher (`{linux_wrap_ev}`) wrapping the Windows binary; no native Linux graphics backend.")
     if "AMD Direct DRM" in api_ev and has_cross_api:
         notes.append(f"Includes a bare-metal Linux AMD direct DRM backend (`{api_ev['AMD Direct DRM']}`).")
+    if amd_spv_ext_only and "D3D12" in api_ev:
+        notes.append(f"Vulkan path emits AMD-only SPIR-V (`{spv_amd_ext_ev}`) without detected core fallback.")
 
     series_s_mode = bool(series_s_ev)
     min_vram_gb: int | None = None
@@ -642,17 +770,20 @@ def detect_platform_compatibility(
     evidence: list[str] = []
     for loc in (
         *api_ev.values(),
+        wave32_ev,
+        wave64_ev,
+        intel_explicit_ev,
+        spv_amd_ext_ev,
+        nvidia_lock_ev,
         win_ev,
         linux_native_ev,
         linux_wrap_ev,
         mac_native_ev,
-        nv_only_ev,
-        multi_vendor_ev,
         series_s_ev,
     ):
         if loc and loc not in evidence:
             evidence.append(loc)
-        if len(evidence) >= 6:
+        if len(evidence) >= 8:
             break
 
     return {
@@ -668,6 +799,13 @@ def detect_platform_compatibility(
             "amd": gpu_amd,
             "intel": gpu_intel,
             "apple": gpu_apple,
+        },
+        "shader_pipeline": {
+            "wave32": bool(wave32_ev),
+            "wave64": bool(wave64_ev),
+            "intel_explicit": bool(intel_explicit_ev),
+            "nvidia_lock": bool(nvidia_lock_ev),
+            "amd_spv_ext_only": amd_spv_ext_only,
         },
         "apis": apis,
         "upscalers": upscalers,

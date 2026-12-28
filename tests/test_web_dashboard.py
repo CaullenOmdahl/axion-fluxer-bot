@@ -99,6 +99,16 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn(b'id="typeFilter"', html_resp)
         self.assertIn(b'id="osFilter"', html_resp)
         self.assertIn(b'id="gpuFilter"', html_resp)
+        self.assertIn(b'value="wave32"', html_resp)
+        self.assertIn(b'value="wave64"', html_resp)
+        self.assertIn(b'value="vulkan"', html_resp)
+        self.assertIn(b'value="d3d12"', html_resp)
+        self.assertIn(b'id="themeBtn"', html_resp)
+        self.assertIn(b'id="filterToggleBtn"', html_resp)
+        self.assertIn(b'id="filterTray"', html_resp)
+        self.assertIn(b'id="submitDrawer"', html_resp)
+        self.assertIn(b'id="guideDrawer"', html_resp)
+        self.assertIn(b"toastStack", html_resp)
         self.assertIn(b'value="emulator"', html_resp)
         self.assertIn(b'value="mod"', html_resp)
         self.assertIn(b'value="core_root"', html_resp)
@@ -176,7 +186,7 @@ class WebDashboardTests(unittest.TestCase):
         self.assertEqual(self._split("/api/nope")[1]["content-type"], "application/json; charset=utf-8")
 
     def test_csp_allows_exactly_the_inline_scripts_served(self) -> None:
-        for target in ("/", "/report/github.com/example/warn-build", "/nope"):
+        for target in ("/", "/lineage", "/report/github.com/example/warn-build", "/nope"):
             _, headers, body = self._split(target)
             csp = headers["content-security-policy"]
             for directive in ("object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'"):
@@ -226,7 +236,7 @@ class WebDashboardTests(unittest.TestCase):
     def test_markdown_rendering_and_script_syntax(self) -> None:
         from bot import web_dashboard
 
-        for page in (web_dashboard._INDEX_HTML, web_dashboard._REPORT_HTML):
+        for page in (web_dashboard._INDEX_HTML, web_dashboard._REPORT_HTML, web_dashboard._LINEAGE_HTML):
             for code in re.findall(r"<script>(.*?)</script>", page, re.S):
                 subprocess.run(["node", "--check", "-"], input=code, text=True, check=True, capture_output=True)
 

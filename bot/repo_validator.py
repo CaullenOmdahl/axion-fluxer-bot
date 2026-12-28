@@ -1983,10 +1983,11 @@ def apply_whole_repo_audit(
 
 
 def _compat_summary_text(report: ValidationReport) -> str:
-    """Format a concise Markdown summary of detected OS, GPU vendor, API, and provenance data."""
+    """Format a concise Markdown summary of code-evidenced OS, backend, shader-pipeline, and provenance data."""
     comp = report.compatibility or {}
     os_map = comp.get("os") if isinstance(comp.get("os"), dict) else {}
     gpu_map = comp.get("gpus") if isinstance(comp.get("gpus"), dict) else {}
+    sp = comp.get("shader_pipeline") if isinstance(comp.get("shader_pipeline"), dict) else {}
     apis = comp.get("apis") or []
     upscalers = comp.get("upscalers") or []
     notes = comp.get("notes") or []
@@ -1997,25 +1998,54 @@ def _compat_summary_text(report: ValidationReport) -> str:
     if os_map.get("linux") == "native":
         os_parts.append("Linux (Native)")
     elif os_map.get("linux") == "wrapper":
-        os_parts.append("Linux (Wine/Proton)")
+        os_parts.append("Linux (Proton launcher)")
     if os_map.get("macos") == "native":
         os_parts.append("macOS (Native Metal)")
     elif os_map.get("macos") == "wrapper":
         os_parts.append("macOS (Wrapper)")
 
-    gpu_labels = [
+    targeted_gpus = [
         lbl for key, lbl in (("nvidia", "NVIDIA"), ("amd", "AMD"), ("intel", "Intel"), ("apple", "Apple Silicon"))
-        if gpu_map.get(key) in ("supported", "partial")
+        if gpu_map.get(key) in ("targeted", "supported")
     ]
-    if not os_parts and not gpu_labels and not apis:
+    partial_gpus = [
+        lbl for key, lbl in (("nvidia", "NVIDIA"), ("amd", "AMD"), ("intel", "Intel"), ("apple", "Apple Silicon"))
+        if gpu_map.get(key) == "partial"
+    ]
+    unverified_gpus = [
+        lbl for key, lbl in (("nvidia", "NVIDIA"), ("amd", "AMD"), ("intel", "Intel"))
+        if gpu_map.get(key) == "unverified"
+    ]
+    pipe_tags: list[str] = []
+    if sp.get("wave32"):
+        pipe_tags.append("Wave32")
+    if sp.get("wave64"):
+        pipe_tags.append("Wave64")
+    if sp.get("intel_explicit"):
+        pipe_tags.append("Intel Arc")
+    if sp.get("nvidia_lock"):
+        pipe_tags.append("NVIDIA-locked")
+    if sp.get("amd_spv_ext_only"):
+        pipe_tags.append("AMD-only SPIR-V")
+
+    if not os_parts and not targeted_gpus and not partial_gpus and not apis:
         return ""
 
     lines: list[str] = []
     if os_parts:
         lines.append("• **Platforms:** " + ", ".join(os_parts))
-    if gpu_labels:
-        api_suffix = f" ({', '.join(f'`{a}`' for a in apis)})" if apis else ""
-        lines.append("• **GPUs & Backends:** " + ", ".join(gpu_labels) + api_suffix)
+    if apis or pipe_tags:
+        parts = [*(f"`{a}`" for a in apis), *(f"`{t}`" for t in pipe_tags)]
+        lines.append("• **Backends & Shader Pipeline:** " + ", ".join(parts))
+    if targeted_gpus or partial_gpus or unverified_gpus:
+        gpu_bits: list[str] = []
+        if targeted_gpus:
+            gpu_bits.append("Targeted: " + ", ".join(targeted_gpus))
+        if partial_gpus:
+            gpu_bits.append("Partial: " + ", ".join(partial_gpus))
+        if unverified_gpus:
+            gpu_bits.append("Unverified: " + ", ".join(unverified_gpus))
+        lines.append("• **GPU Evidence (Code-Only):** " + " · ".join(gpu_bits))
     if upscalers:
         vram_note = f" · `{comp.get('min_vram_gb')} GB+` VRAM floor" if comp.get("min_vram_gb") else ""
         lines.append("• **Upscalers / Tier:** " + ", ".join(f"`{u}`" for u in upscalers) + vram_note)
@@ -2873,10 +2903,19 @@ class PublicRepoValidator:
                     ):
                         scan = await name_scan.scan_repository(active_source, files)
                     tree_paths = [f.path for f in files]
-                    caps, prov, _extra_sec = platform_compat.detect_whole_repo_trust(tree_paths, scan.files)
-                    compat = platform_compat.detect_platform_compatibility(
-                        tree_paths, scan.files, is_mod=primary_report.is_mod, offline_inferred=False,
-                    )
+
+                    def _analyze_repo_metadata() -> tuple[list[tuple[str, str]], dict[str, Any], dict[str, Any]]:
+                        # Offload CPU-bound regex scans off the asyncio event loop so dashboard HTTP
+                        # responses and Railway healthchecks stay responsive while large repos backfill.
+                        caps_out, prov_out, _extra_sec = platform_compat.detect_whole_repo_trust(
+                            tree_paths, scan.files,
+                        )
+                        compat_out = platform_compat.detect_platform_compatibility(
+                            tree_paths, scan.files, is_mod=primary_report.is_mod, offline_inferred=False,
+                        )
+                        return caps_out, prov_out, compat_out
+
+                    caps, prov, compat = await asyncio.to_thread(_analyze_repo_metadata)
                     return len(scan.files.files), caps, prov, compat
                 except Exception as exc:
                     logger.debug("Lightweight backfill candidate %s failed: %s", git_url, exc)
