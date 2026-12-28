@@ -198,6 +198,8 @@ def _load_latest_reports_by_key(
             "cached_branch": branch or report.default_branch,
             "cached_head_sha": head_sha,
             "resolved_source": report.resolved_source,
+            "release_provenance": dict(getattr(report, "release_provenance", None) or {}),
+            "compatibility": dict(getattr(report, "compatibility", None) or {}),
         }
     return out
 
@@ -284,6 +286,10 @@ def build_dashboard_payload(
             item["family_breakdown"] = cached["family_breakdown"]
             if cached.get("resolved_source"):
                 item["resolved_source"] = cached["resolved_source"]
+            if cached.get("release_provenance"):
+                item["release_provenance"] = cached["release_provenance"]
+            if cached.get("compatibility"):
+                item["compatibility"] = cached["compatibility"]
             if include_findings:
                 item["findings"] = cached["findings"]
                 item["deep_summary"] = cached["deep_summary"]
@@ -645,7 +651,7 @@ class SubmissionManager:
             return (
                 400,
                 "Bad Request",
-                {"error": "Unsupported or invalid repository URL. Try owner/repo, github.com/..., codefloe.com/..., codeberg.org/..., or gitlab.com/..."},
+                {"error": "Unsupported or invalid repository URL. Try owner/repo, github.com/..., codefloe.com/..., codeberg.org/..., gitlab.com/..., radicle.network/nodes/<seed>/rad:..., or rad:..."},
                 {},
             )
         repo_spec = parsed[0]
@@ -736,7 +742,7 @@ class SubmissionManager:
                     job["status"] = "done"
                     job["repo_key"] = repo_key
                     job["report_url"] = _report_path(repo_key)
-                    job["verdict"] = str(getattr(report, "verdict", "") or "")
+                    job["verdict"] = str(getattr(report, "verdict", None) or getattr(report, "overall_status", "") or "")
         except Exception as exc:
             logger.exception("Web submission validation failed for %s", repo_spec)
             job["status"] = "error"
@@ -1449,7 +1455,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
           <span class="submit-hint">Public GitHub, Codefloe, Codeberg, GitLab, Forgejo, or Radicle repos</span>
         </div>
         <div class="submit-row">
-          <input id="submitRepo" type="text" aria-label="Repository URL or owner/repo" placeholder="https://github.com/owner/repo, codefloe.com/owner/repo, codeberg.org/..." autocomplete="off" spellcheck="false" />
+          <input id="submitRepo" type="text" aria-label="Repository URL or owner/repo" placeholder="https://github.com/owner/repo, radicle.network/nodes/..., rad:..., codeberg.org/..." autocomplete="off" spellcheck="false" />
           <button class="btn submit-btn" id="submitBtn" type="button">Validate</button>
         </div>
         <p id="submitStatus" class="submit-status" role="status" aria-live="polite"></p>
@@ -1481,6 +1487,20 @@ _INDEX_HTML = _compose(r"""<!doctype html>
           <option value="emulator">Emulators</option>
           <option value="mod">Mods / Plugins</option>
           <option value="core_root">Core Roots</option>
+        </select>
+        <select id="osFilter" aria-label="Platform compatibility">
+          <option value="ALL">All platforms</option>
+          <option value="windows">Windows (Native)</option>
+          <option value="linux_native">Linux (Native)</option>
+          <option value="linux_any">Linux (Native or Proton)</option>
+          <option value="macos">macOS (Metal)</option>
+        </select>
+        <select id="gpuFilter" aria-label="GPU vendor compatibility">
+          <option value="ALL">All GPUs</option>
+          <option value="nvidia">NVIDIA</option>
+          <option value="amd">AMD</option>
+          <option value="intel">Intel</option>
+          <option value="apple">Apple Silicon</option>
         </select>
         <select id="sortBy" aria-label="Sort builds">
           <option value="validated">Sort: last validated</option>
@@ -1574,8 +1594,20 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       ].filter(Boolean).join(", ");
       const when = e.last_validated_at
         ? `${esc(fmtDate(e.last_validated_at))}<small>${esc(ago(e.last_validated_at))}</small>` : '<span class="muted">Never</span>';
-      const tagsHtml = (e.reason_tags || []).length
-        ? `<div class="r-tags">${e.reason_tags.map((t) => `<span class="r-tag t-${esc(t.tone)}">${esc(t.label)}</span>`).join("")}</div>`
+      const compatChips = [];
+      const c = e.compatibility || null;
+      if (c && c.os) {
+        if (c.os.windows === "native") compatChips.push({ label: "Windows", tone: "OTHER" });
+        if (c.os.linux === "native") compatChips.push({ label: "Linux Native", tone: "PASS" });
+        else if (c.os.linux === "wrapper") compatChips.push({ label: "Linux (Proton)", tone: "OTHER" });
+        if (c.os.macos === "native") compatChips.push({ label: "macOS Metal", tone: "PASS" });
+      }
+      if (c && c.gpus && c.gpus.nvidia === "supported" && c.gpus.amd === "none" && c.gpus.intel === "none") {
+        compatChips.push({ label: "NVIDIA-only", tone: "WARN" });
+      }
+      const allTags = (e.reason_tags || []).concat(compatChips);
+      const tagsHtml = allTags.length
+        ? `<div class="r-tags">${allTags.map((t) => `<span class="r-tag t-${esc(t.tone)}">${esc(t.label)}</span>`).join("")}</div>`
         : "";
       return `
         <tr role="row" data-key="${esc(e.repo_key)}">
@@ -1606,6 +1638,8 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       $("search").value = p.get("q") || "";
       pick("statusFilter", "state", "ALL");
       pick("typeFilter", "type", "ALL");
+      pick("osFilter", "os", "ALL");
+      pick("gpuFilter", "gpu", "ALL");
       pick("sortBy", "sort", "validated");
       setVerdict(VERDICTS.includes(p.get("verdict")) ? p.get("verdict") : "ALL");
     }
@@ -1615,6 +1649,8 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       if (activeVerdict !== "ALL") p.set("verdict", activeVerdict);
       if ($("statusFilter").value !== "ALL") p.set("state", $("statusFilter").value);
       if ($("typeFilter").value !== "ALL") p.set("type", $("typeFilter").value);
+      if ($("osFilter").value !== "ALL") p.set("os", $("osFilter").value);
+      if ($("gpuFilter").value !== "ALL") p.set("gpu", $("gpuFilter").value);
       if ($("sortBy").value !== "validated") p.set("sort", $("sortBy").value);
       history.replaceState(null, "", location.pathname + (String(p) ? "?" + p : ""));
     }
@@ -1624,6 +1660,8 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       const q = $("search").value.trim().toLowerCase();
       const state = $("statusFilter").value;
       const repoType = $("typeFilter").value;
+      const osFilter = $("osFilter").value;
+      const gpuFilter = $("gpuFilter").value;
       const sortBy = $("sortBy").value;
       const list = allEntries.filter((e) => {
         if (activeVerdict !== "ALL" && e.verdict !== activeVerdict) return false;
@@ -1631,6 +1669,17 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         if (repoType === "emulator" && e.is_mod === true) return false;
         if (repoType === "mod" && e.is_mod !== true) return false;
         if (repoType === "core_root" && !(e.lineage && e.lineage.is_core_root === true)) return false;
+        if (osFilter !== "ALL") {
+          const os = (e.compatibility && e.compatibility.os) || {};
+          if (osFilter === "windows" && os.windows !== "native") return false;
+          if (osFilter === "linux_native" && os.linux !== "native") return false;
+          if (osFilter === "linux_any" && os.linux !== "native" && os.linux !== "wrapper") return false;
+          if (osFilter === "macos" && os.macos !== "native") return false;
+        }
+        if (gpuFilter !== "ALL") {
+          const gpus = (e.compatibility && e.compatibility.gpus) || {};
+          if (gpus[gpuFilter] !== "supported" && gpus[gpuFilter] !== "partial") return false;
+        }
         return !q || [e.repo_key, e.display_repo, e.host, e.license, e.branch, e.head_sha, e.notes].join(" ").toLowerCase().includes(q);
       }).sort(SORTS[sortBy]);
 
@@ -1678,6 +1727,8 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     $("search").addEventListener("input", debounce(update, 120));
     $("statusFilter").addEventListener("change", update);
     $("typeFilter").addEventListener("change", update);
+    $("osFilter").addEventListener("change", update);
+    $("gpuFilter").addEventListener("change", update);
     $("sortBy").addEventListener("change", update);
     $("refreshBtn").addEventListener("click", loadBuilds);
     $("verdictPills").addEventListener("click", (ev) => {
@@ -1695,7 +1746,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     const openTab = (path) => window.open(path, "_blank", "noopener");
     $("rows").addEventListener("click", (ev) => {
       if (ev.target.id === "clearBtn") {
-        $("search").value = ""; $("statusFilter").value = "ALL"; $("typeFilter").value = "ALL"; setVerdict("ALL"); update(); $("search").focus();
+        $("search").value = ""; $("statusFilter").value = "ALL"; $("typeFilter").value = "ALL"; $("osFilter").value = "ALL"; $("gpuFilter").value = "ALL"; setVerdict("ALL"); update(); $("search").focus();
         return;
       }
       const tr = rowAt(ev);
@@ -2179,6 +2230,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         ["License", !d.license || d.license === "NONE" ? "None detected" : d.license, 1],
         ["Validated", d.last_validated_at ? `${fmtDate(d.last_validated_at)} UTC (${plural(d.validation_count || 0, "run")})` : "Never"],
         ["Files", has(d.files_scanned) ? `${d.files_scanned} scanned · ${d.source_files} source` : "Not recorded", 1],
+        ["Release builds", (d.release_provenance && d.release_provenance.label) || ""],
         ["Resolved source", d.resolved_source || "", 1],
         ["Mirrors", (d.mirrors || []).length ? d.mirrors.map((m) => m.repo_key).join(", ") : "", 1],
         ["Name scan", d.name_scan_complete === false ? "Partial (some files unreadable)" : ""]
@@ -2284,6 +2336,78 @@ _REPORT_HTML = _compose(r"""<!doctype html>
           <div class="item-top">${badge("WARN")}<span>${esc(c.name)}</span></div>
           <div class="item-detail">${inlineMd(c.detail, { prose: false })}</div>
         </div>`).join("");
+      const compatHtml = (() => {
+        const comp = d.compatibility || null;
+        const prov = d.release_provenance || null;
+        const hasComp = comp && ((comp.apis && comp.apis.length) || (comp.os && (comp.os.windows !== "none" || comp.os.linux !== "none" || comp.os.macos !== "none")));
+        if (!hasComp && !(prov && prov.label)) return "";
+        const cards = [];
+        if (comp && comp.os) {
+          const osBadge = (st, nativeLbl, wrapLbl) => st === "native"
+            ? `${badge("PASS")}<code class="chip">${esc(nativeLbl)}</code>`
+            : st === "wrapper"
+              ? `${badge("WARN")}<code class="chip">${esc(wrapLbl)}</code>`
+              : `${badge("OTHER")}<span class="muted">Unsupported</span>`;
+          cards.push(`
+            <div class="item-card">
+              <div class="item-top">
+                <span>Operating Systems</span>
+                <span>Windows:</span> ${osBadge(comp.os.windows, "Native x64", "Wrapper")}
+                <span>· Linux:</span> ${osBadge(comp.os.linux, "Native ELF", "Wine / Proton")}
+                <span>· macOS:</span> ${osBadge(comp.os.macos, "Native Metal", "Wrapper")}
+              </div>
+            </div>`);
+        }
+        if (comp && comp.gpus) {
+          const gpuBadge = (st, name) => st === "supported"
+            ? `${badge("PASS")}<span>${esc(name)}</span>`
+            : st === "partial"
+              ? `${badge("WARN")}<span>${esc(name)} (Partial)</span>`
+              : `${badge("OTHER")}<span class="muted">${esc(name)}</span>`;
+          const apiChips = (comp.apis || []).map((a) => `<code class="chip">${esc(a)}</code>`).join(" ");
+          cards.push(`
+            <div class="item-card">
+              <div class="item-top">
+                <span>GPU Vendors &amp; APIs</span>
+                ${gpuBadge(comp.gpus.nvidia, "NVIDIA")}
+                ${gpuBadge(comp.gpus.amd, "AMD")}
+                ${gpuBadge(comp.gpus.intel, "Intel")}
+                ${gpuBadge(comp.gpus.apple, "Apple Silicon")}
+                ${apiChips}
+              </div>
+            </div>`);
+        }
+        if (comp && ((comp.upscalers && comp.upscalers.length) || comp.min_vram_gb)) {
+          const upChips = (comp.upscalers || []).map((u) => `<code class="chip">${esc(u)}</code>`).join(" ");
+          const vramChip = comp.min_vram_gb
+            ? `<code class="chip">${esc(comp.min_vram_gb)} GB+ VRAM${comp.series_s_mode ? " (Series S 8 GB mode)" : ""}</code>`
+            : "";
+          cards.push(`
+            <div class="item-card">
+              <div class="item-top">
+                <span>Upscalers &amp; VRAM Tier</span>
+                ${vramChip} ${upChips || '<span class="muted">No SDK upscalers detected</span>'}
+              </div>
+            </div>`);
+        }
+        if (prov && prov.label) {
+          const provTone = prov.kind === "ci_release" ? "PASS" : (prov.kind === "manual_releases" ? "WARN" : "OTHER");
+          cards.push(`
+            <div class="item-card">
+              <div class="item-top">${badge(provTone)}<span>Release Provenance</span><code class="chip">${esc(prov.label)}</code></div>
+              ${prov.detail ? `<div class="item-detail">${inlineMd(prov.detail, { prose: false })}</div>` : ""}
+              ${(prov.evidence || []).length ? `<div class="item-loc">${esc(prov.evidence.join(" · "))}</div>` : ""}
+            </div>`);
+        }
+        if (comp && ((comp.notes && comp.notes.length) || (comp.evidence && comp.evidence.length))) {
+          cards.push(`
+            <div class="item-card">
+              ${(comp.notes || []).length ? `<div class="item-detail">${comp.notes.map((n) => inlineMd("• " + n, { prose: false })).join("\n")}</div>` : ""}
+              ${(comp.evidence || []).length ? `<div class="item-loc">Evidence: ${esc(comp.evidence.join(" · "))}</div>` : ""}
+            </div>`);
+        }
+        return cards.join("");
+      })();
       const points = takeaways(d, findings);
       const jsonUrl = "/api/builds/detail?key=" + encodeURIComponent(d.repo_key || "");
       return `
@@ -2336,6 +2460,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         ${d.deep_summary ? panel("Deep Analysis Summary", mdToHtml(d.deep_summary)) : ""}
         ${d.notes ? panel("Ledger Notes", mdToHtml(d.notes)) : ""}
         ${d.remediation ? panel("Remediation", mdToHtml(d.remediation)) : ""}
+        ${panel("Platform & Hardware Compatibility", compatHtml)}
         ${panel("Launch Default Settings", settings, (d.default_settings || []).length)}
         ${panel("Security Capabilities", caps, (d.security_capabilities || []).length)}
         ${panel("Full Findings", `

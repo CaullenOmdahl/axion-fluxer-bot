@@ -1,0 +1,593 @@
+"""Whole-repository trust surface, release provenance, and platform/GPU compatibility audit.
+
+Why a single whole-repository pass:
+- `name_scan.scan_repository` already reads every text file of the fetched commit into `RepoFiles`
+  (zlib-compressed in memory) via one `git cat-file --batch` stream.
+- Running capability, malware, release-provenance, and OS/GPU compatibility detection over that
+  complete snapshot eliminates the 8–20 file sampling blind spot at zero extra Git or HTTP cost.
+
+Ownership/threading:
+- Pure, stateless functions. Callers may invoke from the asyncio loop or a worker thread; each file
+  is decompressed one at a time so peak memory overhead stays bounded to a single source file.
+- INVARIANT: repository text is untrusted data. No file is checked out or executed, and all output
+  fields are plain strings/booleans/ints that the web dashboard escapes before rendering.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Iterator
+
+# Paths excluded from runtime capability/malware heuristics so unit-test fixtures, documentation,
+# static websites, and vendored third-party trees do not produce false capability/malware flags.
+_NON_RUNTIME_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|benches|docs?|docs_public|site|site-tests|examples?|fixtures?|testdata|"
+    r"third[_-]?party|vendor|external)(?:/|$)"
+    r"|(?:^|/)(?:test_[^/]+|[^/]+_tests?\.[A-Za-z0-9]+|[^/]+\.spec\.[jt]s)$",
+    re.IGNORECASE,
+)
+_DOC_OR_LOCK_EXT_RE = re.compile(
+    r"\.(?:md|txt|rst|adoc|svg|png|jpg|jpeg|gif|webp|ico|woff2?|ttf|otf|lock|html|css)$",
+    re.IGNORECASE,
+)
+_CI_WORKFLOW_PATH_RE = re.compile(
+    r"^(?:\.(?:github|forgejo|gitea)/workflows/[^/]+\.ya?ml|\.gitlab-ci\.ya?ml)$",
+    re.IGNORECASE,
+)
+_CODE_SCAN_EXT_RE = re.compile(
+    r"\.(?:rs|c|cc|cpp|cxx|h|hpp|hh|mm|m|metal|swift|cs|py|ts|js|mjs|cjs|go|zig|ps1|sh|bat|cmd|toml|ya?ml|json|cmake)$"
+    r"|(?:^|/)(?:CMakeLists\.txt|Makefile|Dockerfile)$",
+    re.IGNORECASE,
+)
+
+# --- Whole-Repo Trust & Capability Patterns ---
+_CAP_NATIVE_CODE_RE = re.compile(
+    r'crate-type\s*=\s*\[[^\]]*"(?:cdylib|dylib)"|\bDllMain\b|#\[(?:unsafe\()?no_mangle(?:\))?\]|\bextern\s+"(?:system|C)"',
+    re.IGNORECASE,
+)
+_CAP_HOOK_MEM_RE = re.compile(
+    r"\b(?:MinHook|detour|retour|VirtualProtect|WriteProcessMemory|ReadProcessMemory|"
+    r"SetWindowsHookEx[AW]?|GetAsyncKeyState|CreateRemoteThread)\b|ptr::write",
+    re.IGNORECASE,
+)
+_CAP_HOOK_PATH_RE = re.compile(
+    r"(?:^|/)[^/]*(?:hooks?|inject(?:or)?)\.(?:rs|c|cc|cpp|h|hpp)$",
+    re.IGNORECASE,
+)
+_CAP_NETWORK_RE = re.compile(
+    r"(?:WinHttp|WinInet)"
+    r"|\b(?:reqwest|ureq|httpx|aiohttp|urllib|TcpStream|HttpClient)\b"
+    r"|requests\.(?:get|post|put)\s*\(|fetch\s*\(|api\.github\.com/repos/",
+    re.IGNORECASE,
+)
+_CAP_SHELL_RE = re.compile(
+    r"\b(?:ShellExecute(?:Ex)?[AW]?|CreateProcess[AW]?)\b|Command::new\s*\("
+    r"|subprocess\.(?:Popen|run|call|check_output)|os\.system\s*\(",
+    re.IGNORECASE,
+)
+# Windowless/detached workers or OS autostart hooks that outlive a visible app window.
+_CAP_DETACHED_BG_RE = re.compile(
+    r"\b(?:CREATE_NO_WINDOW|DETACHED_PROCESS)\b|0x0800_?0000"
+    r"|CurrentVersion\\+Run\b|\bschtasks(?:\.exe)?\b|\bCreateService[AW]\b",
+    re.IGNORECASE,
+)
+# UAC elevation or privileged GPU-driver / HKLM system configuration writes.
+_CAP_ADMIN_DRIVER_RE = re.compile(
+    r"\b(?:NvAPI_DRS_SetSetting|nvapi_QueryInterface)\b"
+    r'|requireAdministrator|\bverb\s*[:=][^\n]{0,40}"runas"|\bShellExecute[^\n]{0,80}"runas"'
+    r"|--elevated\b|\bHKEY_LOCAL_MACHINE\b[^\n]{0,120}\bRegSetValueEx[AW]?\b",
+    re.IGNORECASE,
+)
+# Runtime self-updater or executable/SDK binary fetchers (outside `.github/` CI scripts).
+_CAP_UPDATER_RE = re.compile(
+    r"releases/latest/download/|releases/download/[^\s\"')]+?\.(?:exe|dll|zip|tar\.gz|AppImage|msi)\b"
+    r"|\b(?:auto_update|self_update|tauri_plugin_updater)\b",
+    re.IGNORECASE,
+)
+
+# High-confidence malware / credential-stealer patterns for whole-repo non-test source lines.
+_WHOLE_MALWARE_OBFUSCATION_RE = re.compile(
+    r"(?:powershell|pwsh)[^\n]{0,120}\s-(?:enc|encodedcommand)\s+[A-Za-z0-9+/=]{20,}"
+    r"|\bFromBase64String\s*\([^\n]{24,}\)[^\n]{0,80}\b(?:Invoke-Expression|iex)\b"
+    r"|\b(?:curl|wget)\s+[^\n|]{4,120}\|\s*(?:sudo\s+)?(?:ba)?sh\b"
+    r"|\bstratum\+(?:tcp|ssl)://",
+    re.IGNORECASE,
+)
+_WHOLE_CREDENTIAL_STEALER_RE = re.compile(
+    r"(?:Discord|discordcanary|discordptb)[/\\]+Local Storage[/\\]+leveldb"
+    r"|Google[/\\]+Chrome[/\\]+User Data[/\\]+Default[/\\]+Login Data"
+    r"|api/webhooks/\d{15,22}/[A-Za-z0-9_-]{50,}",
+    re.IGNORECASE,
+)
+
+# --- Release Provenance Patterns ---
+_CI_RELEASE_PUBLISH_RE = re.compile(
+    r"\b(?:softprops/action-gh-release|ncipollo/release-action|tauri-apps/tauri-action|"
+    r"goreleaser/goreleaser-action|actions/attest-build-provenance|release-cli)\b"
+    r"|\bgh\s+release\s+(?:create|upload)\b",
+    re.IGNORECASE,
+)
+_CI_LEGACY_ONLY_RE = re.compile(
+    r"signed on the owner's PC|manual runs never publish|tags:\s*\[\s*'v1\.\*",
+    re.IGNORECASE,
+)
+_LOCAL_RELEASE_SCRIPT_RE = re.compile(
+    r"(?:^|/)(?:engine-release|native-release|stable)\.json$"
+    r"|(?:^|/)(?:finish_release\.ps1|preparar_github\.py|signed_components\.py)$",
+    re.IGNORECASE,
+)
+
+# --- Platform & GPU Compatibility Patterns ---
+_API_D3D12_RE = re.compile(
+    r"\b(?:D3D12CreateDevice|ID3D12Device|ID3D12CommandQueue|D3D12Core\.dll|Direct3D12)\b",
+)
+_API_VULKAN_RE = re.compile(
+    r"\b(?:vkCreateDevice|vkCreateInstance|VK_KHR_swapchain|VK_API_VERSION_1_[23])\b"
+    r"|\bash::vk\b|\bvulkanalia\b",
+)
+_API_METAL_RE = re.compile(
+    r"\b(?:MTLCreateSystemDefaultDevice|MTLCommandQueue|MTLRenderPipelineDescriptor|CAMetalLayer)\b"
+    r"|\bobjc2[_-]metal\b",
+)
+_API_AMDGPU_DRM_RE = re.compile(
+    r"\b(?:DRM_IOCTL_AMDGPU|amdgpu_cs_submit|AMDGPU_INFO_DEV_INFO|axion[-_]amdgpu)\b",
+)
+
+_HOST_WINDOWS_RE = re.compile(
+    r"\b(?:VK_KHR_win32_surface|CreateWindowEx[AW]|x86_64-pc-windows-msvc|RegisterClassEx[AW])\b"
+    r'|\bwindows(?:-sys)?\s*=\s*(?:\{|")',
+)
+_HOST_LINUX_NATIVE_RE = re.compile(
+    r"\b(?:VK_KHR_wayland_surface|VK_KHR_xcb_surface|VK_KHR_xlib_surface|UFFDIO_REGISTER|"
+    r"PAGEMAP_SCAN|userfaultfd|DRM_IOCTL_AMDGPU|x86_64-unknown-linux-gnu)\b"
+    r'|target_os\s*=\s*"linux"',
+)
+_HOST_LINUX_WRAPPER_RE = re.compile(
+    r"\b(?:umu-run|wine_get_version|vkd3d-proton|PROTON_PATH|STEAM_COMPAT_DATA_PATH)\b",
+    re.IGNORECASE,
+)
+_HOST_MACOS_NATIVE_RE = re.compile(
+    r"\b(?:MTLCreateSystemDefaultDevice|CAMetalLayer|VK_EXT_metal_surface|VK_MVK_macos_surface|"
+    r"aarch64-apple-darwin)\b"
+    r'|\bobjc2[_-]metal\b|target_os\s*=\s*"macos"',
+)
+_HOST_MACOS_WRAPPER_RE = re.compile(
+    r"\b(?:gameportingtoolkit|d3dmetal|crossover|whisky)\b",
+    re.IGNORECASE,
+)
+
+# Vendor lock-in & multi-engine signals
+_NVIDIA_ONLY_TEXT_RE = re.compile(
+    r"\bNVIDIA\s+Edition\b|only\s+(?:for|supports?)\s+NVIDIA\s+(?:cards?|GPUs?)"
+    r"|Suspect\s+Classic\s+for\s+NVIDIA|REQUIRED_HEAP_MB\s*:\s*u32\s*=\s*2048",
+    re.IGNORECASE,
+)
+_NVIDIA_VENDOR_GATE_RE = re.compile(
+    r"vendor(?:_id)?\s*[!=]=\s*0x10de\b",
+    re.IGNORECASE,
+)
+_MULTI_VENDOR_GPU_RE = re.compile(
+    r"0x1002\b|0x8086\b|\bpc\.features\.native\b|\bbuild-native\.ps1\b"
+    r"|\bsupports_gather_bias_lod_amd\b|\bVK_DRIVER_ID_",
+    re.IGNORECASE,
+)
+
+# Upscalers / Frame-Gen (verified from SDK/code bindings, ignoring README badges)
+_UPSCALER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("DLSS", re.compile(r"\b(?:nvngx_dlss\.dll|sl\.dlss\.dll|NVSDK_NGX_D3D12_CreateFeature|NVSDK_NGX_VULKAN_CreateFeature)\b", re.IGNORECASE)),
+    ("DLSS-FG", re.compile(r"\b(?:nvngx_dlssg\.dll|sl\.dlss_g\.dll|slDLSSGSetOptions)\b", re.IGNORECASE)),
+    ("DLSS-RR", re.compile(r"\b(?:nvngx_dlssd\.dll|NVSDK_NGX_Feature_RayReconstruction)\b", re.IGNORECASE)),
+    ("FSR", re.compile(r"\b(?:amd_fidelityfx_upscaler|ffxFsr[234]ContextCreate|FfxFsr[23]Context)\b", re.IGNORECASE)),
+    ("FSR-FG", re.compile(r"\b(?:amd_fidelityfx_framegeneration|FrameGenMode::Fsr31|ffxFsr3ConfigureFrameGeneration)\b", re.IGNORECASE)),
+    ("XeSS", re.compile(r"\b(?:libxess\.dll|xessD3D12CreateContext|xessVKCreateContext)\b", re.IGNORECASE)),
+    ("MetalFX", re.compile(r"\b(?:MTLFXTemporalScaler|MTLFXSpatialScaler|objc2[_-]metal[_-]fx)\b", re.IGNORECASE)),
+)
+
+_SERIES_S_PROFILE_RE = re.compile(
+    r"""(?:--console["',\s]+|ConsoleProfile::|["'])series[-_]s\b""",
+    re.IGNORECASE,
+)
+_WORKSPACE_VERSION_RE = re.compile(r'^\s*version\s*=\s*"(\d+)\.(\d+)\.(\d+)', re.MULTILINE)
+
+
+def iter_repo_texts(
+    repo_files: Any,
+    fallback: dict[str, str] | None = None,
+) -> Iterator[tuple[str, str]]:
+    """Yield `(path, text)` across `RepoFiles` (or a `dict[str, str]`) plus any `fallback` files."""
+    seen: set[str] = set()
+    if repo_files is not None:
+        if isinstance(repo_files, dict):
+            for path, text in repo_files.items():
+                if isinstance(text, str):
+                    seen.add(path)
+                    yield path, text
+        elif hasattr(repo_files, "files") and hasattr(repo_files, "text"):
+            for path in list(repo_files.files.keys()):
+                text = repo_files.text(path)
+                if text is not None:
+                    seen.add(path)
+                    yield path, text
+    if fallback:
+        for path, text in fallback.items():
+            if path not in seen and isinstance(text, str):
+                yield path, text
+
+
+def _is_comment_or_regex_def(stripped: str) -> bool:
+    """True for comment lines or regex pattern literals (avoids self-flagging security scanners)."""
+    if stripped.startswith(("//", "#", "*", "/*", "///", "//!", "--")):
+        return True
+    if "re.compile(" in stripped or "Regex::new(" in stripped:
+        return True
+    return False
+
+
+def detect_whole_repo_trust(
+    tree_paths: list[str],
+    repo_files: Any,
+    fallback: dict[str, str] | None = None,
+) -> tuple[list[tuple[str, str]], dict[str, Any], list[tuple[str, str, str]]]:
+    """Audit all repository files for high-privilege OS capabilities, release provenance, and malware.
+
+    Returns `(security_capabilities, release_provenance, extra_security_findings)` where each
+    extra security finding is `(severity, location, detail)`.
+    """
+    has_native = False
+    has_hooks = False
+    has_network = False
+    has_shell = False
+    has_prebuilt = False
+    detached_loc = ""
+    admin_loc = ""
+    updater_loc = ""
+
+    ci_publish_workflows: list[str] = []
+    ci_legacy_gated: list[str] = []
+    local_release_markers: list[str] = []
+    major_versions: set[int] = set()
+    extra_findings: list[tuple[str, str, str]] = []
+
+    for path in tree_paths:
+        low = path.lower()
+        if any(low.endswith(ext) for ext in (".asi", ".dll", ".exe", ".so", ".dylib")):
+            has_native = True
+            has_prebuilt = True
+        elif any(low.endswith(ext) for ext in (".msi", ".cab", ".zip", ".7z", ".rar")):
+            has_prebuilt = True
+        if _CAP_HOOK_PATH_RE.search(path) and not _NON_RUNTIME_PATH_RE.search(path):
+            has_hooks = True
+        if _LOCAL_RELEASE_SCRIPT_RE.search(path):
+            local_release_markers.append(path)
+
+    for path, text in iter_repo_texts(repo_files, fallback):
+        low = path.lower()
+        base = low.rsplit("/", 1)[-1]
+        if base in ("cargo.toml", "package.json", "pyproject.toml") and not _NON_RUNTIME_PATH_RE.search(path):
+            for vm in _WORKSPACE_VERSION_RE.finditer(text[:4000]):
+                major_versions.add(int(vm.group(1)))
+
+        if _CI_WORKFLOW_PATH_RE.match(path):
+            if _CI_RELEASE_PUBLISH_RE.search(text):
+                if _CI_LEGACY_ONLY_RE.search(text):
+                    ci_legacy_gated.append(path)
+                else:
+                    ci_publish_workflows.append(path)
+            elif _CI_LEGACY_ONLY_RE.search(text):
+                ci_legacy_gated.append(path)
+            continue
+
+        if _DOC_OR_LOCK_EXT_RE.search(low) or not _CODE_SCAN_EXT_RE.search(path):
+            continue
+        is_non_runtime = bool(_NON_RUNTIME_PATH_RE.search(path)) or low.startswith(".github/")
+
+        if not is_non_runtime:
+            if not has_native and _CAP_NATIVE_CODE_RE.search(text):
+                has_native = True
+            if not has_hooks and _CAP_HOOK_MEM_RE.search(text):
+                has_hooks = True
+            if not has_network and _CAP_NETWORK_RE.search(text):
+                has_network = True
+            if not has_shell and _CAP_SHELL_RE.search(text):
+                has_shell = True
+            if not detached_loc and _CAP_DETACHED_BG_RE.search(text):
+                for idx, ln in enumerate(text.splitlines(), start=1):
+                    if not _is_comment_or_regex_def(ln.strip()) and _CAP_DETACHED_BG_RE.search(ln):
+                        detached_loc = f"{path}:{idx}"
+                        break
+            if not admin_loc and _CAP_ADMIN_DRIVER_RE.search(text):
+                for idx, ln in enumerate(text.splitlines(), start=1):
+                    if not _is_comment_or_regex_def(ln.strip()) and _CAP_ADMIN_DRIVER_RE.search(ln):
+                        admin_loc = f"{path}:{idx}"
+                        break
+            if not updater_loc and _CAP_UPDATER_RE.search(text):
+                for idx, ln in enumerate(text.splitlines(), start=1):
+                    if not _is_comment_or_regex_def(ln.strip()) and _CAP_UPDATER_RE.search(ln):
+                        updater_loc = f"{path}:{idx}"
+                        break
+
+            # Whole-repo malware & credential-stealer check (fast whole-text prefilter first).
+            if _WHOLE_MALWARE_OBFUSCATION_RE.search(text) or _WHOLE_CREDENTIAL_STEALER_RE.search(text):
+                for idx, ln in enumerate(text.splitlines(), start=1):
+                    stripped = ln.strip()
+                    if not stripped or _is_comment_or_regex_def(stripped):
+                        continue
+                    if _WHOLE_MALWARE_OBFUSCATION_RE.search(stripped):
+                        extra_findings.append((
+                            "FAIL",
+                            f"{path}:{idx}",
+                            f"Obfuscated or piped remote execution pattern: `{stripped[:90]}`",
+                        ))
+                    elif _WHOLE_CREDENTIAL_STEALER_RE.search(stripped):
+                        extra_findings.append((
+                            "FAIL",
+                            f"{path}:{idx}",
+                            f"Credential/token/webhook exfiltration indicator: `{stripped[:90]}`",
+                        ))
+
+    # Classify release provenance deterministically from workflow & updater configuration.
+    if ci_publish_workflows and not (ci_legacy_gated and max(major_versions or {1}) >= 2):
+        provenance = {
+            "kind": "ci_release",
+            "label": "CI-Automated Releases",
+            "detail": f"Release artifacts are built and published via in-repo CI workflow (`{ci_publish_workflows[0]}`).",
+            "evidence": ci_publish_workflows[:3],
+        }
+    elif ci_legacy_gated or local_release_markers or updater_loc:
+        ev = [*ci_legacy_gated, *local_release_markers, *([updater_loc] if updater_loc else [])][:3]
+        provenance = {
+            "kind": "manual_releases",
+            "label": "Owner-Built Releases (Outside CI)",
+            "detail": (
+                "Release binaries are built/signed outside public CI workflows; Git source audits "
+                "cannot verify prebuilt release downloads match the audited commit."
+            ),
+            "evidence": ev,
+        }
+    else:
+        provenance = {
+            "kind": "source_only",
+            "label": "Source / Local Build",
+            "detail": "No external binary auto-updater or non-CI release manifest detected in the repository.",
+            "evidence": [],
+        }
+
+    caps: list[tuple[str, str]] = []
+    if has_native:
+        caps.append(("Native DLL/ASI", "runs unsandboxed inside the process with full OS user privileges"))
+    if has_hooks:
+        caps.append(("Memory / Hooks", "reads/patches game memory or hooks OS/input APIs"))
+    if has_network:
+        caps.append(("Outbound Network", "makes outbound HTTP/network calls (e.g. update checks or SDK fetches)"))
+    if has_shell:
+        caps.append(("Shell / Subprocess", "launches external programs, browser URLs, or shell commands"))
+    if detached_loc:
+        caps.append((
+            "Detached Background Worker",
+            f"spawns windowless background processes (`CREATE_NO_WINDOW` / detached at `{detached_loc}`) "
+            "that can continue using CPU/VRAM after windows close",
+        ))
+    if admin_loc:
+        caps.append((
+            "Admin / Driver Mutation",
+            f"requests Administrator elevation (UAC) or modifies system/GPU driver profiles (`{admin_loc}`)",
+        ))
+    if updater_loc:
+        caps.append((
+            "Self-Updater / Binary Fetch",
+            f"downloads executable updates or third-party SDK DLLs over the network (`{updater_loc}`)",
+        ))
+    if has_prebuilt:
+        caps.append(("Prebuilt Binaries", "tracks compiled binaries/archives in Git that cannot be verified against source"))
+    if provenance["kind"] == "manual_releases":
+        ev_note = f" (`{provenance['evidence'][0]}`)" if provenance["evidence"] else ""
+        caps.append((
+            "Owner-Built Releases",
+            f"prebuilt release downloads are built/uploaded outside public CI{ev_note} — build from source for full verification",
+        ))
+
+    return caps, provenance, extra_findings
+
+
+def detect_platform_compatibility(
+    tree_paths: list[str],
+    repo_files: Any,
+    fallback: dict[str, str] | None = None,
+    *,
+    is_mod: bool = False,
+) -> dict[str, Any]:
+    """Infer supported host OSes (native vs Wine/Proton wrapper), GPU vendors, APIs, and VRAM floor.
+
+    INVARIANT (native-graphics-api-gate):
+    - D3D12 exists natively only on Windows. A runner whose sole graphics backend is D3D12 can never
+      be classified as `linux = "native"` or `macos = "native"`, even if it ships a native Linux
+      launcher GUI (e.g. Tauri) that invokes `umu-run` / Proton / Wine.
+    """
+    api_ev: dict[str, str] = {}
+    win_ev = ""
+    linux_native_ev = ""
+    linux_wrap_ev = ""
+    mac_native_ev = ""
+    mac_wrap_ev = ""
+    nv_only_ev = ""
+    multi_vendor_ev = ""
+    series_s_ev = ""
+    upscalers_found: dict[str, str] = {}
+
+    for path in tree_paths:
+        low = path.lower()
+        if low.endswith((".asi", ".vcxproj", ".sln")) and not win_ev:
+            win_ev = path
+        if ("proton" in low or "umu" in low) and not _NON_RUNTIME_PATH_RE.search(path) and not linux_wrap_ev:
+            linux_wrap_ev = path
+        if low.endswith(".metal") and not _NON_RUNTIME_PATH_RE.search(path):
+            api_ev.setdefault("Metal", path)
+            if not mac_native_ev:
+                mac_native_ev = path
+
+    for path, text in iter_repo_texts(repo_files, fallback):
+        low = path.lower()
+        base = low.rsplit("/", 1)[-1]
+        is_readme = base in ("readme.md", "readme.txt")
+        if is_readme:
+            if not nv_only_ev and _NVIDIA_ONLY_TEXT_RE.search(text[:6000]):
+                nv_only_ev = path
+            continue
+
+        if _DOC_OR_LOCK_EXT_RE.search(low) or not _CODE_SCAN_EXT_RE.search(path):
+            continue
+        if _NON_RUNTIME_PATH_RE.search(path):
+            continue
+
+        def _cite(pattern: re.Pattern[str]) -> str:
+            if not pattern.search(text):
+                return ""
+            for idx, ln in enumerate(text.splitlines(), start=1):
+                if not _is_comment_or_regex_def(ln.strip()) and pattern.search(ln):
+                    return f"{path}:{idx}"
+            return ""
+
+        if "D3D12" not in api_ev:
+            loc = _cite(_API_D3D12_RE)
+            if loc:
+                api_ev["D3D12"] = loc
+        if "Vulkan" not in api_ev:
+            loc = _cite(_API_VULKAN_RE)
+            if loc:
+                api_ev["Vulkan"] = loc
+        if "Metal" not in api_ev:
+            loc = _cite(_API_METAL_RE)
+            if loc:
+                api_ev["Metal"] = loc
+        if "AMD Direct DRM" not in api_ev:
+            loc = _cite(_API_AMDGPU_DRM_RE)
+            if loc:
+                api_ev["AMD Direct DRM"] = loc
+
+        if not win_ev:
+            win_ev = _cite(_HOST_WINDOWS_RE)
+        if not linux_native_ev:
+            linux_native_ev = _cite(_HOST_LINUX_NATIVE_RE)
+        if not linux_wrap_ev:
+            linux_wrap_ev = _cite(_HOST_LINUX_WRAPPER_RE)
+        if not mac_native_ev:
+            mac_native_ev = _cite(_HOST_MACOS_NATIVE_RE)
+        if not mac_wrap_ev:
+            mac_wrap_ev = _cite(_HOST_MACOS_WRAPPER_RE)
+
+        if not nv_only_ev:
+            nv_only_ev = _cite(_NVIDIA_ONLY_TEXT_RE) or _cite(_NVIDIA_VENDOR_GATE_RE)
+        if not multi_vendor_ev:
+            multi_vendor_ev = _cite(_MULTI_VENDOR_GPU_RE)
+        if not series_s_ev:
+            series_s_ev = _cite(_SERIES_S_PROFILE_RE)
+
+        for up_label, up_re in _UPSCALER_PATTERNS:
+            if up_label not in upscalers_found:
+                loc = _cite(up_re)
+                if loc:
+                    upscalers_found[up_label] = loc
+
+    apis = [name for name in ("D3D12", "Vulkan", "Metal", "AMD Direct DRM") if name in api_ev]
+    upscalers = [name for name, _ in _UPSCALER_PATTERNS if name in upscalers_found]
+
+    # Resolve OS support under the native-graphics-api invariant.
+    has_win_graphics = ("D3D12" in api_ev) or ("Vulkan" in api_ev and bool(win_ev))
+    has_linux_graphics = ("Vulkan" in api_ev) or ("AMD Direct DRM" in api_ev)
+    has_mac_graphics = ("Metal" in api_ev) or ("Vulkan" in api_ev and bool(mac_native_ev))
+
+    if is_mod:
+        os_windows = "native" if (win_ev or "D3D12" in api_ev or not (linux_native_ev or mac_native_ev)) else "none"
+        os_linux = "native" if linux_native_ev else ("wrapper" if linux_wrap_ev else "none")
+        os_macos = "native" if mac_native_ev else ("wrapper" if mac_wrap_ev else "none")
+    else:
+        os_windows = "native" if (has_win_graphics or (win_ev and not apis)) else "none"
+        if has_linux_graphics and (linux_native_ev or not win_ev):
+            os_linux = "native"
+        elif linux_wrap_ev:
+            os_linux = "wrapper"
+        else:
+            os_linux = "none"
+
+        if has_mac_graphics and mac_native_ev:
+            os_macos = "native"
+        elif mac_wrap_ev:
+            os_macos = "wrapper"
+        else:
+            os_macos = "none"
+
+    # Resolve GPU vendor matrix.
+    notes: list[str] = []
+    has_cross_api = ("D3D12" in api_ev) or ("Vulkan" in api_ev)
+    amd_drm_only = ("AMD Direct DRM" in api_ev) and not has_cross_api and ("Metal" not in api_ev)
+
+    if amd_drm_only:
+        gpu_nvidia, gpu_amd, gpu_intel = "none", "supported", "none"
+        notes.append("Direct Linux amdgpu DRM backend only (requires supported AMD Radeon GPU).")
+    elif has_cross_api:
+        has_alt_vendor = bool(multi_vendor_ev) or ("FSR" in upscalers_found and "Vulkan" in api_ev)
+        if nv_only_ev and not has_alt_vendor:
+            gpu_nvidia, gpu_amd, gpu_intel = "supported", "none", "none"
+            notes.append(f"NVIDIA-locked build (`{nv_only_ev}`); AMD and Intel GPUs are not supported.")
+        elif nv_only_ev and has_alt_vendor:
+            gpu_nvidia, gpu_amd, gpu_intel = "supported", "supported", "supported"
+            notes.append(
+                f"Multi-engine / hybrid vendor support: includes an NVIDIA-locked path (`{nv_only_ev}`) "
+                f"alongside cross-vendor GPU support (`{multi_vendor_ev}`)."
+            )
+        else:
+            gpu_nvidia, gpu_amd, gpu_intel = "supported", "supported", "supported"
+    elif is_mod and os_windows == "native":
+        gpu_nvidia = "supported"
+        gpu_amd = "none" if nv_only_ev and not multi_vendor_ev else "supported"
+        gpu_intel = "none" if nv_only_ev and not multi_vendor_ev else "supported"
+    else:
+        gpu_nvidia, gpu_amd, gpu_intel = "none", "none", "none"
+
+    gpu_apple = "supported" if ("Metal" in api_ev or os_macos == "native") else "none"
+
+    if os_linux == "wrapper":
+        notes.append(f"Linux runs the Windows binary through Wine/Proton (`{linux_wrap_ev}`); no native Linux graphics backend.")
+    if "AMD Direct DRM" in api_ev and has_cross_api:
+        notes.append(f"Includes a bare-metal Linux AMD direct DRM backend (`{api_ev['AMD Direct DRM']}`).")
+
+    series_s_mode = bool(series_s_ev)
+    min_vram_gb: int | None = None
+    if not is_mod and (apis or os_windows == "native" or os_linux == "native" or os_macos == "native"):
+        min_vram_gb = 8 if series_s_mode else 12
+
+    evidence: list[str] = []
+    for loc in (
+        *api_ev.values(),
+        win_ev,
+        linux_native_ev,
+        linux_wrap_ev,
+        mac_native_ev,
+        nv_only_ev,
+        multi_vendor_ev,
+        series_s_ev,
+    ):
+        if loc and loc not in evidence:
+            evidence.append(loc)
+        if len(evidence) >= 6:
+            break
+
+    return {
+        "os": {
+            "windows": os_windows,
+            "linux": os_linux,
+            "macos": os_macos,
+        },
+        "gpus": {
+            "nvidia": gpu_nvidia,
+            "amd": gpu_amd,
+            "intel": gpu_intel,
+            "apple": gpu_apple,
+        },
+        "apis": apis,
+        "upscalers": upscalers,
+        "series_s_mode": series_s_mode,
+        "min_vram_gb": min_vram_gb,
+        "notes": notes,
+        "evidence": evidence,
+    }

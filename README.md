@@ -6,7 +6,7 @@ Published publicly for full transparency into how **`Axion Validator` (`!validat
 
 ## Axion Validator (`@Axion !validate <repo>`)
 
-Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owner/repo[/tree/branch]`), **GitLab** (`https://gitlab.com/group/[subgroup/]repo[/-/tree/branch]`, plus self-hosted `gitlab.*` instances), **Forgejo/Gitea** hosts (**Codeberg** `codeberg.org`, **Codefloe** `codefloe.com`, etc.), and **Radicle** (`https://app.radicle.xyz/nodes/<seed>/rad:<rid>`, `https://<seed>/rad:<rid>`, or bare `rad:<rid>`).
+Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owner/repo[/tree/branch]`), **GitLab** (`https://gitlab.com/group/[subgroup/]repo[/-/tree/branch]`, plus self-hosted `gitlab.*` instances), **Forgejo/Gitea** hosts (**Codeberg** `codeberg.org`, **Codefloe** `codefloe.com`, etc.), and **Radicle** (`https://radicle.network/nodes/<seed>/rad:<rid>` including URL-encoded `rad%3A...` links, `https://app.radicle.xyz/nodes/<seed>/rad:<rid>`, `https://<seed>/rad:<rid>`, or bare `rad:<rid>` with automatic multi-seed discovery across `seed.radicle.xyz`, `oak.radicle.garden`, `iris.radicle.xyz`, etc.).
 
 ### Deterministic Scoring Rubric (`bot/repo_validator.py`)
 
@@ -39,7 +39,11 @@ Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owne
    - A built-in anchor that is no longer online is compared through saved line hashes (`bot/anchor_snapshot.py`), which hold no source code.
    - Exact Git blob-SHA matches count as `100%` shared; modified files matching normalized paths (handling nested directories and renamed crate prefixes) have their top 12 largest files fetched and **line-diffed** (ignoring blank lines, comments, and bare `{}` syntax).
 
-4. **Where results appear:**
+4. **Whole-Repo Trust Surface, Release Provenance & Platform Compatibility (`bot/platform_compat.py`):**
+   - **Whole-repo security & capability audit:** Scans every unpacked text file in the repository (not just the 8–20 file sample) for high-privilege capabilities — including **Detached Background Workers** (`CREATE_NO_WINDOW` / post-exit helpers), **Admin / Driver Mutation** (UAC elevation, `NvAPI_DRS_SetSetting`, `HKLM` writes), **Self-Updaters / Binary Fetchers**, **Native DLL/ASI**, **Memory / Hooks**, and **Release Provenance** (`CI-Automated Releases` vs `Owner-Built Releases (Outside CI)` vs `Source / Local Build`).
+   - **Platform & Hardware Compatibility Matrix:** Deterministically detects host OS support (**Windows Native**, **Linux Native ELF** vs **Linux via Wine/Proton Wrapper**, **macOS Native Metal**), GPU vendor support (**NVIDIA**, **AMD**, **Intel**, **Apple Silicon** — including single-vendor lock-in vs multi-engine support), graphics APIs (`D3D12`, `Vulkan`, `Metal`, `AMD Direct DRM`), SDK upscalers (`DLSS`, `FSR`, `XeSS`, `MetalFX`), and VRAM floor (`8 GB Series S` profile vs `12 GB+`), with dashboard filters (`#osFilter`, `#gpuFilter`).
+
+5. **Where results appear:**
    - In a channel, a short card shows the scores, verdict and main points. A thread on it holds the full report: every topic at full length and up to 150 findings, with the number left out stated.
    - Where threads are not possible (direct messages, inside a thread, missing permission), one card shows the complete text instead, or the report follows in the messages below it when it is too long for one card.
 

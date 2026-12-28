@@ -27,11 +27,11 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 
-from . import anchor_snapshot, default_settings, name_scan, source_resolver
+from . import anchor_snapshot, default_settings, name_scan, platform_compat, source_resolver
 from .deepseek import DeepSeekClient
 from .fluxer_client import split_message
 from .git_source import GitError, GitRepo, RepoFile, default_branch as remote_default_branch, find_commit, private_access, remote_refs
@@ -106,6 +106,14 @@ _RADICLE_SPEC_RE = re.compile(
     r"^radicle://([A-Za-z0-9.-]+(?::\d+)?)/(rad:[A-Za-z0-9]{10,64})(?:@([A-Za-z0-9_./-]+))?$"
 )
 _DEFAULT_RADICLE_SEED = "seed.radicle.xyz"
+# Public community Radicle seed nodes probed automatically when a bare `rad:<rid>` is not on `seed.radicle.xyz`.
+_FALLBACK_RADICLE_SEEDS: tuple[str, ...] = (
+    "oak.radicle.garden",
+    "iris.radicle.xyz",
+    "ash.radicle.garden",
+    "maple.radicle.garden",
+    "seed.radicle.garden",
+)
 _VALIDATE_CMD_RE = re.compile(
     r"(?:^|\s)!validate(?:\s+(.*))?$",
     re.IGNORECASE,
@@ -394,7 +402,7 @@ def _digest(*parts: str) -> str:
 
 # Taken from the code itself, so changing a rule, price or prompt cannot leave old results in use.
 # Two values because reading the launch settings is by far the dearest part: other changes keep it.
-_RULES = _digest(*(Path(__file__).with_name(n).read_text("utf-8") for n in ("repo_validator.py", "name_scan.py", "anchor_snapshot.py", "git_source.py", "lineage.py")))
+_RULES = _digest(*(Path(__file__).with_name(n).read_text("utf-8") for n in ("repo_validator.py", "name_scan.py", "anchor_snapshot.py", "git_source.py", "lineage.py", "platform_compat.py")))
 _SETTINGS_RULES = _digest(
     Path(__file__).with_name("default_settings.py").read_text("utf-8"), inspect.getsource(DeepSeekClient.investigate)
 )
@@ -484,6 +492,10 @@ class ValidationReport:
     parent_spec: str = ""
     # Canonical URL of the mirror target when source was resolved from a different repository.
     resolved_target_spec: str = ""
+    # Release binary build provenance (`ci_release`, `manual_releases`, or `source_only`).
+    release_provenance: dict[str, Any] = field(default_factory=dict)
+    # Whole-repo host OS, GPU vendor, graphics API, upscaler, and VRAM compatibility matrix.
+    compatibility: dict[str, Any] = field(default_factory=dict)
 
     @property
     def overall_status(self) -> str:
@@ -633,6 +645,8 @@ def _validation_report_to_dict(report: ValidationReport) -> dict[str, Any]:
         "resolved_source": report.resolved_source,
         "parent_spec": report.parent_spec,
         "resolved_target_spec": report.resolved_target_spec,
+        "release_provenance": dict(report.release_provenance or {}),
+        "compatibility": dict(report.compatibility or {}),
     }
 
 
@@ -711,6 +725,8 @@ def _validation_report_from_dict(data: dict[str, Any]) -> ValidationReport:
         resolved_source=str(data.get("resolved_source") or ""),
         parent_spec=str(data.get("parent_spec") or ""),
         resolved_target_spec=str(data.get("resolved_target_spec") or ""),
+        release_provenance=dict(data["release_provenance"]) if isinstance(data.get("release_provenance"), dict) else {},
+        compatibility=dict(data["compatibility"]) if isinstance(data.get("compatibility"), dict) else {},
     )
 
 
@@ -872,23 +888,34 @@ def parse_validate_options(
 
     # Forgiving URL normalization:
     # - Strip query strings (`?tab=...`), fragments (`#readme`), and trailing punctuation.
+    # - Decode percent-encoded path tokens (`rad%3Az3Lp...` copied from `radicle.network` address bars).
     # - Prepend `https://` for schemeless host URLs (`github.com/a/b`, `codeberg.org/a/b`,
     #   `www.github.com/a/b`, `codefloe.com/a/b`, `radicle.network/nodes/...`, etc.).
     # - Normalize `www.github.com` / `www.gitlab.com` and strip common browser subpages
     #   (`/releases/...`, `/issues`, `/pulls`, `/commits/...`, `/blob/...`, `/actions`, `/wiki`).
-    repo_token = repo_token.split("#", 1)[0].split("?", 1)[0].rstrip("/.,;)")
+    repo_token = unquote(repo_token.split("#", 1)[0].split("?", 1)[0]).rstrip("/.,;)")
     if not re.match(r"^(?:https?://|radicle://|rad:)", repo_token, re.IGNORECASE):
         first_seg = repo_token.split("/", 1)[0]
         if "/" in repo_token and "." in first_seg and not first_seg.startswith("."):
             repo_token = f"https://{repo_token}"
     repo_token = re.sub(r"^https?://www\.(github\.com|gitlab\.com)/", r"https://\1/", repo_token, flags=re.IGNORECASE)
-    if re.match(r"^https?://", repo_token, re.IGNORECASE) and "/nodes/" not in repo_token:
-        repo_token = re.sub(
-            r"/(?:-/)?(?:releases|issues|pulls|pull|merge_requests|actions|commits|commit|wiki|tags|branches|packages|blob|raw)(?:/.*)?$",
-            "",
-            repo_token,
-            flags=re.IGNORECASE,
-        )
+    if re.match(r"^https?://", repo_token, re.IGNORECASE):
+        if "/nodes/" in repo_token:
+            # Strip Radicle web-explorer subpages (`/patches`, `/issues`, `/commits`, `/activity`, `/remotes`)
+            # so pasting any tab from `radicle.network/nodes/<seed>/rad:...` resolves cleanly.
+            repo_token = re.sub(
+                r"(/nodes/[^/]+/rad:[A-Za-z0-9]{10,64})/(?:patches|issues|commits|commit|activity|remotes|history|blobs)(?:/.*)?$",
+                r"\1",
+                repo_token,
+                flags=re.IGNORECASE,
+            )
+        else:
+            repo_token = re.sub(
+                r"/(?:-/)?(?:releases|issues|pulls|pull|merge_requests|actions|commits|commit|wiki|tags|branches|packages|blob|raw)(?:/.*)?$",
+                "",
+                repo_token,
+                flags=re.IGNORECASE,
+            )
 
     # Accept Radicle explorer/seed/RID links, GitHub `owner/repo[@branch]`,
     # or `https://<forgejo-or-gitea-host>/owner/repo[/src/branch/<branch>]`.
@@ -1391,7 +1418,10 @@ def scan_tree_and_files(
                         )
                     )
 
-    report.security_capabilities = detect_security_capabilities(tree_paths, file_contents)
+    caps, prov, _extra = platform_compat.detect_whole_repo_trust(tree_paths, file_contents)
+    report.security_capabilities = caps or detect_security_capabilities(tree_paths, file_contents)
+    report.release_provenance = prov
+    report.compatibility = platform_compat.detect_platform_compatibility(tree_paths, file_contents, is_mod=False)
     return report
 
 
@@ -1593,7 +1623,10 @@ def scan_mod_tree_and_files(
                     )
                 )
 
-    report.security_capabilities = detect_security_capabilities(tree_paths, file_contents)
+    caps, prov, _extra = platform_compat.detect_whole_repo_trust(tree_paths, file_contents)
+    report.security_capabilities = caps or detect_security_capabilities(tree_paths, file_contents)
+    report.release_provenance = prov
+    report.compatibility = platform_compat.detect_platform_compatibility(tree_paths, file_contents, is_mod=True)
     cap_names = {name for name, _ in report.security_capabilities}
     # Surface unsandboxed native/hooked mods honestly:
     # - Offline, source-only native/hook mod -> 1 WARN (20/100) for unsandboxed user-level execution.
@@ -1917,6 +1950,85 @@ def _settings_lines(report: ValidationReport, limit: int = 12) -> str:
     return "\n".join(rows[:limit]) + more
 
 
+def apply_whole_repo_audit(
+    report: ValidationReport,
+    scan: name_scan.NameScan,
+    file_contents: dict[str, str],
+    tree_paths: list[str],
+) -> None:
+    """Upgrade security capabilities, release provenance, malware checks, and platform compatibility
+    from the 8–20 file sample to the full unpacked `NameScan.files` snapshot."""
+    scanned_total = len(scan.files.files)
+    if scanned_total > report.files_scanned:
+        report.files_scanned = scanned_total
+
+    caps, prov, extra_sec = platform_compat.detect_whole_repo_trust(
+        tree_paths, scan.files, fallback=file_contents,
+    )
+    if caps:
+        report.security_capabilities = caps
+    report.release_provenance = prov
+    report.compatibility = platform_compat.detect_platform_compatibility(
+        tree_paths, scan.files, fallback=file_contents, is_mod=report.is_mod,
+    )
+
+    existing_locs = {f.location for f in report.findings if f.category == "security"}
+    for severity, location, detail in extra_sec:
+        if location not in existing_locs:
+            existing_locs.add(location)
+            report.findings.append(
+                Finding(category="security", severity=severity, location=location, detail=detail)
+            )
+
+
+def _compat_summary_text(report: ValidationReport) -> str:
+    """Format a concise Markdown summary of detected OS, GPU vendor, API, and provenance data."""
+    comp = report.compatibility or {}
+    os_map = comp.get("os") if isinstance(comp.get("os"), dict) else {}
+    gpu_map = comp.get("gpus") if isinstance(comp.get("gpus"), dict) else {}
+    apis = comp.get("apis") or []
+    upscalers = comp.get("upscalers") or []
+    notes = comp.get("notes") or []
+
+    os_parts: list[str] = []
+    if os_map.get("windows") == "native":
+        os_parts.append("Windows (Native)")
+    if os_map.get("linux") == "native":
+        os_parts.append("Linux (Native)")
+    elif os_map.get("linux") == "wrapper":
+        os_parts.append("Linux (Wine/Proton)")
+    if os_map.get("macos") == "native":
+        os_parts.append("macOS (Native Metal)")
+    elif os_map.get("macos") == "wrapper":
+        os_parts.append("macOS (Wrapper)")
+
+    gpu_labels = [
+        lbl for key, lbl in (("nvidia", "NVIDIA"), ("amd", "AMD"), ("intel", "Intel"), ("apple", "Apple Silicon"))
+        if gpu_map.get(key) in ("supported", "partial")
+    ]
+    if not os_parts and not gpu_labels and not apis:
+        return ""
+
+    lines: list[str] = []
+    if os_parts:
+        lines.append("• **Platforms:** " + ", ".join(os_parts))
+    if gpu_labels:
+        api_suffix = f" ({', '.join(f'`{a}`' for a in apis)})" if apis else ""
+        lines.append("• **GPUs & Backends:** " + ", ".join(gpu_labels) + api_suffix)
+    if upscalers:
+        vram_note = f" · `{comp.get('min_vram_gb')} GB+` VRAM floor" if comp.get("min_vram_gb") else ""
+        lines.append("• **Upscalers / Tier:** " + ", ".join(f"`{u}`" for u in upscalers) + vram_note)
+    elif comp.get("min_vram_gb"):
+        s_note = " (`series-s` 8 GB profile supported)" if comp.get("series_s_mode") else ""
+        lines.append(f"• **VRAM Floor:** `{comp['min_vram_gb']} GB+`{s_note}")
+    prov = report.release_provenance or {}
+    if prov.get("label"):
+        lines.append(f"• **Release Provenance:** {prov['label']}")
+    for note in notes[:2]:
+        lines.append(f"• **Note:** {note}")
+    return "\n".join(lines)
+
+
 def apply_name_scan(report: ValidationReport, scan: name_scan.NameScan) -> None:
     """Add the game-name result to a report: one finding however many mentions there are."""
     report.name_scan_complete = scan.complete
@@ -1958,14 +2070,20 @@ def _eli5_summary(report: ValidationReport) -> str:
         bullets.append(
             f"• **Security threat:** flagged {len(sec)} high-risk pattern(s) ({sample}{extra}) — **do not run** without auditing."
         )
-    elif cap_names and (report.is_mod or "Prebuilt Binaries" in cap_names):
+    elif cap_names and (
+        report.is_mod
+        or "Prebuilt Binaries" in cap_names
+        or "Detached Background Worker" in cap_names
+        or "Admin / Driver Mutation" in cap_names
+        or "Owner-Built Releases" in cap_names
+    ):
         cap_list = ", ".join(f"**{n}**" for n in cap_names)
         trust_note = (
-            "Runs unsandboxed with your full OS user permissions; prebuilt releases cannot be verified against source — build from source or only run if you trust the dev and their GitHub account."
-            if ("Native DLL/ASI" in cap_names or "Memory / Hooks" in cap_names or "Prebuilt Binaries" in cap_names)
+            "Runs unsandboxed with your full OS user permissions; prebuilt releases built outside CI cannot be verified against source — build from source or only run if you trust the maintainer."
+            if ("Native DLL/ASI" in cap_names or "Memory / Hooks" in cap_names or "Prebuilt Binaries" in cap_names or "Owner-Built Releases" in cap_names)
             else "Runs unsandboxed under your user account — review scripts/network calls before running."
         )
-        bullets.append(f"• **Security & Trust:** {cap_list}. No active malware found in sampled source. {trust_note}")
+        bullets.append(f"• **Security & Trust:** {cap_list}. No active malware found in repository source. {trust_note}")
     elif sec:
         sample = ", ".join(f"`{f.location}`" for f in sec[:2])
         extra = f" (+{len(sec) - 2} more)" if len(sec) > 2 else ""
@@ -2108,6 +2226,7 @@ def format_validation_details(report: ValidationReport) -> list[dict[str, Any]]:
         findings.append(f"- *…and {len(ordered) - _MAX_LISTED_FINDINGS} more finding(s).*")
     topics = [
         ("Summary", _eli5_summary(report)),
+        ("Platform & Compatibility", _compat_summary_text(report)),
         ("All Findings", "\n".join(findings)),
         ("Launch Quality Settings", _settings_lines(report, 100) if report.default_settings and not report.is_mod else ""),
         ("Codebase Overlap", "" if report.is_mod else _overlap_text(report)),
@@ -2220,6 +2339,10 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
 
     if report.default_settings:
         fields += _sections("Launch Quality Settings", _settings_lines(report))
+
+    compat_txt = _compat_summary_text(report)
+    if compat_txt:
+        fields += _sections("Platform & Compatibility", compat_txt)
 
     overlap = _overlap_text(report)
     if overlap:
@@ -2360,8 +2483,9 @@ class PublicRepoValidator:
         tree_paths: list[str],
         source_blobs: list[tuple[str, str, int]],
     ) -> ValidationReport:
-        """Add the name scan and the AI parts, reusing what is still valid, then store the result."""
+        """Add the name scan, whole-repo trust/compatibility audit, and AI parts, then store the result."""
         apply_name_scan(report, scan)
+        apply_whole_repo_audit(report, scan, file_contents, tree_paths)
         saved = run.saved
         settings_files = _digest(*sorted(scan.files.files))
         reuse = None
@@ -3017,14 +3141,19 @@ class PublicRepoValidator:
             )
 
         # Radicle HTTP seed node (`radicle://<seed>/rad:<rid>[@<ref>]` or direct URL/RID)
+        rad_spec_m = _RADICLE_SPEC_RE.match(repo_slug)
         rad_m = (
-            _RADICLE_SPEC_RE.match(repo_slug)
+            rad_spec_m
             or _RADICLE_APP_RE.match(repo_slug)
             or _RADICLE_SEED_RE.match(repo_slug)
         )
         if rad_m:
+            seed_l = rad_m.group(1).lower()
+            # `parse_validate_options` normalizes bare `rad:<rid>` inputs to `radicle://seed.radicle.xyz/rad:<rid>`;
+            # enable multi-seed fallback when `radicle://seed.radicle.xyz/...` is passed (while explicit
+            # `https://seed.radicle.xyz/...` URLs keep strict single-seed behavior).
             return await self._validate_radicle(
-                seed_host=rad_m.group(1).lower(),
+                seed_host=seed_l,
                 rid=rad_m.group(2),
                 requested_ref=(rad_m.group(3) or "").strip("/"),
                 deep=deep,
@@ -3033,6 +3162,7 @@ class PublicRepoValidator:
                 mode=mode,
                 allow_mod_scans=allow_mod_scans,
                 dev_mode=dev_mode,
+                allow_seed_fallback=bool(rad_spec_m and seed_l == _DEFAULT_RADICLE_SEED),
             )
         rad_uri_m = _RADICLE_URI_RE.match(repo_slug)
         if rad_uri_m:
@@ -3046,6 +3176,7 @@ class PublicRepoValidator:
                 mode=mode,
                 allow_mod_scans=allow_mod_scans,
                 dev_mode=dev_mode,
+                allow_seed_fallback=True,
             )
 
         # Parse host, owner/repo (or GitLab group/sub/repo), and optional `@branch`
@@ -3524,6 +3655,26 @@ class PublicRepoValidator:
             allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
         )
 
+    def _radicle_seed_candidates(self, primary_seed: str) -> list[str]:
+        """Ordered seed hosts to probe: only `primary_seed` when explicitly chosen, or public fallbacks for bare RIDs."""
+        seed_l = primary_seed.lower()
+        if seed_l != _DEFAULT_RADICLE_SEED:
+            return [seed_l]
+        seeds: list[str] = [seed_l]
+        if self._cache_store is not None and hasattr(self._cache_store, "list_ledger_entries"):
+            try:
+                for entry in self._cache_store.list_ledger_entries(limit=500):
+                    rk = str(getattr(entry, "repo_key", "") or "").lower()
+                    eh = str(getattr(entry, "host", "") or "").lower()
+                    if rk.startswith("radicle://") and eh and eh not in seeds and source_resolver.is_safe_public_host(eh):
+                        seeds.append(eh)
+            except Exception:
+                pass
+        for fb in _FALLBACK_RADICLE_SEEDS:
+            if fb not in seeds:
+                seeds.append(fb)
+        return seeds
+
     async def _validate_radicle(
         self,
         *,
@@ -3536,25 +3687,62 @@ class PublicRepoValidator:
         mode: str = "auto",
         allow_mod_scans: bool = True,
         dev_mode: bool = False,
+        allow_seed_fallback: bool = False,
     ) -> ValidationReport:
-        """Validate a public Radicle repository: details from the seed's JSON API, files through git."""
-        explorer_url = f"https://app.radicle.xyz/nodes/{seed_host}/{rid}"
+        """Validate a public Radicle repository: details from the seed's JSON API, files through git.
+
+        When `allow_seed_fallback` is True (e.g. a bare `rad:<rid>` submission that defaulted to
+        `seed.radicle.xyz`), automatically probes known public community seed nodes (`oak.radicle.garden`,
+        `iris.radicle.xyz`, etc.) on HTTP 404 or seed connection error.
+        """
+        candidates = self._radicle_seed_candidates(seed_host) if allow_seed_fallback else [seed_host.lower()]
         headers = {
             "Accept": "application/json",
             "User-Agent": "axion-fluxer-bot-validator/1.0",
         }
+        meta_resp: httpx.Response | None = None
+        resolved_seed = candidates[0]
+        tried_seeds: list[str] = []
         async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
-            meta_resp = await client.get(f"https://{seed_host}/api/v1/repos/{rid}")
-            if meta_resp.status_code == 404:
+            for cand_seed in candidates:
+                tried_seeds.append(cand_seed)
+                try:
+                    resp = await client.get(f"https://{cand_seed}/api/v1/repos/{rid}")
+                except httpx.HTTPError as exc:
+                    logger.debug("Radicle seed probe failed on %s for %s: %s", cand_seed, rid, exc)
+                    if len(candidates) == 1:
+                        explorer_url = f"https://radicle.network/nodes/{cand_seed}/{rid}"
+                        return ValidationReport(
+                            repo=rid, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                            host=cand_seed, url=explorer_url,
+                            error=f"Radicle seed `{cand_seed}` could not be reached.",
+                        )
+                    continue
+                if resp.status_code == 404 and len(candidates) > 1:
+                    continue
+                meta_resp = resp
+                resolved_seed = cand_seed
+                break
+
+            seed_host = resolved_seed
+            explorer_url = f"https://radicle.network/nodes/{seed_host}/{rid}"
+            if meta_resp is None or meta_resp.status_code == 404:
+                seeds_str = ", ".join(f"`{s}`" for s in tried_seeds[:3])
+                more_str = f" (+{len(tried_seeds) - 3} more)" if len(tried_seeds) > 3 else ""
+                hint = (
+                    f" Paste the full `https://radicle.network/nodes/<seed>/{rid}` link if it lives on a custom seed."
+                    if len(tried_seeds) > 1
+                    else ""
+                )
                 return ValidationReport(
                     repo=rid, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
                     host=seed_host, url=explorer_url,
-                    error=f"Radicle repository not found on `{seed_host}` (or not seeded publicly).",
+                    error=f"Radicle repository not found on {seeds_str}{more_str} (or not seeded publicly).{hint}",
                 )
             if meta_resp.status_code == 451:
                 return ValidationReport(
-                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
-                    host=host,
+                    repo=rid, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=seed_host, url=explorer_url,
                     error="Repository unavailable due to a DMCA / legal takedown (HTTP 451).",
                 )
             if meta_resp.status_code >= 400:
@@ -3670,6 +3858,8 @@ async def _run_deep_audit(
         if report.security_capabilities
         else "None detected"
     )
+    compat_prompt = _compat_summary_text(report)
+    compat_block = f"Platform & Release Provenance:\n{compat_prompt}\n" if compat_prompt else ""
     prior_context = ""
     if previous_summary:
         head = f" at prior commit {previous_head[:12]}" if previous_head else ""
@@ -3710,8 +3900,8 @@ async def _run_deep_audit(
         has_fidelity_issues = report.fidelity_score < 100 and not report.default_settings
         has_dmca_issues = report.dmca_risk_score > 0
         bullet_specs = [
-            "• **Security & Trust (ELI5):** Note any malware/RCE red flags, unsandboxed native/shell/network capabilities, auto-updaters, telemetry, or crash reporting (explain in plain English what users are trusting, or state cleanly if none were spotted in sampled files).",
-            "• **Novel / Upstream:** What makes this build notable or how it differs from upstream (or if it's a thin fork/patchset).",
+            "• **Security & Trust (ELI5):** Note any malware/RCE red flags, unsandboxed native/shell/network capabilities, detached background workers (`CREATE_NO_WINDOW`), admin/driver mutations, auto-updaters, or owner-uploaded non-CI releases (explain in plain English what users are trusting, or state cleanly if none were spotted in repository source).",
+            "• **Novel / Upstream:** What makes this build notable, its OS/GPU platform support, and how it differs from upstream (or if it's a thin fork/patchset).",
         ]
         if has_fidelity_issues and has_dmca_issues:
             bullet_specs.append(
@@ -3735,6 +3925,7 @@ async def _run_deep_audit(
             f"Audit public repo `{report.repo}` (license: `{report.license_spdx}`, {report.tree_entries} files, {report.source_files} src).\n"
             f"Codebase overlap: {overlap_text}\n"
             f"Detected Security Capabilities: {caps_text}\n"
+            f"{compat_block}"
             f"Top-level layout: {layout_summary or '(unknown)'}\n"
             f"Deterministic findings:\n{findings_text}\n\n"
             f"README excerpt:\n{readme_excerpt or '(none)'}\n\n"

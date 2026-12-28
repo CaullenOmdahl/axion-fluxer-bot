@@ -49,6 +49,8 @@ HARD_BLOCKED_DOMAINS: frozenset[str] = frozenset({
 PUBLIC_ALLOWED_DOMAINS: frozenset[str] = frozenset({
     "github.com", "gist.github.com", "raw.githubusercontent.com",
     "codefloe.com", "codeberg.org", "gitlab.com",
+    # Radicle explorers & public seed domains + public Axion Validator dashboard
+    "radicle.network", "radicle.xyz", "radicle.garden", "builds.dumawtf.com",
     "docs.fluxer.app", "docs.fluxer.com", "fluxer.app", "fluxer.com",
     "doc.rust-lang.org", "crates.io", "docs.rs", "rust-lang.org",
     "registry.khronos.org", "vulkan.org", "khronos.org",

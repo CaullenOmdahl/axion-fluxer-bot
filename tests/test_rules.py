@@ -67,6 +67,9 @@ class TestRulesFilter(unittest.TestCase):
             "https://codefloe.com/owner/project",
             "https://codeberg.org/owner/project",
             "https://gitlab.com/owner/project",
+            "https://radicle.network/nodes/oak.radicle.garden/rad%3Az3LpR11DDTA6XyYrPfBAXGt4DGCho",
+            "https://app.radicle.xyz/nodes/seed.radicle.xyz/rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho",
+            "https://builds.dumawtf.com/report/github.com/AxionRuntime/Axion",
         ):
             res = evaluate_message(
                 f"Check out {url}",

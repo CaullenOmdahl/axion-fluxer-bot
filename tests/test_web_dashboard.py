@@ -97,6 +97,8 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn(b'href="/lineage"', html_resp)
         self.assertIn(b"Submit a Repository to Validate", html_resp)
         self.assertIn(b'id="typeFilter"', html_resp)
+        self.assertIn(b'id="osFilter"', html_resp)
+        self.assertIn(b'id="gpuFilter"', html_resp)
         self.assertIn(b'value="emulator"', html_resp)
         self.assertIn(b'value="mod"', html_resp)
         self.assertIn(b'value="core_root"', html_resp)
@@ -332,6 +334,19 @@ class WebDashboardTests(unittest.TestCase):
         # Unsupported method DELETE -> 405
         r_405 = handle_request(self.memory, "DELETE", "/api/submit", submitter=submitter)
         self.assertTrue(r_405.startswith(b"HTTP/1.1 405 Method Not Allowed"))
+
+        # Browser-copied URL-encoded Radicle link (`rad%3A...` on `radicle.network`) -> 202 Accepted
+        r_rad = handle_request(
+            self.memory,
+            "POST",
+            "/api/submit",
+            body=b'{"repo":"https://radicle.network/nodes/oak.radicle.garden/rad%3Az3LpR11DDTA6XyYrPfBAXGt4DGCho"}',
+            client_ip="5.6.7.8",
+            submitter=submitter,
+        )
+        self.assertTrue(r_rad.startswith(b"HTTP/1.1 202 Accepted"))
+        rad_job = json.loads(r_rad.split(b"\r\n\r\n", 1)[1])
+        self.assertEqual(rad_job["repo"], "radicle://oak.radicle.garden/rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho")
 
     def test_relocated_repo_collapses_into_target(self) -> None:
         self._add("old-widget")

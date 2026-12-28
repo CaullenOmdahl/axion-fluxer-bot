@@ -279,6 +279,23 @@ class RepoValidatorTests(unittest.TestCase):
             ),
             f"radicle://oak.radicle.garden/{rid}",
         )
+        # Browser-copied URLs from `radicle.network` percent-encode `rad:` as `rad%3A` (307 redirect)
+        self.assertEqual(
+            parse_validate_command(
+                "!validate https://radicle.network/nodes/oak.radicle.garden/rad%3Az3LpR11DDTA6XyYrPfBAXGt4DGCho"
+            ),
+            "radicle://oak.radicle.garden/rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho",
+        )
+        self.assertEqual(
+            parse_validate_command(
+                "!validate https://radicle.network/nodes/oak.radicle.garden/rad%3Az3LpR11DDTA6XyYrPfBAXGt4DGCho/patches"
+            ),
+            "radicle://oak.radicle.garden/rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho",
+        )
+        self.assertEqual(
+            parse_validate_command("!validate rad%3Az3LpR11DDTA6XyYrPfBAXGt4DGCho"),
+            "radicle://seed.radicle.xyz/rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho",
+        )
 
     def test_parse_gitlab_codeberg_and_codefloe_urls(self) -> None:
         # GitLab (standard, nested subgroup, `/-/tree/<branch>`, and self-hosted `gitlab.*`)
@@ -764,6 +781,92 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         keys = [e["repo_key"] for e in payload["entries"]]
         self.assertIn("github.com/neworg/widget", keys)
         self.assertNotIn("github.com/oldowner/widget", keys)
+
+    async def test_bare_radicle_rid_falls_back_to_community_seeds(self) -> None:
+        rid = "rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho"
+        self.hosts.commit("oak.radicle.garden/z3LpR11DDTA6XyYrPfBAXGt4DGCho", {"src/main.rs": "fn main() {}\n"})
+        self.details = {
+            "visibility": {"type": "public"},
+            "payloads": {"xyz.radicle.project": {"data": {"name": "WingVIn", "defaultBranch": "main", "description": "Windows port"}}},
+        }
+        self.answer = lambda req: 200 if req.url.host == "oak.radicle.garden" and req.url.path == f"/api/v1/repos/{rid}" else 404
+
+        parsed_spec = parse_validate_command(f"!validate {rid}")
+        assert parsed_spec is not None
+        report = await PublicRepoValidator(cache_store=self.store).validate(parsed_spec)
+
+        self.assertEqual(report.error, "")
+        self.assertEqual(report.host, "oak.radicle.garden")
+        self.assertEqual(report.repo, f"WingVIn ({rid})")
+        self.assertEqual(report.url, f"https://radicle.network/nodes/oak.radicle.garden/{rid}")
+
+    async def test_whole_repo_trust_provenance_and_platform_compatibility(self) -> None:
+        # Commit >10 files so non-priority files outside the 8-file sample still get audited via NameScan.files.
+        files = {f"crates/filler_{i}/src/lib.rs": f"pub fn f_{i}() -> u32 {{ {i} }}\n" for i in range(12)}
+        files.update({
+            "Cargo.toml": '[package]\nname = "suspect-runner"\nversion = "3.0.1"\n',
+            ".github/workflows/publish.yml": (
+                "name: Publish\non:\n  push:\n    # From 2.0.0 on, releases are signed on the owner's PC.\n"
+                "    tags: ['v1.*.*']\njobs:\n  rel:\n    steps:\n      - run: gh release upload\n"
+            ),
+            "launcher/src-tauri/engine-release.json": '{"version": "3.0.1"}\n',
+            "launcher/src-tauri/src/update.rs": (
+                'const URL: &str = "https://github.com/example/app/releases/latest/download/app.exe";\n'
+                'fn fetch() { let _ = reqwest::Client::new(); }\n'
+            ),
+            "launcher/src-tauri/src/native.rs": (
+                'fn bg() { std::process::Command::new("worker").creation_flags(0x0800_0000); }\n'
+            ),
+            "launcher/linux/proton.py": 'def run():\n    return ["umu-run", "app.exe"]\n',
+            "engine/src/nvprofile.rs": (
+                'pub const REQUIRED_HEAP_MB: u32 = 2048;\n'
+                'fn set_drs() { let _ = "NvAPI_DRS_SetSetting"; }\n'
+            ),
+            "engine/src/d3d.rs": (
+                'fn init() { let _ = "D3D12CreateDevice"; let _ = "CreateWindowExW"; '
+                'let _ = "nvngx_dlss.dll"; let _ = "amd_fidelityfx_upscaler"; }\n'
+            ),
+            "engine/src/gpu.rs": 'fn check(v: u32) -> bool { v == 0x1002 || v == 0x8086 }\n',
+        })
+        self.hosts.commit(self.APP, files)
+        report = await self._run()
+
+        self.assertGreaterEqual(report.files_scanned, 20)
+        cap_names = {n for n, _ in report.security_capabilities}
+        self.assertIn("Detached Background Worker", cap_names)
+        self.assertIn("Admin / Driver Mutation", cap_names)
+        self.assertIn("Self-Updater / Binary Fetch", cap_names)
+        self.assertIn("Owner-Built Releases", cap_names)
+        self.assertEqual(report.release_provenance.get("kind"), "manual_releases")
+
+        # D3D12-only engine with umu-run/Proton wrapper is Windows native + Linux wrapper (never Linux native).
+        self.assertEqual(report.compatibility["os"], {"windows": "native", "linux": "wrapper", "macos": "none"})
+        self.assertEqual(report.compatibility["gpus"]["nvidia"], "supported")
+        self.assertEqual(report.compatibility["gpus"]["amd"], "supported")
+        self.assertIn("D3D12", report.compatibility["apis"])
+        self.assertIn("DLSS", report.compatibility["upscalers"])
+        self.assertIn("FSR", report.compatibility["upscalers"])
+
+        # Cross-platform clean-room runner (Vulkan + D3D12 + Metal + AMD Direct DRM + Series S 8 GB profile)
+        cross = scan_tree_and_files(
+            "example/cross",
+            "main",
+            "Apache-2.0",
+            ["crates/vk/src/lib.rs", "crates/metal/src/lib.rs", "crates/amdgpu/src/drm.rs", "crates/cli/src/main.rs"],
+            {
+                "crates/vk/src/lib.rs": 'fn vk() { let _ = "vkCreateDevice"; let _ = "VK_KHR_win32_surface"; let _ = "VK_KHR_wayland_surface"; }',
+                "crates/metal/src/lib.rs": 'fn mtl() { let _ = "MTLCreateSystemDefaultDevice"; let _ = "CAMetalLayer"; }',
+                "crates/amdgpu/src/drm.rs": 'fn drm() { let _ = "DRM_IOCTL_AMDGPU"; }',
+                "crates/cli/src/main.rs": 'const P: &str = "--console series-s";',
+            },
+        )
+        self.assertEqual(cross.compatibility["os"], {"windows": "native", "linux": "native", "macos": "native"})
+        self.assertEqual(
+            cross.compatibility["gpus"],
+            {"nvidia": "supported", "amd": "supported", "intel": "supported", "apple": "supported"},
+        )
+        self.assertTrue(cross.compatibility["series_s_mode"])
+        self.assertEqual(cross.compatibility["min_vram_gb"], 8)
 
 
 if __name__ == "__main__":
