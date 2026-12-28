@@ -16,7 +16,6 @@ from bot.repo_validator import (
     compute_blob_overlap,
     format_help_embed,
     format_validation_embed,
-    format_validation_report,
     has_anchor_admin_role,
     has_validator_role,
     is_help_command,
@@ -867,6 +866,148 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(cross.compatibility["series_s_mode"])
         self.assertEqual(cross.compatibility["min_vram_gb"], 8)
+
+    async def test_lightweight_backfill_offline_dmca_and_live_active_repos(self) -> None:
+        import json as _json
+        from bot.web_dashboard import build_dashboard_payload
+
+        # 1. Seed an archived `dmca_removed` cache + ledger entry with pre-3f00d49 payload (no compatibility).
+        dmca_rep = ValidationReport(
+            repo="larpcity/larp",
+            default_branch="main",
+            license_spdx="MIT",
+            files_scanned=10,
+            tree_entries=4,
+            host="github.com",
+            url="https://github.com/larpcity/larp",
+            source_files=4,
+        )
+        dmca_payload = _json.dumps({
+            "report": repo_validator._validation_report_to_dict(dmca_rep),
+            "source_blobs": [
+                ["crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp", "1" * 40],
+                ["crates/larp-core/src/wine.rs", "2" * 40],
+                ["crates/larp-gpu/src/dlss.rs", "3" * 40],
+                ["crates/larp-gpu/src/fsr.rs", "4" * 40],
+            ],
+            "unfinished": [],
+            "rules": "legacy",
+            "settings_rules": "legacy",
+            "settings_files": "legacy",
+            "anchors": {},
+            "meta": "",
+        })
+        self.store.put_validation_cache(
+            cache_key='["github.com","larpcity/larp","main",true,"auto","m","deadbeef"]',
+            scope_key='["github.com","larpcity/larp","main",true,"auto","m"]',
+            host="github.com",
+            repo="larpcity/larp",
+            branch="main",
+            head_sha="deadbeef" * 5,
+            payload=dmca_payload,
+            max_entries=256,
+        )
+        self.store.record_ledger_validation(
+            repo_key="github.com/larpcity/larp",
+            display_repo="larpcity/larp",
+            host="github.com",
+            url="https://github.com/larpcity/larp",
+            verdict="FAIL",
+            fidelity=80,
+            dmca_risk=100,
+            novel_pct=50.0,
+            license_spdx="MIT",
+            branch="main",
+            head_sha="deadbeef" * 5,
+            validated_at=1700000000,
+        )
+        self.store.set_ledger_status(
+            repo_key="github.com/larpcity/larp",
+            display_repo="larpcity/larp",
+            host="github.com",
+            url="https://github.com/larpcity/larp",
+            status="dmca_removed",
+            notes="Archived DMCA takedown",
+        )
+
+        # 2. Commit and validate an active GitHub repo and an active case-sensitive Radicle repo.
+        self.hosts.commit(self.APP, {
+            "Cargo.toml": '[package]\nname = "cross-vk"\nversion = "0.2.0"\nlicense = "Apache-2.0"\n',
+            ".github/workflows/release.yml": "name: Rel\njobs:\n  b:\n    steps:\n      - uses: softprops/action-gh-release@v2\n",
+            "crates/vk/src/lib.rs": 'pub fn init() { let _ = "vkCreateDevice"; let _ = "VK_KHR_win32_surface"; let _ = "VK_KHR_wayland_surface"; }\n',
+            "crates/cli/src/main.rs": 'pub const ARG: &str = "--console series-s";\n',
+        })
+        await self._run()
+
+        rid = "rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho"
+        self.hosts.commit("oak.radicle.garden/z3LpR11DDTA6XyYrPfBAXGt4DGCho", {
+            "src/main.rs": (
+                'fn main() { let _ = "D3D12CreateDevice"; let _ = "CreateWindowExW"; '
+                'std::process::Command::new("bg").creation_flags(0x0800_0000); }\n'
+            ),
+        })
+        self.details = {
+            "visibility": {"type": "public"},
+            "payloads": {"xyz.radicle.project": {"data": {"name": "WingVIn", "defaultBranch": "main", "description": "Runner"}}},
+        }
+        self.answer = lambda req: 200 if req.url.host == "oak.radicle.garden" and req.url.path == f"/api/v1/repos/{rid}" else 404
+        await PublicRepoValidator(cache_store=self.store).validate(f"radicle://oak.radicle.garden/{rid}")
+
+        # Simulate pre-3f00d49 cached rows by stripping `compatibility`, `release_provenance`, and `files_scanned`.
+        for ck, _h, _r, _b, _sha, pl, _ts in self.store.iter_validation_cache_entries():
+            d = _json.loads(pl)
+            d["report"]["compatibility"] = {}
+            d["report"]["release_provenance"] = {}
+            d["report"]["files_scanned"] = 1
+            self.store.update_validation_cache_payload(ck, _json.dumps(d))
+
+        self.reads = 0
+        self.summaries = 0
+        validator = PublicRepoValidator(cache_store=self.store)
+
+        # Pass 1: Instant offline backfill enriches all 3 cached rows with 0 network/LLM calls.
+        self.assertEqual(validator.backfill_offline_cache_metadata(), 3)
+        self.assertEqual(validator.backfill_offline_cache_metadata(), 0)
+
+        by_key_pass1 = {
+            e["repo_key"]: e
+            for e in build_dashboard_payload(self.store, include_findings=True)["entries"]
+        }
+        dmca_item = by_key_pass1["github.com/larpcity/larp"]
+        self.assertTrue(dmca_item["compatibility"]["offline_inferred"])
+        self.assertEqual(dmca_item["compatibility"]["os"], {"windows": "native", "linux": "wrapper", "macos": "none"})
+        self.assertIn("D3D12", dmca_item["compatibility"]["apis"])
+        self.assertIn("DLSS", dmca_item["compatibility"]["upscalers"])
+        self.assertIn("FSR", dmca_item["compatibility"]["upscalers"])
+        self.assertEqual(dmca_item["validation_count"], 1)
+        self.assertEqual(dmca_item["last_validated_at"], 1700000000)
+
+        # Pass 2: Shallow-git pass upgrades the 2 active repos (including mixed-case Radicle RID) with 0 LLM calls.
+        with mock.patch("bot.source_resolver.is_safe_public_host", return_value=True):
+            self.assertEqual(await validator.backfill_active_repo_metadata(), 2)
+            self.assertEqual(await validator.backfill_active_repo_metadata(), 0)
+
+        self.assertEqual((self.reads, self.summaries), (0, 0))
+        by_key_pass2 = {
+            e["repo_key"]: e
+            for e in build_dashboard_payload(self.store, include_findings=True)["entries"]
+        }
+        gh_item = by_key_pass2["github.com/example/app"]
+        self.assertFalse(gh_item["compatibility"]["offline_inferred"])
+        self.assertEqual(gh_item["compatibility"]["os"], {"windows": "native", "linux": "native", "macos": "none"})
+        self.assertIn("Vulkan", gh_item["compatibility"]["apis"])
+        self.assertTrue(gh_item["compatibility"]["series_s_mode"])
+        self.assertEqual(gh_item["compatibility"]["min_vram_gb"], 8)
+        self.assertEqual(gh_item["release_provenance"]["kind"], "ci_release")
+        self.assertGreaterEqual(gh_item["files_scanned"], 4)
+
+        rad_key = next(k for k in by_key_pass2 if "wingvin" in k)
+        rad_item = by_key_pass2[rad_key]
+        self.assertFalse(rad_item["compatibility"]["offline_inferred"])
+        self.assertEqual(rad_item["compatibility"]["os"], {"windows": "native", "linux": "none", "macos": "none"})
+        self.assertIn("D3D12", rad_item["compatibility"]["apis"])
+        rad_caps = {c["name"] for c in rad_item["security_capabilities"]}
+        self.assertIn("Detached Background Worker", rad_caps)
 
 
 if __name__ == "__main__":

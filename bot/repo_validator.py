@@ -17,6 +17,7 @@ Audits any *public* GitHub repository against Axion's own engineering & legal st
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -27,7 +28,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -2624,6 +2625,371 @@ class PublicRepoValidator:
                         logger.debug("GitHub relocation probe failed for %s: %s", old_slug, exc)
         except Exception as exc:
             logger.debug("GitHub relocation detection failed for %s: %s", new_key, exc)
+
+    def backfill_offline_cache_metadata(self) -> int:
+        """Pass 1 (instant, zero-network, zero-LLM): enrich older cached reports in place.
+
+        Scans `validation_cache` rows lacking `compatibility.v == COMPAT_SCHEMA_VERSION` and
+        reconstructs baseline `compatibility`, `release_provenance`, and `security_capabilities`
+        from cached `source_blobs`, archived `anchor_snapshots` trees (for `dmca_removed` repos),
+        and `default_settings` code quotes without modifying `stored_at`, verdicts, or scores.
+        """
+        if self._cache_store is None or not (
+            hasattr(self._cache_store, "iter_validation_cache_entries")
+            and hasattr(self._cache_store, "update_validation_cache_payload")
+        ):
+            return 0
+
+        updated = 0
+        for cache_key, _host, repo, _branch, _head_sha, payload, _stored_at in self._cache_store.iter_validation_cache_entries():
+            try:
+                data = json.loads(payload)
+                if not isinstance(data, dict):
+                    continue
+                rep_dict = data.get("report")
+                if not isinstance(rep_dict, dict) or rep_dict.get("error"):
+                    continue
+                existing_compat = rep_dict.get("compatibility")
+                if isinstance(existing_compat, dict) and existing_compat.get("v") == platform_compat.COMPAT_SCHEMA_VERSION:
+                    continue
+
+                report = _validation_report_from_dict(rep_dict)
+                slug = (report.repo or repo or "").strip()
+                snap = self._snapshot(slug) if slug and "/" in slug else None
+                blob_paths = [
+                    str(row[0])
+                    for row in (data.get("source_blobs") or [])
+                    if isinstance(row, list) and row and row[0]
+                ]
+                finding_paths: list[str] = []
+                for f in report.findings:
+                    loc_path = (f.location or "").split(":", 1)[0].strip()
+                    if loc_path and " " not in loc_path and ("/" in loc_path or "." in loc_path):
+                        finding_paths.append(loc_path)
+
+                tree_paths = list(dict.fromkeys([
+                    *(snap.paths if snap is not None else []),
+                    *blob_paths,
+                    *finding_paths,
+                ]))
+                quote_lines: dict[str, list[str]] = {}
+                for setting in report.default_settings or ():
+                    for q in setting.quotes or ():
+                        parts = str(q).split(":", 2)
+                        if len(parts) == 3 and "/" in parts[0] and " " not in parts[0].strip():
+                            q_path = parts[0].strip()
+                            quote_lines.setdefault(q_path, []).append(parts[2].strip())
+                            if q_path not in tree_paths:
+                                tree_paths.append(q_path)
+                quote_map = {p: "\n".join(lines) for p, lines in quote_lines.items()}
+                if not tree_paths and not quote_map:
+                    continue
+
+                caps, prov, _extra_sec = platform_compat.detect_whole_repo_trust(tree_paths, quote_map)
+                compat = platform_compat.detect_platform_compatibility(
+                    tree_paths, quote_map, is_mod=report.is_mod, offline_inferred=True,
+                )
+                # Merge newly detected capabilities without dropping ones captured during original validation.
+                existing_cap_names = {name for name, _ in report.security_capabilities}
+                merged_caps = list(report.security_capabilities)
+                for c_name, c_detail in caps:
+                    if c_name not in existing_cap_names:
+                        existing_cap_names.add(c_name)
+                        merged_caps.append((c_name, c_detail))
+                report.security_capabilities = merged_caps
+                if not report.release_provenance:
+                    report.release_provenance = prov
+                report.compatibility = compat
+
+                data["report"] = _validation_report_to_dict(report)
+                new_payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+                if self._cache_store.update_validation_cache_payload(cache_key, new_payload):
+                    updated += 1
+            except Exception as exc:
+                logger.warning("Offline cache backfill skipped row %s: %s", repo, exc)
+
+        if updated:
+            logger.info("Offline metadata backfill enriched %d cached validation row(s)", updated)
+        return updated
+
+    def _resolve_backfill_git_candidates(
+        self,
+        entry: Any,
+        report: ValidationReport,
+    ) -> list[tuple[str, str, str, str, bool, bool]]:
+        """Build ordered `(git_url, scheme, host, slug, is_radicle, target_is_mirror)` candidates.
+
+        // INVARIANT (case-sensitive-radicle-rids): Radicle Base58 RIDs are case-sensitive while
+        // `entry.repo_key` is normalized lowercase, so RID extraction always inspects `report.url`,
+        // `entry.url`, `report.repo`, and `entry.display_repo` before `entry.repo_key`.
+        """
+        url_sources = [
+            str(report.url or "").strip(),
+            str(getattr(entry, "url", "") or "").strip(),
+            str(report.repo or "").strip(),
+            str(getattr(entry, "display_repo", "") or "").strip(),
+            str(getattr(entry, "repo_key", "") or "").strip(),
+        ]
+        for raw in url_sources:
+            if not raw:
+                continue
+            rad_m = _RADICLE_APP_RE.match(raw) or _RADICLE_SEED_RE.match(raw) or _RADICLE_SPEC_RE.match(raw)
+            if rad_m:
+                primary_seed = rad_m.group(1).lower()
+                rid_clean = rad_m.group(2).removeprefix("rad:")
+                seeds = list(dict.fromkeys([primary_seed, *_FALLBACK_RADICLE_SEEDS]))
+                return [
+                    (f"https://{seed}/{rid_clean}.git", "https", seed, f"rad:{rid_clean}", True, False)
+                    for seed in seeds if seed
+                ]
+            inline_rad = re.search(r"\brad:(z[A-Za-z0-9]{10,64})\b", raw)
+            if inline_rad:
+                rid_clean = inline_rad.group(1)
+                entry_host = str(getattr(entry, "host", "") or report.host or "").strip().lower()
+                primary_seed = entry_host if entry_host and entry_host != "radicle" else _DEFAULT_RADICLE_SEED
+                seeds = list(dict.fromkeys([primary_seed, *_FALLBACK_RADICLE_SEEDS]))
+                return [
+                    (f"https://{seed}/{rid_clean}.git", "https", seed, f"rad:{rid_clean}", True, False)
+                    for seed in seeds if seed
+                ]
+
+        out: list[tuple[str, str, str, str, bool, bool]] = []
+        seen_urls: set[str] = set()
+
+        def _add_http_candidate(raw_spec: str, *, is_mirror: bool) -> None:
+            spec = (raw_spec or "").strip()
+            if not spec:
+                return
+            if spec.startswith(("http://", "https://")):
+                sp = urlsplit(spec)
+                scheme = sp.scheme.lower() or "https"
+                host = (sp.netloc or "").strip().lower()
+                slug = (sp.path or "").strip("/").removesuffix(".git")
+            elif "/" in spec and "." in spec.split("/", 1)[0]:
+                host, slug = spec.split("/", 1)
+                scheme, host, slug = "https", host.lower(), slug.strip("/").removesuffix(".git")
+            else:
+                scheme, host, slug = "https", "github.com", spec.strip("/").removesuffix(".git")
+            if not host or "/" not in slug:
+                return
+            git_url = f"{scheme}://{host}/{slug}.git"
+            if git_url not in seen_urls:
+                seen_urls.add(git_url)
+                out.append((git_url, scheme, host, slug, False, is_mirror))
+
+        if report.resolved_target_spec:
+            _add_http_candidate(report.resolved_target_spec, is_mirror=True)
+        for u in (str(getattr(entry, "url", "") or ""), str(report.url or "")):
+            if u.startswith(("http://", "https://")):
+                _add_http_candidate(u, is_mirror=False)
+        fallback_host = str(getattr(entry, "host", "") or report.host or "github.com").strip().lower()
+        fallback_slug = str(getattr(entry, "display_repo", "") or report.repo or "").strip().strip("/")
+        if fallback_host and "/" in fallback_slug:
+            _add_http_candidate(f"https://{fallback_host}/{fallback_slug}", is_mirror=False)
+        return out
+
+    async def _backfill_one_active_repo(
+        self,
+        entry: Any,
+        rows: list[tuple[str, dict[str, Any], ValidationReport]],
+        *,
+        per_repo_timeout: float = 45.0,
+    ) -> bool:
+        """Shallow-fetch one active repository and run whole-repo trust/compatibility with 0 LLM calls.
+
+        // INVARIANT (zero-llm-frozen-verdict-backfill): updates only `files_scanned`,
+        // `security_capabilities`, `release_provenance`, and `compatibility` (`offline_inferred=False`)
+        // on matching cached rows; never calls DeepSeek and never mutates `findings`, scores, or timestamps.
+        """
+        if not rows or self._cache_store is None:
+            return False
+        primary_report = rows[0][2]
+        candidates = self._resolve_backfill_git_candidates(entry, primary_report)
+        if not candidates:
+            return False
+
+        target_sha = str(getattr(entry, "last_head_sha", "") or "").strip()
+
+        async def _fetch_and_scan() -> tuple[int, list[tuple[str, str]], dict[str, Any], dict[str, Any]] | None:
+            for git_url, scheme, host, slug, is_radicle, is_mirror in candidates:
+                if not await asyncio.to_thread(source_resolver.is_safe_public_host, host):
+                    continue
+                use_own_token = (
+                    not is_radicle
+                    and host == "github.com"
+                    and slug.lower() in self._own_repos
+                    and bool(self._own_token)
+                )
+                refs_to_try = (
+                    ["HEAD"]
+                    if is_mirror
+                    else [
+                        r for r in dict.fromkeys([
+                            target_sha,
+                            str(getattr(entry, "last_branch", "") or "").strip(),
+                            str(primary_report.default_branch or "").strip(),
+                            "HEAD",
+                        ])
+                        if r
+                    ]
+                )
+                copy = GitRepo(git_url)
+                active_source: Any = copy
+                archive_source: Any = None
+                try:
+                    access_ctx = (
+                        private_access(git_url, self._own_token)
+                        if use_own_token
+                        else contextlib.nullcontext()
+                    )
+                    commit = ""
+                    with access_ctx:
+                        for ref in refs_to_try:
+                            try:
+                                commit = await copy.fetch(ref, depth=1)
+                                if commit:
+                                    break
+                            except GitError:
+                                continue
+                        if not commit:
+                            continue
+                        files = await copy.files(commit)
+
+                    # Docs/releases-only repository fallback (e.g. source `.zip`/`.tar.gz` attached to release).
+                    if not is_radicle and sum(1 for f in files if _is_source_file(f.path)) == 0:
+                        asset = await source_resolver.find_release_source_asset(host, slug, scheme=scheme)
+                        if asset is not None:
+                            try:
+                                archive_source = await source_resolver.download_release_archive(asset)
+                                active_source = archive_source
+                                files = await archive_source.files()
+                            except GitError:
+                                pass
+
+                    with (
+                        private_access(git_url, self._own_token)
+                        if (use_own_token and active_source is copy)
+                        else contextlib.nullcontext()
+                    ):
+                        scan = await name_scan.scan_repository(active_source, files)
+                    tree_paths = [f.path for f in files]
+                    caps, prov, _extra_sec = platform_compat.detect_whole_repo_trust(tree_paths, scan.files)
+                    compat = platform_compat.detect_platform_compatibility(
+                        tree_paths, scan.files, is_mod=primary_report.is_mod, offline_inferred=False,
+                    )
+                    return len(scan.files.files), caps, prov, compat
+                except Exception as exc:
+                    logger.debug("Lightweight backfill candidate %s failed: %s", git_url, exc)
+                    continue
+                finally:
+                    if archive_source is not None:
+                        archive_source.close()
+                    copy.close()
+            return None
+
+        try:
+            result = await asyncio.wait_for(_fetch_and_scan(), timeout=per_repo_timeout)
+        except asyncio.TimeoutError:
+            logger.warning("Lightweight metadata backfill timed out after %.0fs for %s", per_repo_timeout, entry.repo_key)
+            return False
+        if result is None:
+            logger.info("Lightweight metadata backfill kept offline inference for %s (remote unavailable)", entry.repo_key)
+            return False
+
+        scanned_count, caps, prov, compat = result
+        wrote_any = False
+        for cache_key, raw_data, rep in rows:
+            if scanned_count > rep.files_scanned:
+                rep.files_scanned = scanned_count
+            if caps:
+                rep.security_capabilities = caps
+            rep.release_provenance = prov
+            rep.compatibility = compat
+            raw_data["report"] = _validation_report_to_dict(rep)
+            encoded = json.dumps(raw_data, separators=(",", ":"), ensure_ascii=False)
+            if self._cache_store.update_validation_cache_payload(cache_key, encoded):
+                wrote_any = True
+        return wrote_any
+
+    async def backfill_active_repo_metadata(
+        self,
+        *,
+        concurrency: int = 2,
+        per_repo_timeout: float = 45.0,
+    ) -> int:
+        """Pass 2 (background shallow-git pass, 0 LLM cost): upgrade active ledger entries to full scans.
+
+        Finds all `status == 'active'` ledger entries whose cached report has not yet received a live
+        whole-repo `COMPAT_SCHEMA_VERSION` scan (`v != COMPAT_SCHEMA_VERSION` or `offline_inferred` is
+        True), performs a shallow 1-commit git read, and updates `validation_cache` in place.
+        Idempotent: subsequent calls perform 0 git fetches once active rows reach `offline_inferred=False`.
+        """
+        if self._cache_store is None or not (
+            hasattr(self._cache_store, "list_ledger_entries")
+            and hasattr(self._cache_store, "iter_validation_cache_entries")
+            and hasattr(self._cache_store, "update_validation_cache_payload")
+        ):
+            return 0
+
+        from .repo_ledger import canonical_key_from_parts
+
+        rows_by_key: dict[str, list[tuple[str, str, dict[str, Any], ValidationReport]]] = {}
+        for cache_key, host, repo, _branch, head_sha, payload, _stored_at in self._cache_store.iter_validation_cache_entries():
+            try:
+                data = json.loads(payload)
+                rep_dict = data.get("report") if isinstance(data, dict) else None
+                if not isinstance(rep_dict, dict) or rep_dict.get("error"):
+                    continue
+                rep = _validation_report_from_dict(rep_dict)
+            except Exception:
+                continue
+            rk, _, _, _ = canonical_key_from_parts(host or rep.host, rep.repo or repo, rep.url)
+            norm_key = self._cache_store._norm_repo_key(rk)
+            rows_by_key.setdefault(norm_key, []).append((cache_key, head_sha, data, rep))
+
+        active_entries = self._cache_store.list_ledger_entries(status="active", limit=500)
+        targets: list[tuple[Any, list[tuple[str, dict[str, Any], ValidationReport]]]] = []
+        for entry in active_entries:
+            norm_key = self._cache_store._norm_repo_key(entry.repo_key)
+            candidates = rows_by_key.get(norm_key) or []
+            if not candidates:
+                continue
+            wanted_sha = str(entry.last_head_sha or "").strip()
+            sha_rows = [r for r in candidates if wanted_sha and r[1] == wanted_sha]
+            selected = sha_rows if sha_rows else [candidates[0]]
+            primary_compat = selected[0][3].compatibility or {}
+            if (
+                primary_compat.get("v") == platform_compat.COMPAT_SCHEMA_VERSION
+                and not primary_compat.get("offline_inferred", False)
+            ):
+                continue
+            targets.append((entry, [(ck, d, rep) for ck, _sha, d, rep in selected]))
+
+        if not targets:
+            return 0
+
+        logger.info(
+            "Lightweight metadata backfill starting for %d/%d active ledger repo(s) (0 LLM calls)",
+            len(targets),
+            len(active_entries),
+        )
+        sem = asyncio.Semaphore(max(1, concurrency))
+        upgraded = 0
+
+        async def _worker(entry: Any, entry_rows: list[tuple[str, dict[str, Any], ValidationReport]]) -> bool:
+            async with sem:
+                ok = await self._backfill_one_active_repo(
+                    entry, entry_rows, per_repo_timeout=per_repo_timeout,
+                )
+                await asyncio.sleep(0.15)
+                return ok
+
+        results = await asyncio.gather(*(_worker(e, r) for e, r in targets), return_exceptions=True)
+        for res in results:
+            if res is True:
+                upgraded += 1
+        logger.info("Lightweight metadata backfill upgraded %d/%d active repo(s)", upgraded, len(targets))
+        return upgraded
 
     def _load_saved(self, cache_key: str) -> _SavedRun | None:
         if self._cache_store is None:

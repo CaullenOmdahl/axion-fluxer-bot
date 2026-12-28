@@ -120,6 +120,8 @@ class AxionBot:
         backfill_ledger_from_cache(self.memory)
         self.validator = PublicRepoValidator(
             cache_store=self.memory, own_repos=cfg.validate_own_repos, own_token=cfg.github_token)
+        self._seed_local_reports()
+        self.validator.backfill_offline_cache_metadata()
         self.repo = RepoKnowledge(cfg.docs_dir, cfg.github_repo, cfg.github_token)
         self.admin = AdminTools(self.fluxer, self.strikes, self.memory, cfg)
         self.tools = ToolExecutor(
@@ -665,7 +667,7 @@ class AxionBot:
                 require_mention=is_external_guild,
             )
             if parsed_val is not None:
-                val_repo, is_deep, val_mode, is_dev = parsed_val.repo, parsed_val.deep, parsed_val.mode, parsed_val.dev
+                val_repo, _is_deep, val_mode, is_dev = parsed_val.repo, parsed_val.deep, parsed_val.mode, parsed_val.dev
                 if not await self._can_validate(guild_id, author_id, data, is_dm):
                     await self.fluxer.send_message(
                         channel_id,
@@ -1293,6 +1295,8 @@ class AxionBot:
             logger.exception("resume_pending_validations failed")
         finally:
             self._seed_local_reports()
+            self.validator.backfill_offline_cache_metadata()
+            await self.validator.backfill_active_repo_metadata()
             await self.backfill_missing_anchors()
             self.queue_all_known_upstreams()
 
@@ -1317,12 +1321,24 @@ class AxionBot:
                     # row that still has `validation_count == 0` (even if a prior claim existed),
                     # while keeping `status = "dmca_removed"` frozen and never re-fetching online.
                     existing = self.memory.get_ledger_entry(repo_key)
+                    missing_cache = self.memory.get_validation_cache(str(data["cache_key"])) is None
                     needs_dmca_upgrade = (
                         existing is not None
                         and existing.status == "dmca_removed"
                         and existing.validation_count == 0
                     )
                     if not needs_dmca_upgrade and not self.memory.claim_resumed_once(claim_key):
+                        if missing_cache:
+                            self.memory.put_validation_cache(
+                                cache_key=str(data["cache_key"]),
+                                scope_key=str(data["scope_key"]),
+                                host=str(data["host"]),
+                                repo=str(data["repo"]),
+                                branch=str(data["branch"]),
+                                head_sha=head_sha,
+                                payload=str(data["payload"]),
+                                max_entries=256,
+                            )
                         continue
                     if needs_dmca_upgrade:
                         self.memory.claim_resumed_once(claim_key)

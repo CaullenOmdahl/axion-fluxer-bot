@@ -18,12 +18,16 @@ from __future__ import annotations
 import re
 from typing import Any, Iterator
 
+# Bump whenever `detect_platform_compatibility` output schema or core heuristics change so
+# deterministic cache backfills upgrade older cached rows idempotently.
+COMPAT_SCHEMA_VERSION = 1
+
 # Paths excluded from runtime capability/malware heuristics so unit-test fixtures, documentation,
-# static websites, and vendored third-party trees do not produce false capability/malware flags.
+# build-only xtask helpers, static websites, and vendored third-party trees do not produce false flags.
 _NON_RUNTIME_PATH_RE = re.compile(
-    r"(?:^|/)(?:tests?|benches|docs?|docs_public|site|site-tests|examples?|fixtures?|testdata|"
+    r"(?:^|/)(?:tests?|benches|xtask|docs?|docs_public|site|site-tests|examples?|fixtures?|testdata|"
     r"third[_-]?party|vendor|external)(?:/|$)"
-    r"|(?:^|/)(?:test_[^/]+|[^/]+_tests?\.[A-Za-z0-9]+|[^/]+\.spec\.[jt]s)$",
+    r"|(?:^|/)(?:tests?\.[A-Za-z0-9]+|test_[^/]+|[^/]+_tests?\.[A-Za-z0-9]+|[^/]+\.spec\.[jt]s)$",
     re.IGNORECASE,
 )
 _DOC_OR_LOCK_EXT_RE = re.compile(
@@ -66,10 +70,18 @@ _CAP_SHELL_RE = re.compile(
     re.IGNORECASE,
 )
 # Windowless/detached workers or OS autostart hooks that outlive a visible app window.
+# Note: bare `0x0800_0000` is also Win32 `NORM_LINGUISTIC_CASING` / `LOCALE_ALLOW_NEUTRAL_NAMES`,
+# so hex literals only match when passed to `creation_flags(...)`.
 _CAP_DETACHED_BG_RE = re.compile(
-    r"\b(?:CREATE_NO_WINDOW|DETACHED_PROCESS)\b|0x0800_?0000"
+    r"\b(?:CREATE_NO_WINDOW|DETACHED_PROCESS)\b"
+    r"|creation_flags\s*\([^\n)]*0x0800_?0000"
     r"|CurrentVersion\\+Run\b|\bschtasks(?:\.exe)?\b|\bCreateService[AW]\b",
     re.IGNORECASE,
+)
+# Native OS folder/file-picker helpers (`explorer` / `powershell` dialog wrappers) use
+# `CREATE_NO_WINDOW` synchronously to suppress console flashes rather than running a background daemon.
+_DESKTOP_PICKER_HELPER_RE = re.compile(
+    r"\b(?:pick_folder|PickerResult|FolderBrowserDialog|IFileOpenDialog)\b",
 )
 # UAC elevation or privileged GPU-driver / HKLM system configuration writes.
 _CAP_ADMIN_DRIVER_RE = re.compile(
@@ -118,19 +130,65 @@ _LOCAL_RELEASE_SCRIPT_RE = re.compile(
 )
 
 # --- Platform & GPU Compatibility Patterns ---
+# Guest Xbox `d3d12x` / HLE COM bridge modules export `D3D12CreateDevice` / `ID3D12Device` to guest
+# titles even when the host renderer uses Vulkan/Metal/DRM; host D3D12 requires either non-HLE D3D12
+# symbols or explicit host DXGI/D3D12MA/Win32 Direct3D12 bindings.
+_GUEST_D3D12X_SHIM_PATH_RE = re.compile(
+    r"(?:^|/)(?:[^/]*d3d12x[^/]*|[^/]*[-_](?:hle|dxgi))(?:/|\.rs$)",
+    re.IGNORECASE,
+)
+_API_D3D12_HOST_STRICT_RE = re.compile(
+    r"\b(?:CreateDXGIFactory[12]?|D3D12MemAlloc|D3D12Core\.dll|"
+    r"Win32_Graphics_Direct3D12|D3D12EnableExperimentalFeatures)\b",
+)
 _API_D3D12_RE = re.compile(
-    r"\b(?:D3D12CreateDevice|ID3D12Device|ID3D12CommandQueue|D3D12Core\.dll|Direct3D12)\b",
+    r"\b(?:D3D12CreateDevice|ID3D12Device|ID3D12CommandQueue|D3D12Core\.dll|Direct3D12|"
+    r"CreateDXGIFactory[12]?|IDXGISwapChain[134]?|D3D12MemAlloc)\b",
 )
 _API_VULKAN_RE = re.compile(
-    r"\b(?:vkCreateDevice|vkCreateInstance|VK_KHR_swapchain|VK_API_VERSION_1_[23])\b"
-    r"|\bash::vk\b|\bvulkanalia\b",
+    r"\b(?:vkCreateDevice|vkCreateInstance|VK_KHR_swapchain|VK_API_VERSION_1_[23]|"
+    r"SDL_Vulkan_CreateSurface)\b"
+    r'|\bash::vk\b|\bvulkanalia\b|--backend=vulkan\b|"vulkan"\s*\|\s*"vk"',
 )
 _API_METAL_RE = re.compile(
-    r"\b(?:MTLCreateSystemDefaultDevice|MTLCommandQueue|MTLRenderPipelineDescriptor|CAMetalLayer)\b"
-    r"|\bobjc2[_-]metal\b",
+    r"\b(?:MTLCreateSystemDefaultDevice|MTLCommandQueue|MTLRenderPipelineDescriptor|CAMetalLayer|"
+    r"SDL_Metal_CreateView)\b"
+    r"|\bobjc2[_-]metal\b|\blibaxion_gpu\.dylib\b",
 )
 _API_AMDGPU_DRM_RE = re.compile(
-    r"\b(?:DRM_IOCTL_AMDGPU|amdgpu_cs_submit|AMDGPU_INFO_DEV_INFO|axion[-_]amdgpu)\b",
+    r"\b(?:DRM_IOCTL_AMDGPU|amdgpu_cs_submit|AMDGPU_INFO_DEV_INFO|axion[-_]amdgpu)\b"
+    r"|\bamdgpu-gfx103\b",
+)
+
+# Path-only fallback patterns used ONLY when source file contents are unavailable (e.g. archived /
+# `dmca_removed` repositories reconstructed from `source_blobs` or `anchor_snapshots` path trees).
+_OFFLINE_PATH_D3D12_RE = re.compile(
+    r"(?:^|/)(?:d3d12ma/|runtime/d3d12/|[^/]*dxgi[^/]*\.(?:rs|c|cc|cpp|h|hpp)$|"
+    r"d3d12_xs_shim\.(?:cpp|def)$|d3d12x\.rs$|Get-D3D12)",
+    re.IGNORECASE,
+)
+_OFFLINE_PATH_VULKAN_RE = re.compile(
+    r"(?:^|/)(?:d3d12_vulkan_device\.cpp$|vulkan_headers[^/]*\.cmake$|"
+    r"crates/[^/]*(?:vulkan|[-_]vk)(?:/|$)|[^/]*_spirv\.(?:rs|c|cc|cpp|h|hpp)$)",
+    re.IGNORECASE,
+)
+_OFFLINE_PATH_WIN_RE = re.compile(
+    r"(?:^|/)(?:Build\.bat$|Play-[^/]+\.cmd$|Get-NVIDIA-DLSS\.cmd$|clang-cl-xwin\.cmake$|"
+    r"windows\.rs$|[^/]*dxgi[^/]*\.(?:rs|c|cc|cpp|h|hpp)$|d3d12_xs_shim\.def$)",
+    re.IGNORECASE,
+)
+_OFFLINE_PATH_LINUX_WRAP_RE = re.compile(
+    r"(?:^|/)(?:wine\.rs$|docs/wine\.md$|vkd3d_cache\.py$|[^/]*proton[^/]*\.(?:rs|py|sh)$)",
+    re.IGNORECASE,
+)
+_OFFLINE_PATH_UPSCALERS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("DLSS", re.compile(r"(?:^|/)(?:dlss\.rs$|dlss/|Get-NVIDIA-DLSS\.cmd$|nvngx_dlss\.dll$)", re.IGNORECASE)),
+    ("DLSS-FG", re.compile(r"(?:^|/)(?:dlssfg\.rs$|dlssfg/|PLAY_FRAMEGEN\.cmd$|nvngx_dlssg\.dll$)", re.IGNORECASE)),
+    ("DLSS-RR", re.compile(r"(?:^|/)(?:dlssrr\.rs$|nvngx_dlssd\.dll$)", re.IGNORECASE)),
+    ("FSR", re.compile(r"(?:^|/)(?:fsr(?:_upscale|_4k)?\.rs$|Get-AMD-FidelityFX|ffx_fsr)", re.IGNORECASE)),
+    ("FSR-FG", re.compile(r"(?:^|/)(?:fsrfg\.rs$|fsr_framegen\.rs$)", re.IGNORECASE)),
+    ("XeSS", re.compile(r"(?:^|/)(?:xess\.rs$|libxess\.dll$)", re.IGNORECASE)),
+    ("MetalFX", re.compile(r"(?:^|/)(?:metalfx\.rs$)", re.IGNORECASE)),
 )
 
 _HOST_WINDOWS_RE = re.compile(
@@ -178,7 +236,7 @@ _UPSCALER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("DLSS-FG", re.compile(r"\b(?:nvngx_dlssg\.dll|sl\.dlss_g\.dll|slDLSSGSetOptions)\b", re.IGNORECASE)),
     ("DLSS-RR", re.compile(r"\b(?:nvngx_dlssd\.dll|NVSDK_NGX_Feature_RayReconstruction)\b", re.IGNORECASE)),
     ("FSR", re.compile(r"\b(?:amd_fidelityfx_upscaler|ffxFsr[234]ContextCreate|FfxFsr[23]Context)\b", re.IGNORECASE)),
-    ("FSR-FG", re.compile(r"\b(?:amd_fidelityfx_framegeneration|FrameGenMode::Fsr31|ffxFsr3ConfigureFrameGeneration)\b", re.IGNORECASE)),
+    ("FSR-FG", re.compile(r'\b(?:amd_fidelityfx_framegeneration|FrameGenMode::Fsr31|ffxFsr3ConfigureFrameGeneration)\b|\bFsr31\s*=\s*"fsr31"', re.IGNORECASE)),
     ("XeSS", re.compile(r"\b(?:libxess\.dll|xessD3D12CreateContext|xessVKCreateContext)\b", re.IGNORECASE)),
     ("MetalFX", re.compile(r"\b(?:MTLFXTemporalScaler|MTLFXSpatialScaler|objc2[_-]metal[_-]fx)\b", re.IGNORECASE)),
 )
@@ -282,33 +340,36 @@ def detect_whole_repo_trust(
         is_non_runtime = bool(_NON_RUNTIME_PATH_RE.search(path)) or low.startswith(".github/")
 
         if not is_non_runtime:
-            if not has_native and _CAP_NATIVE_CODE_RE.search(text):
+            # Strip inline Rust `#[cfg(test)]` module tails so unit-test URLs/constants inside a
+            # library file do not masquerade as runtime self-updaters or background workers.
+            rt_text = text.split("\n#[cfg(test)]", 1)[0] if low.endswith(".rs") else text
+            if not has_native and _CAP_NATIVE_CODE_RE.search(rt_text):
                 has_native = True
-            if not has_hooks and _CAP_HOOK_MEM_RE.search(text):
+            if not has_hooks and _CAP_HOOK_MEM_RE.search(rt_text):
                 has_hooks = True
-            if not has_network and _CAP_NETWORK_RE.search(text):
+            if not has_network and _CAP_NETWORK_RE.search(rt_text):
                 has_network = True
-            if not has_shell and _CAP_SHELL_RE.search(text):
+            if not has_shell and _CAP_SHELL_RE.search(rt_text):
                 has_shell = True
-            if not detached_loc and _CAP_DETACHED_BG_RE.search(text):
-                for idx, ln in enumerate(text.splitlines(), start=1):
+            if not detached_loc and _CAP_DETACHED_BG_RE.search(rt_text) and not _DESKTOP_PICKER_HELPER_RE.search(rt_text):
+                for idx, ln in enumerate(rt_text.splitlines(), start=1):
                     if not _is_comment_or_regex_def(ln.strip()) and _CAP_DETACHED_BG_RE.search(ln):
                         detached_loc = f"{path}:{idx}"
                         break
-            if not admin_loc and _CAP_ADMIN_DRIVER_RE.search(text):
-                for idx, ln in enumerate(text.splitlines(), start=1):
+            if not admin_loc and _CAP_ADMIN_DRIVER_RE.search(rt_text):
+                for idx, ln in enumerate(rt_text.splitlines(), start=1):
                     if not _is_comment_or_regex_def(ln.strip()) and _CAP_ADMIN_DRIVER_RE.search(ln):
                         admin_loc = f"{path}:{idx}"
                         break
-            if not updater_loc and _CAP_UPDATER_RE.search(text):
-                for idx, ln in enumerate(text.splitlines(), start=1):
+            if not updater_loc and _CAP_UPDATER_RE.search(rt_text):
+                for idx, ln in enumerate(rt_text.splitlines(), start=1):
                     if not _is_comment_or_regex_def(ln.strip()) and _CAP_UPDATER_RE.search(ln):
                         updater_loc = f"{path}:{idx}"
                         break
 
             # Whole-repo malware & credential-stealer check (fast whole-text prefilter first).
-            if _WHOLE_MALWARE_OBFUSCATION_RE.search(text) or _WHOLE_CREDENTIAL_STEALER_RE.search(text):
-                for idx, ln in enumerate(text.splitlines(), start=1):
+            if _WHOLE_MALWARE_OBFUSCATION_RE.search(rt_text) or _WHOLE_CREDENTIAL_STEALER_RE.search(rt_text):
+                for idx, ln in enumerate(rt_text.splitlines(), start=1):
                     stripped = ln.strip()
                     if not stripped or _is_comment_or_regex_def(stripped):
                         continue
@@ -395,6 +456,7 @@ def detect_platform_compatibility(
     fallback: dict[str, str] | None = None,
     *,
     is_mod: bool = False,
+    offline_inferred: bool = False,
 ) -> dict[str, Any]:
     """Infer supported host OSes (native vs Wine/Proton wrapper), GPU vendors, APIs, and VRAM floor.
 
@@ -413,6 +475,7 @@ def detect_platform_compatibility(
     multi_vendor_ev = ""
     series_s_ev = ""
     upscalers_found: dict[str, str] = {}
+    scanned_code_files = 0
 
     for path in tree_paths:
         low = path.lower()
@@ -425,12 +488,12 @@ def detect_platform_compatibility(
             if not mac_native_ev:
                 mac_native_ev = path
 
-    for path, text in iter_repo_texts(repo_files, fallback):
+    for path, raw_text in iter_repo_texts(repo_files, fallback):
         low = path.lower()
         base = low.rsplit("/", 1)[-1]
         is_readme = base in ("readme.md", "readme.txt")
         if is_readme:
-            if not nv_only_ev and _NVIDIA_ONLY_TEXT_RE.search(text[:6000]):
+            if not nv_only_ev and _NVIDIA_ONLY_TEXT_RE.search(raw_text[:6000]):
                 nv_only_ev = path
             continue
 
@@ -438,6 +501,9 @@ def detect_platform_compatibility(
             continue
         if _NON_RUNTIME_PATH_RE.search(path):
             continue
+
+        scanned_code_files += 1
+        text = raw_text.split("\n#[cfg(test)]", 1)[0] if low.endswith(".rs") else raw_text
 
         def _cite(pattern: re.Pattern[str]) -> str:
             if not pattern.search(text):
@@ -448,7 +514,8 @@ def detect_platform_compatibility(
             return ""
 
         if "D3D12" not in api_ev:
-            loc = _cite(_API_D3D12_RE)
+            d3d_re = _API_D3D12_HOST_STRICT_RE if _GUEST_D3D12X_SHIM_PATH_RE.search(path) else _API_D3D12_RE
+            loc = _cite(d3d_re)
             if loc:
                 api_ev["D3D12"] = loc
         if "Vulkan" not in api_ev:
@@ -487,6 +554,22 @@ def detect_platform_compatibility(
                 loc = _cite(up_re)
                 if loc:
                     upscalers_found[up_label] = loc
+
+    # Path-level fallback for offline / `dmca_removed` repositories where full file contents are no
+    # longer retrievable online (only `source_blobs` / `anchor_snapshots` paths + short setting quotes).
+    if offline_inferred or scanned_code_files < 10:
+        for path in tree_paths:
+            if "Vulkan" not in api_ev and _OFFLINE_PATH_VULKAN_RE.search(path):
+                api_ev["Vulkan"] = path
+            if "D3D12" not in api_ev and _OFFLINE_PATH_D3D12_RE.search(path):
+                api_ev["D3D12"] = path
+            if not win_ev and _OFFLINE_PATH_WIN_RE.search(path):
+                win_ev = path
+            if not linux_wrap_ev and _OFFLINE_PATH_LINUX_WRAP_RE.search(path):
+                linux_wrap_ev = path
+            for up_label, up_path_re in _OFFLINE_PATH_UPSCALERS:
+                if up_label not in upscalers_found and up_path_re.search(path):
+                    upscalers_found[up_label] = path
 
     apis = [name for name in ("D3D12", "Vulkan", "Metal", "AMD Direct DRM") if name in api_ev]
     upscalers = [name for name, _ in _UPSCALER_PATTERNS if name in upscalers_found]
@@ -573,6 +656,8 @@ def detect_platform_compatibility(
             break
 
     return {
+        "v": COMPAT_SCHEMA_VERSION,
+        "offline_inferred": bool(offline_inferred),
         "os": {
             "windows": os_windows,
             "linux": os_linux,

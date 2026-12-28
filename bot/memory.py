@@ -15,6 +15,7 @@ import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -513,6 +514,33 @@ class MemoryStore:
             """
         ).fetchall()
         return [(str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]), int(r[5])) for r in rows]
+
+    def iter_validation_cache_entries(self) -> list[tuple[str, str, str, str, str, str, int]]:
+        """Return `(cache_key, host, repo, branch, head_sha, payload, stored_at)` newest-first.
+
+        Used by lightweight metadata backfills that enrich cached `ValidationReport` payloads in
+        place without changing `stored_at`, `validation_count`, or `last_validated_at`.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT cache_key, host, repo, branch, head_sha, payload, stored_at
+            FROM validation_cache
+            ORDER BY stored_at DESC, rowid DESC
+            """
+        ).fetchall()
+        return [
+            (str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]), str(r[5]), int(r[6]))
+            for r in rows
+        ]
+
+    def update_validation_cache_payload(self, cache_key: str, payload: str) -> bool:
+        """Overwrite `payload` for an existing `cache_key` while preserving `stored_at` and LRU order."""
+        cur = self._conn.execute(
+            "UPDATE validation_cache SET payload = ? WHERE cache_key = ?",
+            (payload, cache_key),
+        )
+        self._conn.commit()
+        return bool(cur.rowcount)
 
     # --- Repository Validation Ledger & Cross-Repo Relocations ---
 
