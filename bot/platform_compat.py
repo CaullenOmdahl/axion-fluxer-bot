@@ -20,7 +20,7 @@ from typing import Any, Iterator
 
 # Bump whenever `detect_platform_compatibility` output schema or core heuristics change so
 # deterministic cache backfills upgrade older cached rows idempotently.
-COMPAT_SCHEMA_VERSION = 2
+COMPAT_SCHEMA_VERSION = 3
 
 # Paths excluded from runtime capability/malware heuristics so unit-test fixtures, documentation,
 # build-only xtask helpers, static websites, and vendored third-party trees do not produce false flags.
@@ -669,9 +669,16 @@ def detect_platform_compatibility(
     apis = [name for name in ("D3D12", "Vulkan", "Metal", "AMD Direct DRM") if name in api_ev]
     upscalers = [name for name, _ in _UPSCALER_PATTERNS if name in upscalers_found]
 
-    # Bind explicit shader/SDK signals into per-vendor evidence.
-    if not wave64_ev and "AMD Direct DRM" in api_ev:
+    # Keep strictly code-matched Wave64 evidence before any bare-metal DRM fallback so cross-API
+    # repos without shader files are never misclassified as Wave64-only.
+    shader_wave64_ev = wave64_ev
+    has_cross_api = ("D3D12" in api_ev) or ("Vulkan" in api_ev)
+    amd_drm_only = ("AMD Direct DRM" in api_ev) and not has_cross_api and ("Metal" not in api_ev)
+    if not wave64_ev and amd_drm_only:
         wave64_ev = api_ev["AMD Direct DRM"]
+    wave64_only = bool(shader_wave64_ev and not wave32_ev)
+
+    # Bind explicit shader/SDK signals into per-vendor evidence.
     if not nvidia_vendor_ev:
         nvidia_vendor_ev = wave32_ev or upscalers_found.get("DLSS") or upscalers_found.get("DLSS-FG") or upscalers_found.get("DLSS-RR") or ""
     if not amd_vendor_ev:
@@ -706,46 +713,59 @@ def detect_platform_compatibility(
 
     # Resolve strictly code-evidenced 4-state GPU vendor matrix: targeted | partial | unverified | none.
     notes: list[str] = []
-    has_cross_api = ("D3D12" in api_ev) or ("Vulkan" in api_ev)
-    amd_drm_only = ("AMD Direct DRM" in api_ev) and not has_cross_api and ("Metal" not in api_ev)
 
     if amd_drm_only:
         gpu_nvidia, gpu_amd, gpu_intel = "none", "targeted", "none"
         notes.append("Direct Linux amdgpu DRM backend only (requires supported AMD Radeon GPU).")
     elif has_cross_api:
-        if amd_spv_ext_only and "D3D12" not in api_ev:
-            gpu_nvidia = "partial"
-            notes.append(
-                f"Emits AMD-only SPIR-V extension (`{spv_amd_ext_ev}`) without core Vulkan fallback; "
-                "NVIDIA and Intel GPUs may fail shader compilation."
-            )
-        elif nvidia_vendor_ev or nvidia_lock_ev:
-            gpu_nvidia = "targeted"
-        else:
-            gpu_nvidia = "unverified"
-
-        if nvidia_lock_ev and not amd_vendor_ev:
-            gpu_amd = "none"
-            notes.append(f"NVIDIA-locked code gate (`{nvidia_lock_ev}`); AMD and Intel GPUs are not targeted.")
-        elif nvidia_lock_ev and amd_vendor_ev:
-            gpu_amd = "partial"
-            notes.append(
-                f"Hybrid / multi-engine repo: contains an NVIDIA-locked path (`{nvidia_lock_ev}`) "
-                f"alongside AMD-targeted code (`{amd_vendor_ev}`)."
-            )
-        elif amd_vendor_ev:
-            gpu_amd = "targeted"
-        else:
-            gpu_amd = "unverified"
-
-        if nvidia_lock_ev and not intel_explicit_ev:
+        # INVARIANT (code-truth-shader-gate):
+        # Hard shader-pipeline hardware limits override bundled SDK/upscaler DLLs (e.g. DLSS/XeSS)
+        # and vendor helper files (`arc.rs`, `NvAPI`). Wave64-only shaders cannot run on NVIDIA
+        # (warp 32) or Intel (max SIMD32), and Vulkan AMD-only SPIR-V extensions without a core
+        # fallback fail shader compilation on non-AMD Vulkan drivers.
+        if wave64_only:
+            gpu_nvidia = "none"
             gpu_intel = "none"
-        elif intel_explicit_ev:
-            gpu_intel = "targeted"
-        elif "XeSS" in upscalers_found:
-            gpu_intel = "partial"
+            gpu_amd = "partial" if nvidia_lock_ev else "targeted"
+            notes.append(
+                f"Wave64-only shader pipeline (`{shader_wave64_ev}`) with no Wave32 lowering detected in code "
+                "— incompatible with NVIDIA (warp 32) and Intel (max SIMD32) GPUs."
+            )
+        elif amd_spv_ext_only and "D3D12" not in api_ev:
+            gpu_nvidia = "none"
+            gpu_intel = "none"
+            gpu_amd = "partial" if nvidia_lock_ev else ("targeted" if amd_vendor_ev else "unverified")
+            notes.append(
+                f"Emits AMD-only SPIR-V extension (`{spv_amd_ext_ev}`) without core Vulkan fallback "
+                "— incompatible with NVIDIA and Intel Vulkan drivers."
+            )
         else:
-            gpu_intel = "unverified"
+            if nvidia_vendor_ev or nvidia_lock_ev:
+                gpu_nvidia = "targeted"
+            else:
+                gpu_nvidia = "unverified"
+
+            if nvidia_lock_ev and not amd_vendor_ev:
+                gpu_amd = "none"
+                notes.append(f"NVIDIA-locked code gate (`{nvidia_lock_ev}`); AMD and Intel GPUs are not targeted.")
+            elif nvidia_lock_ev and amd_vendor_ev:
+                gpu_amd = "partial"
+                notes.append(
+                    f"Hybrid / multi-engine repo: contains an NVIDIA-locked path (`{nvidia_lock_ev}`) "
+                    f"alongside AMD-targeted code (`{amd_vendor_ev}`)."
+                )
+            elif amd_vendor_ev:
+                gpu_amd = "targeted"
+            else:
+                gpu_amd = "unverified"
+
+            # Bundling `libxess.dll` (which runs on NVIDIA/AMD via DP4a) is not Intel Arc support.
+            if nvidia_lock_ev and not intel_explicit_ev:
+                gpu_intel = "none"
+            elif intel_explicit_ev:
+                gpu_intel = "targeted"
+            else:
+                gpu_intel = "unverified"
     elif is_mod and os_windows == "native":
         gpu_nvidia = "targeted" if (nvidia_vendor_ev or nvidia_lock_ev) else "unverified"
         gpu_amd = "none" if (nvidia_lock_ev and not amd_vendor_ev) else ("targeted" if amd_vendor_ev else "unverified")
@@ -803,6 +823,7 @@ def detect_platform_compatibility(
         "shader_pipeline": {
             "wave32": bool(wave32_ev),
             "wave64": bool(wave64_ev),
+            "wave64_only": wave64_only,
             "intel_explicit": bool(intel_explicit_ev),
             "nvidia_lock": bool(nvidia_lock_ev),
             "amd_spv_ext_only": amd_spv_ext_only,

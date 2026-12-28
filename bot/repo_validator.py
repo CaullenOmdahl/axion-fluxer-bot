@@ -2019,7 +2019,9 @@ def _compat_summary_text(report: ValidationReport) -> str:
     pipe_tags: list[str] = []
     if sp.get("wave32"):
         pipe_tags.append("Wave32")
-    if sp.get("wave64"):
+    if sp.get("wave64_only") or (sp.get("wave64") and not sp.get("wave32")):
+        pipe_tags.append("Wave64-only (no Wave32)")
+    elif sp.get("wave64"):
         pipe_tags.append("Wave64")
     if sp.get("intel_explicit"):
         pipe_tags.append("Intel Arc")

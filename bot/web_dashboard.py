@@ -2006,7 +2006,8 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         if (c.os.macos === "native") compatParts.push('<span class="compat-it"><span class="dot-ind t-PASS"></span>macOS Metal</span>');
       }
       if (sp.wave32) compatParts.push('<span class="compat-it"><span class="dot-ind t-NOVEL"></span>Wave32</span>');
-      if (sp.wave64) compatParts.push('<span class="compat-it"><span class="dot-ind t-NOVEL"></span>Wave64</span>');
+      if (sp.wave64_only || (sp.wave64 && !sp.wave32)) compatParts.push('<span class="compat-it iffy"><span class="dot-ind t-WARN"></span>Wave64-only (AMD)</span>');
+      else if (sp.wave64) compatParts.push('<span class="compat-it"><span class="dot-ind t-NOVEL"></span>Wave64</span>');
       if (sp.intel_explicit) compatParts.push('<span class="compat-it"><span class="dot-ind t-PASS"></span>Intel Arc</span>');
       if (sp.amd_spv_ext_only) compatParts.push('<span class="compat-it iffy"><span class="dot-ind t-WARN"></span>AMD-only SPIR-V</span>');
       if (c && c.gpus && (c.gpus.nvidia === "targeted" || c.gpus.nvidia === "supported") && c.gpus.amd === "none" && c.gpus.intel === "none") {
@@ -2921,7 +2922,9 @@ _REPORT_HTML = _compose(r"""<!doctype html>
           const apiChips = (comp.apis || []).map((a) => `<span class="chip">${esc(a)}</span>`).join("");
           const pipeChips = [
             sp.wave32 ? '<span class="compat-entry t-PASS"><span class="dot-ind" aria-hidden="true"></span><span>Wave32 lowering</span></span>' : "",
-            sp.wave64 ? '<span class="compat-entry t-PASS"><span class="dot-ind" aria-hidden="true"></span><span>Wave64 / RDNA</span></span>' : "",
+            (sp.wave64_only || (sp.wave64 && !sp.wave32))
+              ? '<span class="compat-entry t-WARN"><span class="dot-ind half" aria-hidden="true"></span><span>Wave64-only (no Wave32 lowering)</span></span>'
+              : (sp.wave64 ? '<span class="compat-entry t-PASS"><span class="dot-ind" aria-hidden="true"></span><span>Wave64 / RDNA</span></span>' : ""),
             sp.intel_explicit ? '<span class="compat-entry t-PASS"><span class="dot-ind" aria-hidden="true"></span><span>Intel Arc explicit</span></span>' : "",
             sp.nvidia_lock ? '<span class="compat-entry t-WARN"><span class="dot-ind half" aria-hidden="true"></span><span>NVIDIA-locked gate</span></span>' : "",
             sp.amd_spv_ext_only ? '<span class="compat-entry t-WARN"><span class="dot-ind half" aria-hidden="true"></span><span>AMD-only SPIR-V</span></span>' : "",

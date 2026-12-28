@@ -841,7 +841,7 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         # D3D12-only engine with umu-run/Proton wrapper is Windows native + Linux wrapper (never Linux native).
         # Vendor-name logger tables (`0x1002 => "AMD"`, `0x8086 => "Intel"`) must not grant Intel support
         # or override an NVIDIA-locked gate; explicit FSR SDK yields AMD `partial` on a hybrid repo.
-        self.assertEqual(report.compatibility["v"], 2)
+        self.assertEqual(report.compatibility["v"], 3)
         self.assertEqual(report.compatibility["os"], {"windows": "native", "linux": "wrapper", "macos": "none"})
         self.assertEqual(report.compatibility["gpus"], {"nvidia": "targeted", "amd": "partial", "intel": "none", "apple": "none"})
         self.assertTrue(report.compatibility["shader_pipeline"]["nvidia_lock"])
@@ -868,7 +868,8 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
             cross.compatibility["gpus"],
             {"nvidia": "unverified", "amd": "targeted", "intel": "unverified", "apple": "targeted"},
         )
-        self.assertTrue(cross.compatibility["shader_pipeline"]["wave64"])
+        self.assertFalse(cross.compatibility["shader_pipeline"]["wave64"])
+        self.assertFalse(cross.compatibility["shader_pipeline"]["wave64_only"])
         self.assertFalse(cross.compatibility["shader_pipeline"]["wave32"])
         self.assertTrue(cross.compatibility["series_s_mode"])
         self.assertEqual(cross.compatibility["min_vram_gb"], 8)
@@ -901,7 +902,7 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         c = noisy.compatibility
-        self.assertEqual(c["v"], 2)
+        self.assertEqual(c["v"], 3)
         self.assertEqual(c["apis"], ["D3D12"])
         self.assertEqual(c["os"], {"windows": "native", "linux": "none", "macos": "none"})
         self.assertEqual(c["gpus"], {"nvidia": "unverified", "amd": "unverified", "intel": "unverified", "apple": "none"})
@@ -925,9 +926,40 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(vc["shader_pipeline"]["wave32"])
         self.assertTrue(vc["shader_pipeline"]["intel_explicit"])
         self.assertTrue(vc["shader_pipeline"]["amd_spv_ext_only"])
-        self.assertEqual(vc["gpus"]["nvidia"], "partial")
-        self.assertEqual(vc["gpus"]["intel"], "targeted")
+        self.assertEqual(vc["gpus"]["nvidia"], "none")
+        self.assertEqual(vc["gpus"]["intel"], "none")
         self.assertEqual(vc["gpus"]["amd"], "unverified")
+
+        # Wave64-only shader pipeline without Wave32 lowering must mark NVIDIA and Intel incompatible
+        # even when DLSS, XeSS, NvAPI, and an Intel helper file are bundled in the repo.
+        w64_only = scan_tree_and_files(
+            "example/w64-only",
+            "main",
+            "MIT",
+            ["crates/gpu/src/d3d.rs", "crates/gpu/src/shader.rs", "crates/gpu/src/arc.rs"],
+            {
+                "crates/gpu/src/d3d.rs": (
+                    'fn init() { D3D12CreateDevice(0); let _ = "NvAPI"; let _ = "nvngx_dlss.dll"; let _ = "libxess.dll"; }\n'
+                ),
+                "crates/gpu/src/shader.rs": "fn emit(n: Shader) { format_inst(n.wave64); }\n",
+                "crates/gpu/src/arc.rs": "pub fn arc_hint() {}\n",
+            },
+        )
+        wc = w64_only.compatibility
+        self.assertEqual(wc["v"], 3)
+        self.assertTrue(wc["shader_pipeline"]["wave64_only"])
+        self.assertEqual(wc["gpus"], {"nvidia": "none", "amd": "targeted", "intel": "none", "apple": "none"})
+        self.assertIn("Wave64-only", wc["notes"][0])
+
+        # Bundling XeSS alone (DP4a runs on NVIDIA/AMD) must not promote Intel from `unverified`.
+        xess_only = scan_tree_and_files(
+            "example/xess-only",
+            "main",
+            "MIT",
+            ["crates/gpu/src/d3d.rs"],
+            {"crates/gpu/src/d3d.rs": 'fn init() { D3D12CreateDevice(0); let _ = "libxess.dll"; }\n'},
+        )
+        self.assertEqual(xess_only.compatibility["gpus"]["intel"], "unverified")
 
     async def test_lightweight_backfill_offline_dmca_and_live_active_repos(self) -> None:
         import json as _json
