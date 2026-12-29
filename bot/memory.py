@@ -192,6 +192,14 @@ class MemoryStore:
         )
         self._conn.commit()
 
+    def has_resumed_once(self, message_id: str) -> bool:
+        """Return True if a one-shot recovery marker has already been recorded."""
+        row = self._conn.execute(
+            "SELECT 1 FROM memories WHERE scope = 'system' AND key = ?",
+            (f"resumed_once:{message_id}",),
+        ).fetchone()
+        return row is not None
+
     def claim_resumed_once(self, message_id: str) -> bool:
         """Atomically record a one-shot recovery marker; returns True only on the first call."""
         cur = self._conn.execute(

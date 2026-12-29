@@ -1478,9 +1478,6 @@ class AxionBot:
         try:
             if not self.deepseek.enabled:
                 return
-            claim_key = "fidelity-v2-targeted-backfill:2026-12-29"
-            if not self.memory.claim_resumed_once(claim_key):
-                return
 
             # Targeted substrings matching key active builds across Vodka forks, PengVIn/WingVIn, and Axion.
             needles = (
@@ -1498,17 +1495,29 @@ class AxionBot:
                 "getmoonshine/moonshine",
                 "niansi12580/kestrel-next",
             )
+            claim_prefix = "fidelity-v2-backfill-r2"
             entries = self.memory.list_ledger_entries(status="active", limit=200)
             targets = [
                 e for e in entries
                 if any(n in (e.repo_key or "").lower() or n in (e.display_repo or "").lower() for n in needles)
+                and not self.memory.has_resumed_once(f"{claim_prefix}:{e.repo_key}")
             ]
             if not targets:
                 return
 
+            # Prioritize vodka-continued and PengVIn first so the primary comparison updates within ~1 min.
+            targets.sort(
+                key=lambda e: (
+                    0 if "vodka-continued" in (e.repo_key or "").lower() else (
+                        1 if "pengvin" in (e.repo_key or "").lower() else 2
+                    ),
+                    e.repo_key or "",
+                )
+            )
+
             logger.info(
                 "Targeted fidelity-v2 backfill (%s): refreshing %d/%d active ledger entries",
-                claim_key,
+                claim_prefix,
                 len(targets),
                 len(entries),
             )
@@ -1517,6 +1526,9 @@ class AxionBot:
                 spec = (entry.url or entry.display_repo or "").strip()
                 if not spec:
                     continue
+                # INVARIANT: claim per-repo AFTER validation completes so a mid-batch redeploy
+                # resumes remaining repos instead of silently skipping the entire batch.
+                repo_claim = f"{claim_prefix}:{entry.repo_key}"
                 try:
                     report = await self.validator.validate(
                         spec,
@@ -1526,6 +1538,7 @@ class AxionBot:
                         extra_anchors=extra_anchors,
                         allow_mod_scans=False,
                     )
+                    self.memory.claim_resumed_once(repo_claim)
                     logger.info(
                         "Targeted fidelity-v2 backfill done for %s: fidelity=%s settings=%d err=%s",
                         entry.repo_key,
