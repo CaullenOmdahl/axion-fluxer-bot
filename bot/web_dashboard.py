@@ -3683,12 +3683,35 @@ _COMPARE_HTML = _compose(r"""<!doctype html>
       margin: 22px 0 14px; padding: 16px; border-radius: 10px;
       background: var(--panel); border: 1px solid var(--rule-soft);
     }
+    .pick-col { position: relative; }
     .pick-col label { display: block; font-size: 0.78rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px; }
-    .pick-col select {
-      width: 100%; min-height: 42px; padding: 0 12px; border-radius: 6px;
-      border: 1px solid var(--rule-soft); background: var(--surface); color: var(--ink); font-size: 0.88rem;
+    .combo-wrap { position: relative; display: flex; align-items: center; }
+    .pick-col input[type="search"] {
+      width: 100%; min-height: 42px; padding: 0 34px 0 12px; border-radius: 6px;
+      border: 1px solid var(--rule-soft); background: var(--surface); color: var(--ink); font-size: 0.9rem;
     }
-    .pick-col select:hover { border-color: var(--rule-strong); }
+    .pick-col input[type="search"]:hover, .pick-col input[type="search"]:focus { border-color: var(--rule-strong); outline: none; }
+    .combo-clear {
+      position: absolute; right: 6px; width: 24px; height: 24px; border: 0; border-radius: 4px;
+      background: transparent; color: var(--muted); cursor: pointer; font-size: 1rem; line-height: 1; display: none;
+    }
+    .combo-clear:hover { color: var(--ink); background: var(--hover); }
+    .combo-clear.show { display: inline-flex; align-items: center; justify-content: center; }
+    .combo-list {
+      position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 40;
+      max-height: 310px; overflow-y: auto; margin: 0; padding: 4px; list-style: none;
+      background: var(--panel); border: 1px solid var(--rule-strong); border-radius: 8px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32); display: none;
+    }
+    .combo-list.open { display: block; }
+    .combo-opt {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 10px; border-radius: 6px; cursor: pointer; font-size: 0.86rem;
+    }
+    .combo-opt:hover, .combo-opt.is-active { background: var(--hover); }
+    .combo-opt .co-name { font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .combo-opt .co-meta { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; font-family: var(--mono); font-size: 0.75rem; color: var(--muted); }
+    .combo-empty { padding: 12px 10px; font-size: 0.83rem; color: var(--muted); text-align: center; }
     .picker-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 20px; }
     .toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 0.85rem; color: var(--muted); cursor: pointer; user-select: none; }
 
@@ -3764,12 +3787,20 @@ _COMPARE_HTML = _compose(r"""<!doctype html>
       <section class="picker" aria-label="Choose two projects to compare">
         <div class="pick-col">
           <label for="selA">Project A</label>
-          <select id="selA"><option value="">Loading builds…</option></select>
+          <div class="combo-wrap">
+            <input id="selA" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="listA" placeholder="Type to search builds (e.g. PengVIn, coroq, Revive)…" autocomplete="off" spellcheck="false" />
+            <button type="button" class="combo-clear" id="clearA" aria-label="Clear Project A">×</button>
+          </div>
+          <ul id="listA" class="combo-list" role="listbox"></ul>
         </div>
         <button class="btn" id="swapBtn" type="button" title="Swap Project A and Project B">⇄ Swap</button>
         <div class="pick-col">
           <label for="selB">Project B</label>
-          <select id="selB"><option value="">Loading builds…</option></select>
+          <div class="combo-wrap">
+            <input id="selB" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="listB" placeholder="Type to search builds (e.g. vodka, Axion, kelvaroq)…" autocomplete="off" spellcheck="false" />
+            <button type="button" class="combo-clear" id="clearB" aria-label="Clear Project B">×</button>
+          </div>
+          <ul id="listB" class="combo-list" role="listbox"></ul>
         </div>
       </section>
 
@@ -3789,8 +3820,9 @@ _COMPARE_HTML = _compose(r"""<!doctype html>
     /*JS_SHARED*/
 
     const reportPath = (key) => "/report/" + String(key || "").split("/").map(encodeURIComponent).join("/");
-    const selA = $("selA"), selB = $("selB"), mount = $("mount"), onlyDiff = $("onlyDiff");
+    const selA = $("selA"), selB = $("selB"), listA = $("listA"), listB = $("listB"), clearA = $("clearA"), clearB = $("clearB"), mount = $("mount"), onlyDiff = $("onlyDiff");
     let builds = [];
+    let selectedA = "", selectedB = "";
     const detailCache = new Map();
 
     const SETTING_LABELS = {
@@ -3994,8 +4026,127 @@ _COMPARE_HTML = _compose(r"""<!doctype html>
       `;
     }
 
+    function labelFor(b) {
+      return b ? (b.display_repo || b.repo_key) : "";
+    }
+
+    function createCombo(input, listEl, clearBtn, getKey, setKey) {
+      let matches = [];
+      let activeIdx = -1;
+
+      const close = () => {
+        listEl.classList.remove("open");
+        input.setAttribute("aria-expanded", "false");
+        activeIdx = -1;
+      };
+
+      const pick = (b) => {
+        setKey(b ? b.repo_key : "");
+        input.value = labelFor(b);
+        clearBtn.classList.toggle("show", !!b);
+        close();
+        runCompare();
+      };
+
+      const renderList = (query) => {
+        const q = String(query || "").trim().toLowerCase();
+        const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+        matches = builds.filter((b) => {
+          if (!terms.length) return true;
+          const hay = `${b.display_repo || ""} ${b.repo_key || ""} ${b.host || ""} ${b.verdict || ""}`.toLowerCase();
+          return terms.every((t) => hay.includes(t));
+        }).slice(0, 40);
+
+        if (!matches.length) {
+          listEl.innerHTML = '<li class="combo-empty">No matching projects</li>';
+        } else {
+          listEl.innerHTML = matches.map((b, i) => {
+            const fid = b.fidelity != null ? `fid ${b.fidelity}` : "unverified";
+            const arch = b.status === "dmca_removed" ? " · archived" : "";
+            const vCls = b.verdict === "PASS" ? "ok" : (b.verdict === "FAIL" ? "bad" : "warn");
+            return `<li class="combo-opt${i === activeIdx ? " is-active" : ""}" role="option" data-idx="${i}">
+              <span class="co-name">${esc(labelFor(b))}</span>
+              <span class="co-meta"><span class="chip ${vCls}" style="margin:0">${esc(b.verdict || "?")}</span><span>${esc(fid)}${esc(arch)}</span></span>
+            </li>`;
+          }).join("");
+        }
+        listEl.classList.add("open");
+        input.setAttribute("aria-expanded", "true");
+      };
+
+      const setActive = (idx) => {
+        if (!matches.length) { activeIdx = -1; return; }
+        activeIdx = (idx + matches.length) % matches.length;
+        listEl.querySelectorAll(".combo-opt").forEach((el, i) => {
+          el.classList.toggle("is-active", i === activeIdx);
+          if (i === activeIdx) el.scrollIntoView({ block: "nearest" });
+        });
+      };
+
+      input.addEventListener("focus", () => {
+        renderList(getKey() && input.value === labelFor(builds.find((b) => b.repo_key === getKey())) ? "" : input.value);
+      });
+      input.addEventListener("input", () => {
+        clearBtn.classList.toggle("show", !!input.value);
+        const exact = builds.find((b) => labelFor(b).toLowerCase() === input.value.trim().toLowerCase() || b.repo_key.toLowerCase() === input.value.trim().toLowerCase());
+        if (!input.value.trim()) { setKey(""); runCompare(); }
+        else if (exact) { setKey(exact.repo_key); }
+        activeIdx = 0;
+        renderList(input.value);
+      });
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          if (!listEl.classList.contains("open")) renderList(input.value);
+          setActive(activeIdx + 1);
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          if (!listEl.classList.contains("open")) renderList(input.value);
+          setActive(activeIdx - 1);
+        } else if (ev.key === "Enter") {
+          if (listEl.classList.contains("open") && matches.length) {
+            ev.preventDefault();
+            pick(matches[activeIdx >= 0 ? activeIdx : 0]);
+          }
+        } else if (ev.key === "Escape") {
+          close();
+        }
+      });
+      listEl.addEventListener("mousedown", (ev) => {
+        const opt = ev.target.closest(".combo-opt");
+        if (!opt) return;
+        ev.preventDefault();
+        const b = matches[Number(opt.dataset.idx)];
+        if (b) pick(b);
+      });
+      input.addEventListener("blur", () => {
+        setTimeout(() => {
+          close();
+          const cur = builds.find((b) => b.repo_key === getKey());
+          if (cur) input.value = labelFor(cur);
+          clearBtn.classList.toggle("show", !!input.value);
+        }, 120);
+      });
+      clearBtn.addEventListener("click", () => {
+        pick(null);
+        input.focus();
+      });
+
+      return {
+        setByKey(key) {
+          const b = builds.find((x) => x.repo_key === key) || null;
+          setKey(b ? b.repo_key : "");
+          input.value = labelFor(b);
+          clearBtn.classList.toggle("show", !!b);
+        },
+      };
+    }
+
+    const comboA = createCombo(selA, listA, clearA, () => selectedA, (k) => { selectedA = k; });
+    const comboB = createCombo(selB, listB, clearB, () => selectedB, (k) => { selectedB = k; });
+
     async function runCompare() {
-      const aKey = selA.value, bKey = selB.value;
+      const aKey = selectedA, bKey = selectedB;
       syncUrl(aKey, bKey);
       if (!aKey || !bKey) {
         mount.innerHTML = '<p class="empty">Select two projects above to compare them side by side.</p>';
@@ -4018,29 +4169,20 @@ _COMPARE_HTML = _compose(r"""<!doctype html>
       const res = await fetch("/api/builds", { cache: "no-cache" });
       const data = await res.json();
       builds = (data.builds || []).slice().sort((x, y) => String(x.display_repo || x.repo_key).localeCompare(String(y.display_repo || y.repo_key)));
-      const opts = ['<option value="">— Select a project —</option>'].concat(
-        builds.map((b) => {
-          const fid = b.fidelity != null ? ` · fid ${b.fidelity}` : "";
-          const tag = b.status === "dmca_removed" ? " [archived]" : "";
-          return `<option value="${esc(b.repo_key)}">${esc(b.display_repo || b.repo_key)} (${esc(b.verdict || "?")}${fid})${tag}</option>`;
-        })
-      ).join("");
-      selA.innerHTML = opts;
-      selB.innerHTML = opts;
       const params = new URLSearchParams(location.search);
       const qa = params.get("a") || "", qb = params.get("b") || "";
-      if (qa && builds.some((b) => b.repo_key === qa)) selA.value = qa;
-      if (qb && builds.some((b) => b.repo_key === qb)) selB.value = qb;
-      if (selA.value && selB.value) runCompare();
+      if (qa) comboA.setByKey(qa);
+      if (qb) comboB.setByKey(qb);
+      if (selectedA && selectedB) runCompare();
     }
 
-    selA.addEventListener("change", runCompare);
-    selB.addEventListener("change", runCompare);
     onlyDiff.addEventListener("change", () => {
       document.querySelectorAll(".cmp-table tr.is-same").forEach((tr) => tr.classList.toggle("hide-same", onlyDiff.checked));
     });
     $("swapBtn").addEventListener("click", () => {
-      const tmp = selA.value; selA.value = selB.value; selB.value = tmp;
+      const prevA = selectedA, prevB = selectedB;
+      comboA.setByKey(prevB);
+      comboB.setByKey(prevA);
       runCompare();
     });
     $("copyLinkBtn").addEventListener("click", async () => {
