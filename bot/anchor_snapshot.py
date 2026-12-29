@@ -91,8 +91,9 @@ def build(clone: str, slug: str) -> Path:
         keys = ""
         if _is_source_file(path):
             text = subprocess.check_output([*git, "cat-file", "blob", sha]).decode("utf-8", "replace")
-            # Same 1 MiB limit as the live comparison, so both give the same figure.
-            keys = "".join(line_key(line) for line in clean_line_counts(text[:1_048_576]).elements())
+            # Do not truncate at 1 MiB: live git comparisons read full multi-MB replacement HLSL/C
+            # files, so truncating offline snapshots caused live anchors to outscore offline ones.
+            keys = "".join(line_key(line) for line in clean_line_counts(text[:8_388_608]).elements())
         files[path] = [sha, keys]
     SNAPSHOT_DIR.mkdir(exist_ok=True)
     target = _file_for(slug)
