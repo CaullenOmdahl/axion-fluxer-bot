@@ -331,3 +331,46 @@ def test_anchor_snapshot_larp_slug_fallback() -> None:
         snap = anchor_snapshot.load("larp-more-better/larp-more-better")
         assert snap is not None
         assert snap.slug.lower() == "larpcity/larp"
+
+
+def test_save_facts_from_source_matches_save_facts(tmp_path: Path) -> None:
+    from bot.git_source import RepoFile
+
+    class _FakeReader:
+        def __init__(self, blobs: dict[str, bytes]) -> None:
+            self._blobs = blobs
+
+        def read_many(self, files: list[RepoFile]):
+            for rf in files:
+                yield rf, self._blobs[rf.path]
+
+    src_text = "fn dup_line() { let x = 1; }\nfn dup_line() { let x = 1; }\nfn uniq_line() { let y = 2; }\n"
+    src_bytes = src_text.encode("utf-8")
+    bin_bytes = b"not text\x00binary payload"
+    rf_src = RepoFile("src/main.rs", "sha_src", len(src_bytes))
+    rf_bin = RepoFile("src/blob.rs", "sha_bin", len(bin_bytes))
+
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    repo_facts.save_facts(
+        dir_a,
+        repo_key="github.com/example/parity",
+        head_sha="h1",
+        tree_paths=["src/main.rs", "src/blob.rs"],
+        source_blobs=[("src/main.rs", "sha_src", len(src_bytes)), ("src/blob.rs", "sha_bin", len(bin_bytes))],
+        repo_files=_DummyRepoFiles({"src/main.rs": src_text}),
+    )
+    repo_facts.save_facts_from_source(
+        dir_b,
+        repo_key="github.com/example/parity",
+        head_sha="h1",
+        tree_paths=["src/main.rs", "src/blob.rs"],
+        source_files=[rf_src, rf_bin],
+        source_reader=_FakeReader({"src/main.rs": src_bytes, "src/blob.rs": bin_bytes}),
+    )
+    fa = repo_facts.load_facts(dir_a, "github.com/example/parity", expected_sha="h1")
+    fb = repo_facts.load_facts(dir_b, "github.com/example/parity", expected_sha="h1")
+    assert fa is not None and fb is not None
+    assert fa.shas == fb.shas
+    assert fa.line_counts("src/main.rs") == fb.line_counts("src/main.rs")
+    assert fa.line_counts("src/blob.rs") == fb.line_counts("src/blob.rs")

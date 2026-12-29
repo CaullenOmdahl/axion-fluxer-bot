@@ -3382,7 +3382,9 @@ class PublicRepoValidator:
         entry: Any,
         rows: list[tuple[str, dict[str, Any], ValidationReport]],
         *,
-        per_repo_timeout: float = 45.0,
+        per_repo_timeout: float = 180.0,
+        needs_compat: bool = True,
+        cpu_lock: asyncio.Lock | None = None,
     ) -> bool:
         """Shallow-fetch one active repository, save `RepoFacts`, and run whole-repo trust/compatibility with 0 LLM calls.
 
@@ -3399,7 +3401,7 @@ class PublicRepoValidator:
 
         target_sha = str(getattr(entry, "last_head_sha", "") or "").strip()
 
-        async def _fetch_and_scan() -> tuple[int, list[tuple[str, str]], dict[str, Any], dict[str, Any]] | None:
+        async def _fetch_and_scan() -> tuple[bool, int, list[tuple[str, str]], dict[str, Any], dict[str, Any]] | None:
             for git_url, scheme, host, slug, is_radicle, is_mirror in candidates:
                 if not await asyncio.to_thread(source_resolver.is_safe_public_host, host):
                     continue
@@ -3433,7 +3435,28 @@ class PublicRepoValidator:
                     )
                     commit = ""
                     with access_ctx:
-                        for ref in refs_to_try:
+                        ordered_refs = list(refs_to_try)
+                        if target_sha and not is_mirror:
+                            branch_names = [
+                                b for b in dict.fromkeys([
+                                    str(getattr(entry, "last_branch", "") or "").strip(),
+                                    str(primary_report.default_branch or "").strip(),
+                                ])
+                                if b
+                            ]
+                            try:
+                                adv = await remote_refs(git_url, "HEAD", *(f"refs/heads/{b}" for b in branch_names))
+                            except GitError:
+                                adv = {}
+                            fast_tips: list[str] = []
+                            for b in branch_names:
+                                if adv.get(f"refs/heads/{b}") == target_sha:
+                                    fast_tips.append(b)
+                            if adv.get("HEAD") == target_sha:
+                                fast_tips.append("HEAD")
+                            if fast_tips:
+                                ordered_refs = list(dict.fromkeys([*fast_tips, *ordered_refs]))
+                        for ref in ordered_refs:
                             try:
                                 commit = await copy.fetch(ref, depth=1)
                                 if commit:
@@ -3455,39 +3478,64 @@ class PublicRepoValidator:
                             except GitError:
                                 pass
 
-                    with (
-                        private_access(git_url, self._own_token)
-                        if (use_own_token and active_source is copy)
-                        else contextlib.nullcontext()
-                    ):
-                        scan = await name_scan.scan_repository(active_source, files)
                     tree_paths = [f.path for f in files]
+                    if not needs_compat:
+                        if self._facts_dir is not None and commit and tree_paths:
+                            src_repo_files = [f for f in files if _is_source_file(f.path)]
+                            norm_rk = self._cache_store._norm_repo_key(entry.repo_key)
+                            async with (cpu_lock if cpu_lock is not None else contextlib.nullcontext()):
+                                def _stream_facts() -> Path | None:
+                                    with (
+                                        private_access(git_url, self._own_token)
+                                        if (use_own_token and active_source is copy)
+                                        else contextlib.nullcontext()
+                                    ):
+                                        return repo_facts.save_facts_from_source(
+                                            self._facts_dir,
+                                            repo_key=norm_rk,
+                                            head_sha=commit,
+                                            tree_paths=tree_paths,
+                                            source_files=src_repo_files,
+                                            source_reader=active_source,
+                                        )
+                                saved = await asyncio.to_thread(_stream_facts)
+                            if saved is not None:
+                                return True, len(files), [], {}, {}
+                        return None
 
-                    def _analyze_repo_metadata() -> tuple[list[tuple[str, str]], dict[str, Any], dict[str, Any]]:
-                        # Offload CPU-bound regex scans off the asyncio event loop so dashboard HTTP
-                        # responses and Railway healthchecks stay responsive while large repos backfill.
-                        caps_out, prov_out, _extra_sec = platform_compat.detect_whole_repo_trust(
-                            tree_paths, scan.files,
-                        )
-                        compat_out = platform_compat.detect_platform_compatibility(
-                            tree_paths, scan.files, is_mod=primary_report.is_mod, offline_inferred=False,
-                        )
-                        return caps_out, prov_out, compat_out
+                    async with (cpu_lock if cpu_lock is not None else contextlib.nullcontext()):
+                        with (
+                            private_access(git_url, self._own_token)
+                            if (use_own_token and active_source is copy)
+                            else contextlib.nullcontext()
+                        ):
+                            scan = await name_scan.scan_repository(active_source, files)
 
-                    caps, prov, compat = await asyncio.to_thread(_analyze_repo_metadata)
-                    if self._facts_dir is not None and commit and tree_paths:
-                        source_blobs = [(f.path, f.sha, f.size) for f in files if _is_source_file(f.path)]
-                        norm_rk = self._cache_store._norm_repo_key(entry.repo_key)
-                        await asyncio.to_thread(
-                            repo_facts.save_facts,
-                            self._facts_dir,
-                            repo_key=norm_rk,
-                            head_sha=commit,
-                            tree_paths=tree_paths,
-                            source_blobs=source_blobs,
-                            repo_files=scan.files,
-                        )
-                    return len(scan.files.files), caps, prov, compat
+                        def _analyze_repo_metadata() -> tuple[list[tuple[str, str]], dict[str, Any], dict[str, Any]]:
+                            # Offload CPU-bound regex scans off the asyncio event loop so dashboard HTTP
+                            # responses and Railway healthchecks stay responsive while large repos backfill.
+                            caps_out, prov_out, _extra_sec = platform_compat.detect_whole_repo_trust(
+                                tree_paths, scan.files,
+                            )
+                            compat_out = platform_compat.detect_platform_compatibility(
+                                tree_paths, scan.files, is_mod=primary_report.is_mod, offline_inferred=False,
+                            )
+                            return caps_out, prov_out, compat_out
+
+                        caps, prov, compat = await asyncio.to_thread(_analyze_repo_metadata)
+                        if self._facts_dir is not None and commit and tree_paths:
+                            source_blobs = [(f.path, f.sha, f.size) for f in files if _is_source_file(f.path)]
+                            norm_rk = self._cache_store._norm_repo_key(entry.repo_key)
+                            await asyncio.to_thread(
+                                repo_facts.save_facts,
+                                self._facts_dir,
+                                repo_key=norm_rk,
+                                head_sha=commit,
+                                tree_paths=tree_paths,
+                                source_blobs=source_blobs,
+                                repo_files=scan.files,
+                            )
+                    return False, len(scan.files.files), caps, prov, compat
                 except Exception as exc:
                     logger.debug("Lightweight backfill candidate %s failed: %s", git_url, exc)
                     continue
@@ -3507,7 +3555,13 @@ class PublicRepoValidator:
             logger.info("Lightweight metadata backfill kept offline inference for %s (remote unavailable)", entry.repo_key)
             return False
 
-        scanned_count, caps, prov, compat = result
+        facts_only, scanned_count, caps, prov, compat = result
+        if facts_only:
+            if str(getattr(entry, "host", "") or "").lower() == "github.com":
+                await self._detect_github_relocations(
+                    host=entry.host, repo=entry.display_repo, url=entry.url,
+                )
+            return True
         wrote_any = False
         for cache_key, raw_data, rep in rows:
             if scanned_count > rep.files_scanned:
@@ -3530,7 +3584,7 @@ class PublicRepoValidator:
         self,
         *,
         concurrency: int = 2,
-        per_repo_timeout: float = 45.0,
+        per_repo_timeout: float = 180.0,
     ) -> int:
         """Pass 2 (background shallow-git pass, 0 LLM cost): upgrade active ledger entries to full scans.
 
@@ -3563,7 +3617,7 @@ class PublicRepoValidator:
             rows_by_key.setdefault(norm_key, []).append((cache_key, head_sha, data, rep))
 
         active_entries = self._cache_store.list_ledger_entries(status="active", limit=500)
-        targets: list[tuple[Any, list[tuple[str, dict[str, Any], ValidationReport]]]] = []
+        targets: list[tuple[Any, list[tuple[str, dict[str, Any], ValidationReport]], str, bool]] = []
         for entry in active_entries:
             norm_key = self._cache_store._norm_repo_key(entry.repo_key)
             candidates = rows_by_key.get(norm_key) or []
@@ -3587,7 +3641,7 @@ class PublicRepoValidator:
             has_facts_claim = hasattr(self._cache_store, "has_resumed_once") and self._cache_store.has_resumed_once(facts_claim)
             if not ((needs_compat and not has_compat_claim) or (needs_facts and not has_facts_claim)):
                 continue
-            targets.append((entry, [(ck, d, rep) for ck, _sha, d, rep in selected], facts_claim))
+            targets.append((entry, [(ck, d, rep) for ck, _sha, d, rep in selected], facts_claim, bool(needs_compat and not has_compat_claim)))
 
         if not targets:
             return 0
@@ -3599,12 +3653,17 @@ class PublicRepoValidator:
             len(active_entries),
         )
         sem = asyncio.Semaphore(max(1, concurrency))
+        cpu_lock = asyncio.Lock()
         upgraded = 0
 
-        async def _worker(entry: Any, entry_rows: list[tuple[str, dict[str, Any], ValidationReport]], f_claim: str) -> bool:
+        async def _worker(entry: Any, entry_rows: list[tuple[str, dict[str, Any], ValidationReport]], f_claim: str, row_needs_compat: bool) -> bool:
             async with sem:
                 ok = await self._backfill_one_active_repo(
-                    entry, entry_rows, per_repo_timeout=per_repo_timeout,
+                    entry,
+                    entry_rows,
+                    per_repo_timeout=per_repo_timeout,
+                    needs_compat=row_needs_compat,
+                    cpu_lock=cpu_lock,
                 )
                 if hasattr(self._cache_store, "claim_resumed_once"):
                     self._cache_store.claim_resumed_once(
@@ -3619,7 +3678,7 @@ class PublicRepoValidator:
                 await asyncio.sleep(0.15)
                 return ok
 
-        results = await asyncio.gather(*(_worker(e, r, fc) for e, r, fc in targets), return_exceptions=True)
+        results = await asyncio.gather(*(_worker(e, r, fc, nc) for e, r, fc, nc in targets), return_exceptions=True)
         for res in results:
             if res is True:
                 upgraded += 1

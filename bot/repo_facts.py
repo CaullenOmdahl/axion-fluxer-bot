@@ -86,6 +86,24 @@ def facts_dir_for_db(db_path: str | None) -> Path | None:
     return Path(db_path).resolve().parent / "repo_facts"
 
 
+def _hash_cleaned_text(text: str, line_hash_cache: dict[str, str]) -> str:
+    """Hash cleaned lines once per unique line and expand counts (order-invariant for Counter)."""
+    from .repo_validator import clean_line_counts
+
+    if not text:
+        return ""
+    counts = clean_line_counts(text[:_MAX_FINGERPRINT_CHARS])
+    parts: list[str] = []
+    for line, cnt in counts.items():
+        h = line_hash_cache.get(line)
+        if h is None:
+            h = anchor_snapshot.line_key(line)
+            if len(line_hash_cache) < 200_000:
+                line_hash_cache[line] = h
+        parts.append(h * cnt if cnt > 1 else h)
+    return "".join(parts)
+
+
 def save_facts(
     facts_dir: Path | None,
     *,
@@ -100,9 +118,8 @@ def save_facts(
     if facts_dir is None or not repo_key or not head_sha:
         return None
     try:
-        from .repo_validator import clean_line_counts
-
         facts_dir.mkdir(parents=True, exist_ok=True)
+        line_hash_cache: dict[str, str] = {}
         src_map: dict[str, list[Any]] = {}
         for path, sha, sz in source_blobs:
             text = None
@@ -110,12 +127,7 @@ def save_facts(
                 text = repo_files.text(path)
             if text is None and fallback_texts:
                 text = fallback_texts.get(path)
-            keys = ""
-            if isinstance(text, str) and text:
-                keys = "".join(
-                    anchor_snapshot.line_key(line)
-                    for line in clean_line_counts(text[:_MAX_FINGERPRINT_CHARS]).elements()
-                )
+            keys = _hash_cleaned_text(text, line_hash_cache) if isinstance(text, str) and text else ""
             src_map[path] = [sha, int(sz), keys]
 
         payload = {
@@ -127,12 +139,52 @@ def save_facts(
         }
         target = facts_dir / _safe_filename(repo_key)
         tmp = target.with_suffix(".tmp")
-        with gzip.open(tmp, "wt", encoding="utf-8") as handle:
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=1) as handle:
             json.dump(payload, handle, separators=(",", ":"))
         os.replace(tmp, target)
         return target
     except Exception as exc:
         logger.warning("Failed to persist RepoFacts for %s: %s", repo_key, exc)
+        return None
+
+
+def save_facts_from_source(
+    facts_dir: Path | None,
+    *,
+    repo_key: str,
+    head_sha: str,
+    tree_paths: list[str],
+    source_files: list[Any],
+    source_reader: Any,
+) -> Path | None:
+    """Stream source blobs directly from `GitRepo`/`ArchiveSource.read_many` into `RepoFacts` (zero zlib)."""
+    if facts_dir is None or not repo_key or not head_sha:
+        return None
+    try:
+        facts_dir.mkdir(parents=True, exist_ok=True)
+        line_hash_cache: dict[str, str] = {}
+        src_map: dict[str, list[Any]] = {rf.path: [rf.sha, int(rf.size), ""] for rf in source_files}
+        readable = [rf for rf in source_files if 0 < int(rf.size) <= 32 * 1024 * 1024]
+        for rf, data in source_reader.read_many(readable):
+            if b"\0" in data:
+                continue
+            text = data[:_MAX_FINGERPRINT_CHARS].decode("utf-8", "replace")
+            src_map[rf.path] = [rf.sha, int(rf.size), _hash_cleaned_text(text, line_hash_cache)]
+        payload = {
+            "version": FACTS_SCHEMA_VERSION,
+            "repo_key": repo_key.strip().lower(),
+            "head_sha": head_sha.strip(),
+            "tree_paths": list(tree_paths),
+            "source_files": src_map,
+        }
+        target = facts_dir / _safe_filename(repo_key)
+        tmp = target.with_suffix(".tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=1) as handle:
+            json.dump(payload, handle, separators=(",", ":"))
+        os.replace(tmp, target)
+        return target
+    except Exception as exc:
+        logger.warning("Failed to stream RepoFacts for %s: %s", repo_key, exc)
         return None
 
 
