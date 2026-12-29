@@ -401,12 +401,22 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256("\0".join(parts).encode("utf-8", "replace")).hexdigest()[:16]
 
 
-# Taken from the code itself, so changing a rule, price or prompt cannot leave old results in use.
-# Two values because reading the launch settings is by far the dearest part: other changes keep it.
+# Taken from the code itself, so changing a rule or prompt cannot leave old results in use.
+# Split into three hashes:
+# - `_RULES`: deterministic scanner/DMCA/lineage/compat rules.
+# - `_SETTINGS_RULES`: LLM fact-extraction prompt/kinds/tools ONLY (changing `price()` weights
+#   never invalidates cached LLM extractions!).
+# - `_PRICE_RULES`: pure-Python `default_settings.price` weights; changes trigger instant
+#   zero-LLM offline re-pricing (`reprice_cached_fidelity`) across all cached builds.
 _RULES = _digest(*(Path(__file__).with_name(n).read_text("utf-8") for n in ("repo_validator.py", "name_scan.py", "anchor_snapshot.py", "git_source.py", "lineage.py", "platform_compat.py")))
 _SETTINGS_RULES = _digest(
-    Path(__file__).with_name("default_settings.py").read_text("utf-8"), inspect.getsource(DeepSeekClient.investigate)
+    json.dumps(default_settings.KINDS, sort_keys=True),
+    default_settings._SYSTEM,
+    json.dumps(default_settings.TOOLS, sort_keys=True),
+    inspect.getsource(default_settings._recheck_prompt),
+    inspect.getsource(DeepSeekClient.investigate),
 )
+_PRICE_RULES = _digest(inspect.getsource(default_settings.price))
 
 # Role names (case-insensitive) authorized to invoke `!validate` in any guild.
 ALLOWED_VALIDATOR_ROLE_NAMES: frozenset[str] = frozenset({
@@ -636,6 +646,7 @@ def _validation_report_to_dict(report: ValidationReport) -> dict[str, Any]:
                     "unsettled": s.unsettled,
                     "judged": s.judged,
                     "quotes": list(s.quotes),
+                    "value": s.value,
                 }
                 for s in report.default_settings
             ]
@@ -681,6 +692,7 @@ def _validation_report_from_dict(data: dict[str, Any]) -> ValidationReport:
                 unsettled=bool(item.get("unsettled")),
                 judged=bool(item.get("judged", True)),
                 quotes=[str(q) for q in (item.get("quotes") or [])],
+                value=float(item["value"]) if item.get("value") is not None else None,
             )
             for item in raw_settings
             if isinstance(item, dict)
@@ -2224,7 +2236,7 @@ def _eli5_summary(report: ValidationReport) -> str:
 
 # What the fidelity score covers, shown beside it so 100 is not read as "identical to the console on
 # every card". INVARIANT: matches the card size the AI is told to assume in `default_settings.py`.
-_FIDELITY_SCOPE = "*Default settings on a 12 GB card*"
+_FIDELITY_SCOPE = "*Default settings on a 16 GB card*"
 
 
 # Fluxer allows 1024 characters in one section of a card and 4096 in a card's own text.
@@ -2468,7 +2480,7 @@ def format_validation_report(report: ValidationReport) -> str:
     badge = {"PASS": "PASS", "WARN": "WARN", "FAIL": "FAIL"}.get(report.overall_status, report.overall_status)
     lines = [
         f"**Repo Validation — `{report.repo}` (`{report.default_branch}`) — `{badge}`**",
-        f"Hardware Fidelity: **`{'N/A' if report.fidelity_unverified else str(report.fidelity_score) + '/100'}`**{'' if report.fidelity_unverified else ' (default settings on a 12 GB card)'} · DMCA Risk: **`{report.dmca_risk_score}/100`** · License: `{report.license_spdx}` · Tree: `{report.tree_entries}` files · Sampled: `{report.files_scanned}` files",
+        f"Hardware Fidelity: **`{'N/A' if report.fidelity_unverified else str(report.fidelity_score) + '/100'}`**{'' if report.fidelity_unverified else ' (default settings on a 16 GB card)'} · DMCA Risk: **`{report.dmca_risk_score}/100`** · License: `{report.license_spdx}` · Tree: `{report.tree_entries}` files · Sampled: `{report.files_scanned}` files",
         "",
         f"- **DMCA / Asset Policy:** `{report.category_status('dmca')}`",
         f"- **License Adherence (`{report.license_spdx}`):** `{report.category_status('license')}`",
@@ -2797,6 +2809,84 @@ class PublicRepoValidator:
 
         if updated:
             logger.info("Offline metadata backfill enriched %d cached validation row(s)", updated)
+        return updated
+
+    def reprice_cached_fidelity(self) -> int:
+        """Zero-LLM, <100ms offline re-pricing pass across all cached builds.
+
+        Whenever weights in `default_settings.price()` change (`_PRICE_RULES`), recomputes
+        every stored `DefaultSetting` (that has a raw numeric `value`) and updates both
+        `validation_cache` and `repo_ledger.fidelity` without making a single LLM or network call.
+        """
+        if self._cache_store is None or not (
+            hasattr(self._cache_store, "iter_validation_cache_entries")
+            and hasattr(self._cache_store, "update_validation_cache_payload")
+        ):
+            return 0
+
+        updated = 0
+        for cache_key, host, repo, _branch, _head_sha, payload, _stored_at in self._cache_store.iter_validation_cache_entries():
+            try:
+                data = json.loads(payload)
+                if not isinstance(data, dict) or data.get("price_rules") == _PRICE_RULES:
+                    continue
+                rep_dict = data.get("report")
+                if not isinstance(rep_dict, dict) or rep_dict.get("error"):
+                    continue
+                report = _validation_report_from_dict(rep_dict)
+                if not report.default_settings:
+                    continue
+                repriced, changed = default_settings.reprice_settings(report.default_settings)
+                if changed:
+                    report.default_settings = repriced
+                    # Rebuild only the priced findings emitted from `default_settings`, preserving
+                    # DMCA, license, and deterministic replacement-asset findings untouched.
+                    det_rep_present = any(
+                        f.category == "parity" and "replacement shader/asset file(s)" in f.detail
+                        for f in report.findings
+                    )
+                    report.findings = [
+                        f for f in report.findings
+                        if not (
+                            f.points is not None
+                            and f.category in ("parity", "framegen")
+                            and "replacement shader/asset file(s)" not in f.detail
+                        )
+                    ]
+                    for setting in repriced:
+                        if setting.points:
+                            if setting.kind == "shader_replacements" and det_rep_present:
+                                continue
+                            report.findings.append(
+                                Finding(
+                                    category="framegen" if setting.kind == "frame_generation" else "parity",
+                                    severity="FAIL" if setting.points >= 15 else "WARN",
+                                    location=setting.location,
+                                    detail=(
+                                        f"{default_settings.LABELS[setting.kind]} (`{setting.name}` = `{setting.shown}`): {setting.effect}"
+                                        + (f". {setting.why.rstrip('.')}." if setting.why else ".")
+                                    ),
+                                    points=setting.points,
+                                )
+                            )
+                    data["report"] = _validation_report_to_dict(report)
+                data["price_rules"] = _PRICE_RULES
+                self._cache_store.update_validation_cache_payload(
+                    cache_key, json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                )
+                if changed and hasattr(self._cache_store, "_conn"):
+                    rk, _, _, _ = canonical_key_from_parts(host or report.host, report.repo or repo, report.url)
+                    fid = None if (report.is_mod or report.fidelity_unverified) else report.fidelity_score
+                    self._cache_store._conn.execute(
+                        "UPDATE repo_ledger SET fidelity = ? WHERE repo_key = ?",
+                        (fid, rk),
+                    )
+                    self._cache_store._conn.commit()
+                    updated += 1
+            except Exception as exc:
+                logger.warning("Offline fidelity reprice skipped row %s: %s", repo, exc)
+        if updated:
+            logger.info("Offline fidelity reprice updated %d cached build(s) (0 LLM calls)", updated)
         return updated
 
     def _resolve_backfill_git_candidates(

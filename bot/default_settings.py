@@ -60,6 +60,7 @@ class DefaultSetting:
     unsettled: bool = False  # it looked lowered, but the second look did not finish
     judged: bool = True  # False: the code does not say how big the reduction is
     quotes: list[str] = field(default_factory=list)  # cited `path:line: line`, for the recheck
+    value: float | None = None  # raw numeric value for zero-LLM deterministic re-pricing
 
 
 @dataclass
@@ -260,7 +261,7 @@ _SYSTEM = (
     "- `launcher/**/config.rs`, `**/lmb_config.rs`, `apps/*-gui/src/config.rs`: `impl Default` of the launch options or config.\n"
     "- `**/presets.rs`, `graphics-presets.ts`: optional presets. They matter only if first-run code applies one: look in the "
     "launcher's setup pages (`gui.rs`, setup or welcome pages) for a recommended profile chosen from the card's memory. If so, use "
-    "the preset for a 12 GB card, say so in `why`, and quote the line that applies it.\n"
+    "the preset for a 16 GB card, say so in `why`, and quote the line that applies it.\n"
     "- `crates/*-game/src/settings.rs`: the library's own defaults (`layer_default`) and the numbers behind mode names, such as "
     "`c(\"performance\", 0.5)`.\n"
     "- `crates/*-gpu/src/`: code that acts on the environment variables (upscaler, sampler, mips, half-size interface).\n"
@@ -376,6 +377,25 @@ def price(kind: str, value: float) -> tuple[int, str]:
     raise ValueError(kind)
 
 
+def reprice_settings(settings: list[DefaultSetting]) -> tuple[list[DefaultSetting], bool]:
+    """Deterministically re-price stored settings from their raw `value` with zero LLM calls.
+
+    Returns `(repriced_list, changed)`. Unjudged, unsettled, or legacy entries lacking a stored
+    numeric `value` are preserved unchanged.
+    """
+    out: list[DefaultSetting] = []
+    changed = False
+    for setting in settings:
+        if setting.judged and not setting.unsettled and setting.value is not None and setting.kind in KINDS:
+            new_points, new_effect = price(setting.kind, float(setting.value))
+            if new_points != setting.points or new_effect != setting.effect:
+                out.append(replace(setting, points=new_points, effect=new_effect))
+                changed = True
+                continue
+        out.append(setting)
+    return sorted(out, key=lambda s: (-s.points, s.kind)), changed
+
+
 def _squash(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
@@ -433,7 +453,7 @@ def check_report(data: Any, files: RepoFiles) -> tuple[list[DefaultSetting], lis
         points, effect = price(kind, float(value))
         if kind == "render_scale" and not re.search(r"\d", shown):
             shown = f"{shown} = {value:.2f}"
-        out.append(DefaultSetting(kind, name, shown, effect, points, location, why, quotes=quotes))
+        out.append(DefaultSetting(kind, name, shown, effect, points, location, why, quotes=quotes, value=float(value)))
     return sorted(out, key=lambda s: (-s.points, s.kind)), problems
 
 

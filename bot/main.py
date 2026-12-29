@@ -1296,9 +1296,10 @@ class AxionBot:
         finally:
             self._seed_local_reports()
             self.validator.backfill_offline_cache_metadata()
+            self.validator.reprice_cached_fidelity()
             await self.validator.backfill_active_repo_metadata()
             await self.backfill_missing_anchors()
-            await self.backfill_fidelity_v2()
+            await self.backfill_fidelity_16gb()
             self.queue_all_known_upstreams()
 
     def _seed_local_reports(self) -> None:
@@ -1468,56 +1469,65 @@ class AxionBot:
         except Exception:
             logger.exception("backfill_missing_anchors failed")
 
-    async def backfill_fidelity_v2(self) -> None:
-        """One-shot targeted backfill for the v2 extended fidelity rubric.
+    async def backfill_fidelity_16gb(self) -> None:
+        """One-shot resumable full refresh of all active non-mod builds for the 16 GB rubric.
 
-        Re-validates key active Vodka-lineage forks, PengVIn/WingVIn, Tequila/Kelvaroq/Larp,
-        and Axion builds silently (zero chat spam) so their reports reflect dynamic mip thinning,
-        console tier defaults, sampler overrides, RT completeness, and shader replacements.
+        Populates the 18-kind fidelity audit (16 GB card target), deterministic replacement-asset
+        penalties, and raw numeric `DefaultSetting.value` fields so all future weight changes run
+        instantly offline in `reprice_cached_fidelity()` with zero LLM calls.
         """
         try:
             if not self.deepseek.enabled:
                 return
 
-            # Targeted substrings matching key active builds across Vodka forks, PengVIn/WingVIn, and Axion.
-            needles = (
-                "vodka",
+            priority_order = (
+                "vodka-continued",
                 "pengvin",
-                "wingvin",
-                "coroq",
-                "tequila",
-                "kelvaroq",
-                "larpcity",
-                "larp-more-better",
-                "victory-bogdy",
+                "internalexe/coroq",
                 "axionruntime/axion",
-                "polka-port/polka",
-                "moth6/shotglass",
-                "getmoonshine/moonshine",
-                "niansi12580/kestrel-next",
+                "wingvin",
+                "larpcity/larp",
+                "larp-more-better",
+                "kelvaroq",
+                "tequila",
+                "eternalexe/coroq",
             )
-            claim_prefix = "fidelity-v2-backfill-r2"
-            entries = self.memory.list_ledger_entries(status="active", limit=200)
+            claim_prefix = "fidelity-v3-16gb"
+            # Skip known mod entries using cached report metadata so we only refresh runtimes/emulators.
+            mod_keys: set[str] = set()
+            for host, repo, _branch, _sha, payload, _stored_at in self.memory.iter_validation_cache_rows():
+                try:
+                    data = json.loads(payload)
+                    rep = data.get("report") if isinstance(data, dict) else None
+                    if isinstance(rep, dict) and rep.get("is_mod"):
+                        rk, _, _, _ = canonical_key_from_parts(
+                            host or str(rep.get("host") or ""),
+                            str(rep.get("repo") or repo),
+                            str(rep.get("url") or ""),
+                        )
+                        mod_keys.add(self.memory._norm_repo_key(rk))
+                except Exception:
+                    continue
+
+            entries = self.memory.list_ledger_entries(status="active", limit=300)
             targets = [
                 e for e in entries
-                if any(n in (e.repo_key or "").lower() or n in (e.display_repo or "").lower() for n in needles)
+                if self.memory._norm_repo_key(e.repo_key) not in mod_keys
                 and not self.memory.has_resumed_once(f"{claim_prefix}:{e.repo_key}")
             ]
             if not targets:
                 return
 
-            # Prioritize vodka-continued and PengVIn first so the primary comparison updates within ~1 min.
-            targets.sort(
-                key=lambda e: (
-                    0 if "vodka-continued" in (e.repo_key or "").lower() else (
-                        1 if "pengvin" in (e.repo_key or "").lower() else 2
-                    ),
-                    e.repo_key or "",
-                )
-            )
+            def _prio(entry: Any) -> tuple[int, str]:
+                rk = (entry.repo_key or "").lower()
+                for idx, needle in enumerate(priority_order):
+                    if needle in rk:
+                        return (idx, rk)
+                return (len(priority_order), rk)
 
+            targets.sort(key=_prio)
             logger.info(
-                "Targeted fidelity-v2 backfill (%s): refreshing %d/%d active ledger entries",
+                "Full 16GB fidelity-v3 backfill (%s): refreshing %d/%d active non-mod ledger entries",
                 claim_prefix,
                 len(targets),
                 len(entries),
@@ -1528,7 +1538,7 @@ class AxionBot:
                 if not spec:
                     continue
                 # INVARIANT: claim per-repo AFTER validation completes so a mid-batch redeploy
-                # resumes remaining repos instead of silently skipping the entire batch.
+                # resumes remaining repos instead of silently skipping the batch.
                 repo_claim = f"{claim_prefix}:{entry.repo_key}"
                 try:
                     report = await self.validator.validate(
@@ -1541,17 +1551,17 @@ class AxionBot:
                     )
                     self.memory.claim_resumed_once(repo_claim)
                     logger.info(
-                        "Targeted fidelity-v2 backfill done for %s: fidelity=%s settings=%d err=%s",
+                        "16GB fidelity-v3 backfill done for %s: fidelity=%s settings=%d err=%s",
                         entry.repo_key,
                         report.fidelity_score,
                         len(report.default_settings or []),
                         bool(report.error),
                     )
                 except Exception:
-                    logger.exception("Targeted fidelity-v2 backfill failed for %s", entry.repo_key)
+                    logger.exception("16GB fidelity-v3 backfill failed for %s", entry.repo_key)
                 await asyncio.sleep(1.0)
         except Exception:
-            logger.exception("backfill_fidelity_v2 failed")
+            logger.exception("backfill_fidelity_16gb failed")
 
 
 async def _amain() -> None:

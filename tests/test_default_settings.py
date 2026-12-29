@@ -4,7 +4,7 @@ import json
 import unittest
 
 from bot import name_scan
-from bot.default_settings import DefaultSetting, RepoFiles, check_report, price
+from bot.default_settings import DefaultSetting, RepoFiles, check_report, price, reprice_settings
 from bot.repo_validator import Finding, ValidationReport, apply_default_settings, format_validation_embed
 
 CONFIG = 'Self {\n    render: "performance".into(),\n    mip_drop: 1,\n}\nc("performance", 0.5),\n'
@@ -45,6 +45,25 @@ class CheckTests(unittest.TestCase):
         self.assertEqual([(s.kind, s.points, s.shown, s.location) for s in good],
                          [("render_scale", 20, "performance = 0.50", "src/config.rs:2")])
         self.assertEqual(len(problems), 1)
+        self.assertEqual(good[0].value, 0.5)
+
+    def test_reprice_settings_updates_points_without_llm(self) -> None:
+        s = DefaultSetting(
+            kind="dynamic_mip_thinning",
+            name="band_drop",
+            shown="2",
+            effect="stale",
+            points=99,
+            location="src/cardmem.rs:342",
+            value=2.0,
+        )
+        repriced, changed = reprice_settings([s])
+        self.assertTrue(changed)
+        self.assertEqual(repriced[0].points, 20)
+        self.assertIn("2 mip level", repriced[0].effect)
+        # Second pass is a no-op.
+        _, changed_again = reprice_settings(repriced)
+        self.assertFalse(changed_again)
 
     def test_unknown_size_costs_nothing(self) -> None:
         good, _ = check_report({"settings": [entry("texture_scale", None, "mip_drop: 1")]}, files())
@@ -120,7 +139,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         text = json.dumps(format_validation_embed(report), ensure_ascii=False)
         self.assertIn("Launch Quality Settings", text)
         self.assertIn("Texture levels: `1`", text)
-        self.assertIn("Default settings on a 12 GB card", text)  # the score says what it covers
+        self.assertIn("Default settings on a 16 GB card", text)  # the score says what it covers
 
     async def test_batch_tools_read_and_search_many(self) -> None:
         model = ScriptedModel(
