@@ -12,12 +12,15 @@ zero GitHub API calls, and zero LLM calls.
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import logging
 import os
 import re
+import shutil
+import struct
+import threading
+import zlib
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,8 +31,14 @@ from . import lineage as _lineage
 
 logger = logging.getLogger("axion.repo_facts")
 
-FACTS_SCHEMA_VERSION = 2
+FACTS_SCHEMA_VERSION = 3
+_RF3_MAGIC = b"RF03"
+MIN_FREE_DISK_BYTES = 64 * 1024 * 1024
 _MAX_FINGERPRINT_CHARS = 8_388_608  # Match anchor_snapshot.py & repo_validator.py 8 MiB ceiling.
+
+# Process-local index of `<facts_dir>/line_dict.bin` (digest8 -> line_id, file_len_bytes).
+_DICT_LOCK = threading.Lock()
+_WRITER_DICTS: dict[Path, tuple[dict[bytes, int], int]] = {}
 
 # Generic basenames excluded from moved-file basename fallback (matches repo_validator.py).
 _GENERIC_BASENAMES: frozenset[str] = frozenset({
@@ -55,14 +64,18 @@ class RepoFacts:
     repo_key: str
     head_sha: str
     tree_paths: list[str]
-    # path -> [blob_sha, size_bytes, joined_16char_line_hashes]
+    # path -> [blob_sha, size_bytes, encoded_rf3_bytes | joined_16char_line_hashes]
     source_files: dict[str, list[Any]]
+    _dict_bytes: bytes = b""
 
     def line_counts(self, path: str) -> Counter[str]:
         entry = self.source_files.get(path)
         if not entry or len(entry) < 3 or not entry[2]:
             return Counter()
-        joined = str(entry[2])
+        raw = entry[2]
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            return _decode_counts(raw, self._dict_bytes)
+        joined = str(raw)
         return Counter(joined[i : i + 16] for i in range(0, len(joined), 16))
 
     @property
@@ -77,7 +90,11 @@ class RepoFacts:
 def _safe_filename(repo_key: str) -> str:
     slug = re.sub(r"[^a-z0-9._-]+", "__", repo_key.strip().lower()).strip("_")
     digest = hashlib.sha1(repo_key.strip().lower().encode("utf-8")).hexdigest()[:8]
-    return f"{slug[:90]}__{digest}.json.gz"
+    return f"{slug[:90]}__{digest}.rf3"
+
+
+def _dict_path(facts_dir: Path) -> Path:
+    return facts_dir / "line_dict.bin"
 
 
 def facts_dir_for_db(db_path: str | None) -> Path | None:
@@ -86,22 +103,256 @@ def facts_dir_for_db(db_path: str | None) -> Path | None:
     return Path(db_path).resolve().parent / "repo_facts"
 
 
-def _hash_cleaned_text(text: str, line_hash_cache: dict[str, str]) -> str:
-    """Hash cleaned lines once per unique line and expand counts (order-invariant for Counter)."""
+def prune_legacy_facts(facts_dir: Path | None) -> int:
+    """Delete legacy v1/v2 `*.json.gz` and leftover `*.tmp` files to reclaim volume space."""
+    if facts_dir is None or not facts_dir.is_dir():
+        return 0
+    removed = 0
+    freed = 0
+    for pattern in ("*.json.gz", "*.tmp"):
+        for path in facts_dir.glob(pattern):
+            try:
+                sz = path.stat().st_size
+                path.unlink()
+                removed += 1
+                freed += sz
+            except OSError as exc:
+                logger.warning("Failed to prune legacy RepoFacts file %s: %s", path.name, exc)
+    if removed:
+        logger.info(
+            "Pruned %d legacy RepoFacts file(s), freed %.1f MiB from %s",
+            removed,
+            freed / (1024 * 1024),
+            facts_dir,
+        )
+    return removed
+
+
+def clear_writer_index(facts_dir: Path | None = None) -> None:
+    """Release in-memory writer dictionary cache after bulk backfill to bound RAM."""
+    with _DICT_LOCK:
+        if facts_dir is None:
+            _WRITER_DICTS.clear()
+        else:
+            _WRITER_DICTS.pop(facts_dir.resolve(), None)
+
+
+def read_dict_bytes(facts_dir: Path | None) -> bytes:
+    """Read the shared append-only 8-byte digest table once for batch recomputation."""
+    if facts_dir is None:
+        return b""
+    dp = _dict_path(facts_dir)
+    if not dp.is_file():
+        return b""
+    try:
+        return dp.read_bytes()
+    except OSError as exc:
+        logger.warning("Failed to read %s: %s", dp, exc)
+        return b""
+
+
+def _has_free_space(facts_dir: Path) -> bool:
+    """Refuse new writes when free disk falls below `MIN_FREE_DISK_BYTES` so SQLite stays healthy."""
+    probe = facts_dir
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        free = shutil.disk_usage(probe).free
+    except OSError:
+        return True
+    if free < MIN_FREE_DISK_BYTES:
+        logger.warning(
+            "Skipping RepoFacts write in %s: free space %.1f MiB < %.1f MiB reserve",
+            facts_dir,
+            free / (1024 * 1024),
+            MIN_FREE_DISK_BYTES / (1024 * 1024),
+        )
+        return False
+    return True
+
+
+def _load_or_init_writer_dict(facts_dir: Path) -> tuple[dict[bytes, int], int]:
+    """Load or reuse the in-memory `digest8 -> line_id` map for `facts_dir` (caller holds `_DICT_LOCK`)."""
+    key = facts_dir.resolve()
+    dp = _dict_path(facts_dir)
+    disk_size = dp.stat().st_size if dp.is_file() else 0
+    cached = _WRITER_DICTS.get(key)
+    if cached is not None and cached[1] == disk_size:
+        return cached
+
+    index: dict[bytes, int] = {}
+    valid_len = 0
+    if dp.is_file():
+        raw = dp.read_bytes()
+        valid_len = (len(raw) // 8) * 8
+        # Guard against a torn trailing fragment from an abrupt exit so IDs stay 8-byte aligned.
+        if valid_len != len(raw):
+            with open(dp, "r+b") as handle:
+                handle.truncate(valid_len)
+        for off in range(0, valid_len, 8):
+            index[raw[off : off + 8]] = off // 8
+    _WRITER_DICTS[key] = (index, valid_len)
+    return index, valid_len
+
+
+def _put_uvarint(buf: bytearray, val: int) -> None:
+    while val >= 0x80:
+        buf.append((val & 0x7F) | 0x80)
+        val >>= 7
+    buf.append(val)
+
+
+def _decode_counts(blob: bytes | bytearray | memoryview, dict_bytes: bytes) -> Counter[str]:
+    """Decode delta-varint RF03 line counts back into `Counter[hex16_digest]`."""
+    mv = memoryview(blob)
+    n = len(mv)
+    pos = 0
+    lid = 0
+    dlen = len(dict_bytes)
+    out: Counter[str] = Counter()
+    while pos < n:
+        val = 0
+        shift = 0
+        while True:
+            b = mv[pos]
+            pos += 1
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        lid += val >> 1
+        if val & 1:
+            cnt = 0
+            shift = 0
+            while True:
+                b = mv[pos]
+                pos += 1
+                cnt |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+        else:
+            cnt = 1
+        off = lid * 8
+        if off + 8 <= dlen:
+            out[dict_bytes[off : off + 8].hex()] += cnt
+    return out
+
+
+def _hash_cleaned_text(text: str, line_digest_cache: dict[str, bytes]) -> Counter[bytes]:
+    """Hash cleaned lines to 8-byte digests matching `anchor_snapshot.line_key`."""
     from .repo_validator import clean_line_counts
 
     if not text:
-        return ""
+        return Counter()
     counts = clean_line_counts(text[:_MAX_FINGERPRINT_CHARS])
-    parts: list[str] = []
+    out: Counter[bytes] = Counter()
     for line, cnt in counts.items():
-        h = line_hash_cache.get(line)
-        if h is None:
-            h = anchor_snapshot.line_key(line)
-            if len(line_hash_cache) < 200_000:
-                line_hash_cache[line] = h
-        parts.append(h * cnt if cnt > 1 else h)
-    return "".join(parts)
+        d = line_digest_cache.get(line)
+        if d is None:
+            # Matches `anchor_snapshot.line_key(line)` (blake2b, digest_size=8).
+            d = hashlib.blake2b(line.encode("utf-8", "replace"), digest_size=8).digest()
+            if len(line_digest_cache) < 200_000:
+                line_digest_cache[line] = d
+        out[d] += cnt
+    return out
+
+
+def _write_rf3(
+    facts_dir: Path,
+    *,
+    repo_key: str,
+    head_sha: str,
+    tree_paths: list[str],
+    entries: list[tuple[str, str, int, Counter[bytes] | None]],
+) -> Path | None:
+    """Intern 8-byte digests into `line_dict.bin` and atomically write `<slug>.rf3`."""
+    if not _has_free_space(facts_dir):
+        return None
+    facts_dir.mkdir(parents=True, exist_ok=True)
+    key = facts_dir.resolve()
+    dp = _dict_path(facts_dir)
+
+    blob_pack = bytearray()
+    files_meta: list[list[Any]] = []
+    with _DICT_LOCK:
+        index, file_len = _load_or_init_writer_dict(facts_dir)
+        new_bytes = bytearray()
+        next_lid = file_len // 8
+        # Stage new IDs separately so a disk write failure cannot corrupt the cached index.
+        staged_ids: dict[bytes, int] = {}
+
+        def _lookup_or_stage(digest: bytes) -> int:
+            nonlocal next_lid
+            lid = index.get(digest)
+            if lid is not None:
+                return lid
+            lid = staged_ids.get(digest)
+            if lid is not None:
+                return lid
+            lid = next_lid
+            next_lid += 1
+            staged_ids[digest] = lid
+            new_bytes.extend(digest)
+            return lid
+
+        for path, sha, sz, counts in entries:
+            if not counts:
+                files_meta.append([path, sha, int(sz), 0, 0])
+                continue
+            pairs = sorted((_lookup_or_stage(d), c) for d, c in counts.items() if c > 0)
+            if not pairs:
+                files_meta.append([path, sha, int(sz), 0, 0])
+                continue
+            buf = bytearray()
+            prev = 0
+            for lid, cnt in pairs:
+                delta = lid - prev
+                prev = lid
+                if cnt == 1:
+                    _put_uvarint(buf, delta << 1)
+                else:
+                    _put_uvarint(buf, (delta << 1) | 1)
+                    _put_uvarint(buf, cnt)
+            off = len(blob_pack)
+            blob_pack.extend(buf)
+            files_meta.append([path, sha, int(sz), off, len(buf)])
+
+        if new_bytes:
+            if not _has_free_space(facts_dir):
+                return None
+            try:
+                with open(dp, "ab") as handle:
+                    handle.write(new_bytes)
+                    handle.flush()
+            except Exception:
+                _WRITER_DICTS.pop(key, None)
+                raise
+            index.update(staged_ids)
+            _WRITER_DICTS[key] = (index, file_len + len(new_bytes))
+
+    header = {
+        "version": FACTS_SCHEMA_VERSION,
+        "repo_key": repo_key.strip().lower(),
+        "head_sha": head_sha.strip(),
+        "tree_paths": list(tree_paths),
+        "files": files_meta,
+    }
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    framed = _RF3_MAGIC + struct.pack(">I", len(hdr_bytes)) + hdr_bytes + bytes(blob_pack)
+    compressed = zlib.compress(framed, 6)
+    target = facts_dir / _safe_filename(repo_key)
+    tmp = target.with_suffix(".tmp")
+    try:
+        tmp.write_bytes(compressed)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
 
 
 def save_facts(
@@ -114,35 +365,35 @@ def save_facts(
     repo_files: Any = None,
     fallback_texts: dict[str, str] | None = None,
 ) -> Path | None:
-    """Persist gzipped raw facts for `repo_key@head_sha` (atomic rename, non-fatal)."""
+    """Persist compact RF03 raw facts for `repo_key@head_sha` (atomic rename, non-fatal)."""
     if facts_dir is None or not repo_key or not head_sha:
         return None
+    from .repo_validator import _is_vendored_path
+
     try:
-        facts_dir.mkdir(parents=True, exist_ok=True)
-        line_hash_cache: dict[str, str] = {}
-        src_map: dict[str, list[Any]] = {}
+        if not _has_free_space(facts_dir):
+            return None
+        has_non_vendored = any(not _is_vendored_path(p) for p, _, _ in source_blobs)
+        line_digest_cache: dict[str, bytes] = {}
+        entries: list[tuple[str, str, int, Counter[bytes] | None]] = []
         for path, sha, sz in source_blobs:
+            if has_non_vendored and _is_vendored_path(path):
+                entries.append((path, sha, int(sz), None))
+                continue
             text = None
             if repo_files is not None and hasattr(repo_files, "text"):
                 text = repo_files.text(path)
             if text is None and fallback_texts:
                 text = fallback_texts.get(path)
-            keys = _hash_cleaned_text(text, line_hash_cache) if isinstance(text, str) and text else ""
-            src_map[path] = [sha, int(sz), keys]
-
-        payload = {
-            "version": FACTS_SCHEMA_VERSION,
-            "repo_key": repo_key.strip().lower(),
-            "head_sha": head_sha.strip(),
-            "tree_paths": list(tree_paths),
-            "source_files": src_map,
-        }
-        target = facts_dir / _safe_filename(repo_key)
-        tmp = target.with_suffix(".tmp")
-        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=1) as handle:
-            json.dump(payload, handle, separators=(",", ":"))
-        os.replace(tmp, target)
-        return target
+            counts = _hash_cleaned_text(text, line_digest_cache) if isinstance(text, str) and text else None
+            entries.append((path, sha, int(sz), counts))
+        return _write_rf3(
+            facts_dir,
+            repo_key=repo_key,
+            head_sha=head_sha,
+            tree_paths=tree_paths,
+            entries=entries,
+        )
     except Exception as exc:
         logger.warning("Failed to persist RepoFacts for %s: %s", repo_key, exc)
         return None
@@ -157,32 +408,38 @@ def save_facts_from_source(
     source_files: list[Any],
     source_reader: Any,
 ) -> Path | None:
-    """Stream source blobs directly from `GitRepo`/`ArchiveSource.read_many` into `RepoFacts` (zero zlib)."""
+    """Stream source blobs directly from `GitRepo`/`ArchiveSource.read_many` into compact RF03 facts."""
     if facts_dir is None or not repo_key or not head_sha:
         return None
+    from .repo_validator import _is_vendored_path
+
     try:
-        facts_dir.mkdir(parents=True, exist_ok=True)
-        line_hash_cache: dict[str, str] = {}
-        src_map: dict[str, list[Any]] = {rf.path: [rf.sha, int(rf.size), ""] for rf in source_files}
-        readable = [rf for rf in source_files if 0 < int(rf.size) <= 32 * 1024 * 1024]
+        if not _has_free_space(facts_dir):
+            return None
+        has_non_vendored = any(not _is_vendored_path(rf.path) for rf in source_files)
+        line_digest_cache: dict[str, bytes] = {}
+        by_path: dict[str, Counter[bytes]] = {}
+        readable = [
+            rf
+            for rf in source_files
+            if (not has_non_vendored or not _is_vendored_path(rf.path))
+            and 0 < int(rf.size) <= 32 * 1024 * 1024
+        ]
         for rf, data in source_reader.read_many(readable):
             if b"\0" in data:
                 continue
             text = data[:_MAX_FINGERPRINT_CHARS].decode("utf-8", "replace")
-            src_map[rf.path] = [rf.sha, int(rf.size), _hash_cleaned_text(text, line_hash_cache)]
-        payload = {
-            "version": FACTS_SCHEMA_VERSION,
-            "repo_key": repo_key.strip().lower(),
-            "head_sha": head_sha.strip(),
-            "tree_paths": list(tree_paths),
-            "source_files": src_map,
-        }
-        target = facts_dir / _safe_filename(repo_key)
-        tmp = target.with_suffix(".tmp")
-        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=1) as handle:
-            json.dump(payload, handle, separators=(",", ":"))
-        os.replace(tmp, target)
-        return target
+            counts = _hash_cleaned_text(text, line_digest_cache)
+            if counts:
+                by_path[rf.path] = counts
+        entries = [(rf.path, rf.sha, int(rf.size), by_path.get(rf.path)) for rf in source_files]
+        return _write_rf3(
+            facts_dir,
+            repo_key=repo_key,
+            head_sha=head_sha,
+            tree_paths=tree_paths,
+            entries=entries,
+        )
     except Exception as exc:
         logger.warning("Failed to stream RepoFacts for %s: %s", repo_key, exc)
         return None
@@ -193,26 +450,50 @@ def load_facts(
     repo_key: str,
     *,
     expected_sha: str = "",
+    dict_bytes: bytes | None = None,
 ) -> RepoFacts | None:
-    """Load persisted raw facts for `repo_key`, optionally requiring `expected_sha`."""
+    """Load persisted RF03 raw facts for `repo_key`, optionally requiring `expected_sha`."""
     if facts_dir is None or not repo_key:
         return None
     path = facts_dir / _safe_filename(repo_key)
     if not path.is_file():
         return None
     try:
-        with gzip.open(path, "rt", encoding="utf-8") as handle:
-            data = json.load(handle)
+        framed = zlib.decompress(path.read_bytes())
+        if len(framed) < 8 or framed[:4] != _RF3_MAGIC:
+            return None
+        (hdr_len,) = struct.unpack(">I", framed[4:8])
+        blob_start = 8 + hdr_len
+        if blob_start > len(framed):
+            return None
+        data = json.loads(framed[8:blob_start].decode("utf-8"))
         if not isinstance(data, dict) or data.get("version") != FACTS_SCHEMA_VERSION:
             return None
         sha = str(data.get("head_sha") or "")
         if expected_sha and sha and sha.lower() != expected_sha.strip().lower():
             return None
+        files_meta = data.get("files") or []
+        has_blobs = False
+        src_map: dict[str, list[Any]] = {}
+        for row in files_meta:
+            if not isinstance(row, list) or len(row) < 5:
+                continue
+            fpath, fsha, fsz, off, blen = row[0], row[1], row[2], int(row[3]), int(row[4])
+            if blen > 0 and off >= 0 and blob_start + off + blen <= len(framed):
+                blob = framed[blob_start + off : blob_start + off + blen]
+                has_blobs = True
+            else:
+                blob = b""
+            src_map[str(fpath)] = [fsha, int(fsz), blob]
+        loaded_dict = dict_bytes if dict_bytes is not None else (read_dict_bytes(facts_dir) if has_blobs else b"")
+        if has_blobs and not loaded_dict:
+            return None
         return RepoFacts(
             repo_key=str(data.get("repo_key") or repo_key),
             head_sha=sha,
             tree_paths=list(data.get("tree_paths") or []),
-            source_files=dict(data.get("source_files") or {}),
+            source_files=src_map,
+            _dict_bytes=loaded_dict,
         )
     except Exception as exc:
         logger.warning("Unreadable RepoFacts %s: %s", path.name, exc)

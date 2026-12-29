@@ -2554,6 +2554,8 @@ class PublicRepoValidator:
         self._cache_store = cache_store
         # Volume-backed directory for immutable per-commit raw repo facts (`<db_dir>/repo_facts/`).
         self._facts_dir = repo_facts.facts_dir_for_db(getattr(cache_store, "db_path", None))
+        # Reclaim legacy v1/v2 `*.json.gz` files before any SQLite startup writes run.
+        repo_facts.prune_legacy_facts(self._facts_dir)
 
     async def _open_run(
         self,
@@ -2996,6 +2998,221 @@ class PublicRepoValidator:
             logger.info("Cleared custom-LICENSE WARN on %d cached build(s)", repaired)
         return repaired
 
+    def _prepare_offline_recompute(
+        self,
+        custom_anchors: list[tuple[str, str]],
+        extra_anchors: list[tuple[str, str]] | None,
+    ) -> tuple[bytes, list[tuple[str, str, Any]], set[str], str]:
+        """Load shared RF03 dictionary and offline anchor sources (pure file I/O, no SQLite)."""
+        from .repo_ledger import canonical_key_from_parts
+
+        shared_dict_bytes = repo_facts.read_dict_bytes(self._facts_dir)
+
+        def _parse_anchor_spec(spec: str) -> tuple[str, str]:
+            norm_slug = spec.strip().rstrip("/")
+            if norm_slug.lower().startswith(("http://", "https://")):
+                parsed = urlsplit(norm_slug)
+                anc_host = (parsed.hostname or "github.com").lower()
+                anc_slug = parsed.path.strip("/")
+                if anc_slug.lower().endswith(".git"):
+                    anc_slug = anc_slug[:-4]
+                return anc_host, anc_slug
+            return "github.com", norm_slug
+
+        def _resolve_anchor_src(anc_host: str, anc_slug: str) -> Any:
+            src: Any = None
+            if self._facts_dir is not None:
+                anc_rk, _, _, _ = canonical_key_from_parts(anc_host, anc_slug, "")
+                src = repo_facts.load_facts(self._facts_dir, anc_rk, dict_bytes=shared_dict_bytes)
+            if src is None:
+                src = self._snapshot(anc_slug)
+            return src
+
+        # Assemble offline anchor sources once (persisted RepoFacts first, then AnchorSnapshots).
+        # `REFERENCE_REPOS` already includes `("Larp", "larp-more-better/larp-more-better")`,
+        # which falls back to `larpcity__larp.json.gz` via `_SLUG_FALLBACKS`.
+        anchor_specs: list[tuple[str, str]] = list(REFERENCE_REPOS)
+        anchor_specs.extend(custom_anchors)
+        if extra_anchors:
+            anchor_specs.extend(extra_anchors)
+        anchor_specs.extend([
+            ("ReVIctory", "ReTerryDavis/ReVIctory"),
+            ("Kelvaroq (Archive Rust)", "stellarr-studio/kelvaroq"),
+        ])
+
+        seen_anchor_slugs: set[str] = set()
+        seen_anchor_labels: set[str] = set()
+        offline_anchors: list[tuple[str, str, Any]] = []
+        for label, spec in anchor_specs:
+            anc_host, anc_slug = _parse_anchor_spec(spec)
+            slug_low = anc_slug.lower()
+            label_low = label.strip().lower()
+            if not slug_low or slug_low in seen_anchor_slugs or (label_low and label_low in seen_anchor_labels):
+                continue
+            seen_anchor_slugs.add(slug_low)
+            src = _resolve_anchor_src(anc_host, anc_slug)
+            if src is not None:
+                if label_low:
+                    seen_anchor_labels.add(label_low)
+                resolved_slug = str(getattr(src, "slug", "") or "").lower()
+                if resolved_slug:
+                    seen_anchor_slugs.add(resolved_slug)
+                offline_anchors.append((label, anc_slug, src))
+
+        anchor_sig = _digest(
+            *(
+                f"{lbl}:{sl}:{getattr(s, 'head_sha', '') or getattr(s, 'commit', '')}"
+                for lbl, sl, s in offline_anchors
+            )
+        )
+        rules_sig = _digest(_facts_recompute_digest(), anchor_sig)
+        return shared_dict_bytes, offline_anchors, seen_anchor_slugs, rules_sig
+
+    def _recompute_row_from_facts(
+        self,
+        host: str,
+        repo: str,
+        head_sha: str,
+        payload: str,
+        *,
+        shared_dict_bytes: bytes,
+        offline_anchors: list[tuple[str, str, Any]],
+        seen_anchor_slugs: set[str],
+        rules_sig: str,
+        force: bool,
+    ) -> tuple[bool, str, ValidationReport, str] | None:
+        """Pure CPU/file-I/O recomputation for one cache row (safe inside `asyncio.to_thread`)."""
+        from .repo_ledger import canonical_key_from_parts
+
+        def _parse_anchor_spec(spec: str) -> tuple[str, str]:
+            norm_slug = spec.strip().rstrip("/")
+            if norm_slug.lower().startswith(("http://", "https://")):
+                parsed = urlsplit(norm_slug)
+                anc_host = (parsed.hostname or "github.com").lower()
+                anc_slug = parsed.path.strip("/")
+                if anc_slug.lower().endswith(".git"):
+                    anc_slug = anc_slug[:-4]
+                return anc_host, anc_slug
+            return "github.com", norm_slug
+
+        def _resolve_anchor_src(anc_host: str, anc_slug: str) -> Any:
+            src: Any = None
+            if self._facts_dir is not None:
+                anc_rk, _, _, _ = canonical_key_from_parts(anc_host, anc_slug, "")
+                src = repo_facts.load_facts(self._facts_dir, anc_rk, dict_bytes=shared_dict_bytes)
+            if src is None:
+                src = self._snapshot(anc_slug)
+            return src
+
+        data = json.loads(payload)
+        if not isinstance(data, dict):
+            return None
+        if not force and data.get("facts_recompute_rules") == rules_sig:
+            return None
+        rep_dict = data.get("report")
+        if not isinstance(rep_dict, dict) or rep_dict.get("error"):
+            return None
+        report = _validation_report_from_dict(rep_dict)
+        rk, _, _, _ = canonical_key_from_parts(host or report.host, report.repo or repo, report.url)
+        facts = repo_facts.load_facts(
+            self._facts_dir,
+            rk,
+            expected_sha=head_sha or "",
+            dict_bytes=shared_dict_bytes,
+        )
+
+        changed = False
+        # 1. Tree-level deterministic rules (LICENSE + replacement assets)
+        if facts is not None:
+            if repo_facts.recompute_tree_rules_from_facts(report, facts):
+                changed = True
+
+        # 2. Fidelity pricing from raw DefaultSetting values
+        if report.default_settings:
+            repriced, price_changed = default_settings.reprice_settings(report.default_settings)
+            if price_changed:
+                report.default_settings = repriced
+                det_rep_present = any(
+                    f.category == "parity" and "replacement shader/asset file(s)" in f.detail
+                    for f in report.findings
+                )
+                report.findings = [
+                    f for f in report.findings
+                    if not (
+                        f.points is not None
+                        and f.category in ("parity", "framegen")
+                        and "replacement shader/asset file(s)" not in f.detail
+                    )
+                ]
+                for setting in repriced:
+                    if setting.points:
+                        if setting.kind == "shader_replacements" and det_rep_present:
+                            continue
+                        report.findings.append(
+                            Finding(
+                                category="framegen" if setting.kind == "frame_generation" else "parity",
+                                severity="FAIL" if setting.points >= 15 else "WARN",
+                                location=setting.location,
+                                detail=(
+                                    f"{default_settings.LABELS[setting.kind]} (`{setting.name}` = `{setting.shown}`): {setting.effect}"
+                                    + (f". {setting.why.rstrip('.')}." if setting.why else ".")
+                                ),
+                                points=setting.points,
+                            )
+                        )
+                changed = True
+
+        # 3. Exact line-verified overlap, novelty, and family breakdown (non-mod repos with facts)
+        if facts is not None and not report.is_mod and offline_anchors:
+            row_anchors = offline_anchors
+            if report.parent_spec:
+                p_host, p_slug = _parse_anchor_spec(report.parent_spec)
+                if p_slug and p_slug.lower() not in seen_anchor_slugs:
+                    p_src = _resolve_anchor_src(p_host, p_slug)
+                    if p_src is not None:
+                        row_anchors = [*offline_anchors, (f"Upstream ({p_slug})", p_slug, p_src)]
+            new_matches, new_novel, new_breakdown = repo_facts.compute_overlap_from_facts(
+                facts,
+                row_anchors,
+                target_slug=report.repo or repo,
+            )
+            if (
+                new_matches != report.overlap_matches
+                or new_novel != report.novel_code_pct
+                or new_breakdown != report.family_breakdown
+            ):
+                report.overlap_matches = new_matches
+                report.novel_code_pct = new_novel
+                report.family_breakdown = new_breakdown
+                changed = True
+
+        if changed:
+            data["report"] = _validation_report_to_dict(report)
+        data["price_rules"] = _PRICE_RULES
+        if facts is not None:
+            data["facts_recompute_rules"] = rules_sig
+        return changed, json.dumps(data, ensure_ascii=False, separators=(",", ":")), report, rk
+
+    def _list_custom_anchors(self) -> list[tuple[str, str]]:
+        if hasattr(self._cache_store, "list_anchors"):
+            try:
+                return list(self._cache_store.list_anchors())
+            except Exception as exc:
+                logger.debug("recompute_all_from_facts could not list custom anchors: %s", exc)
+        return []
+
+    def _persist_recomputed_row(self, cache_key: str, new_payload: str, changed: bool, report: ValidationReport, rk: str) -> int:
+        self._cache_store.update_validation_cache_payload(cache_key, new_payload)
+        if changed and hasattr(self._cache_store, "_conn"):
+            fid = None if (report.is_mod or report.fidelity_unverified) else report.fidelity_score
+            self._cache_store._conn.execute(
+                "UPDATE repo_ledger SET last_verdict = ?, last_fidelity = ?, last_dmca_risk = ?, last_novel_pct = ? WHERE repo_key = ?",
+                (report.overall_status, fid, report.dmca_risk_score, report.novel_code_pct, rk),
+            )
+            self._cache_store._conn.commit()
+            return 1
+        return 0
+
     def recompute_all_from_facts(
         self,
         *,
@@ -3019,161 +3236,73 @@ class PublicRepoValidator:
         ):
             return 0
 
-        from .repo_ledger import canonical_key_from_parts
-
-        def _parse_anchor_spec(spec: str) -> tuple[str, str]:
-            norm_slug = spec.strip().rstrip("/")
-            if norm_slug.lower().startswith(("http://", "https://")):
-                parsed = urlsplit(norm_slug)
-                anc_host = (parsed.hostname or "github.com").lower()
-                anc_slug = parsed.path.strip("/")
-                if anc_slug.lower().endswith(".git"):
-                    anc_slug = anc_slug[:-4]
-                return anc_host, anc_slug
-            return "github.com", norm_slug
-
-        def _resolve_anchor_src(anc_host: str, anc_slug: str) -> Any:
-            src: Any = None
-            if self._facts_dir is not None:
-                anc_rk, _, _, _ = canonical_key_from_parts(anc_host, anc_slug, "")
-                src = repo_facts.load_facts(self._facts_dir, anc_rk)
-            if src is None:
-                src = self._snapshot(anc_slug)
-            return src
-
-        # Assemble offline anchor sources once (persisted RepoFacts first, then AnchorSnapshots).
-        anchor_specs: list[tuple[str, str]] = list(REFERENCE_REPOS)
-        if hasattr(self._cache_store, "list_anchors"):
-            try:
-                anchor_specs.extend(self._cache_store.list_anchors())
-            except Exception as exc:
-                logger.debug("recompute_all_from_facts could not list custom anchors: %s", exc)
-        if extra_anchors:
-            anchor_specs.extend(extra_anchors)
-        anchor_specs.extend([
-            ("Larp", "larpcity/larp"),
-            ("ReVIctory", "ReTerryDavis/ReVIctory"),
-            ("Kelvaroq (Archive Rust)", "stellarr-studio/kelvaroq"),
-        ])
-
-        seen_anchor_slugs: set[str] = set()
-        offline_anchors: list[tuple[str, str, Any]] = []
-        for label, spec in anchor_specs:
-            anc_host, anc_slug = _parse_anchor_spec(spec)
-            slug_low = anc_slug.lower()
-            if not slug_low or slug_low in seen_anchor_slugs:
-                continue
-            seen_anchor_slugs.add(slug_low)
-            src = _resolve_anchor_src(anc_host, anc_slug)
-            if src is not None:
-                offline_anchors.append((label, anc_slug, src))
-
-        anchor_sig = _digest(
-            *(
-                f"{lbl}:{sl}:{getattr(s, 'head_sha', '') or getattr(s, 'commit', '')}"
-                for lbl, sl, s in offline_anchors
-            )
+        custom_anchors = self._list_custom_anchors()
+        shared_dict_bytes, offline_anchors, seen_anchor_slugs, rules_sig = self._prepare_offline_recompute(
+            custom_anchors, extra_anchors
         )
-        rules_sig = _digest(_facts_recompute_digest(), anchor_sig)
         updated = 0
         for cache_key, host, repo, _branch, head_sha, payload, _stored_at in self._cache_store.iter_validation_cache_entries():
             try:
-                data = json.loads(payload)
-                if not isinstance(data, dict):
-                    continue
-                if not force and data.get("facts_recompute_rules") == rules_sig:
-                    continue
-                rep_dict = data.get("report")
-                if not isinstance(rep_dict, dict) or rep_dict.get("error"):
-                    continue
-                report = _validation_report_from_dict(rep_dict)
-                rk, _, _, _ = canonical_key_from_parts(host or report.host, report.repo or repo, report.url)
-                facts = repo_facts.load_facts(
-                    self._facts_dir, rk, expected_sha=head_sha or ""
+                res = self._recompute_row_from_facts(
+                    host,
+                    repo,
+                    head_sha,
+                    payload,
+                    shared_dict_bytes=shared_dict_bytes,
+                    offline_anchors=offline_anchors,
+                    seen_anchor_slugs=seen_anchor_slugs,
+                    rules_sig=rules_sig,
+                    force=force,
                 )
+                if res is not None:
+                    changed, new_payload, report, rk = res
+                    updated += self._persist_recomputed_row(cache_key, new_payload, changed, report, rk)
+            except Exception as exc:
+                logger.warning("Offline facts recompute skipped row %s: %s", repo, exc)
 
-                changed = False
-                # 1. Tree-level deterministic rules (LICENSE + replacement assets)
-                if facts is not None:
-                    if repo_facts.recompute_tree_rules_from_facts(report, facts):
-                        changed = True
+        if updated:
+            logger.info(
+                "Offline facts recompute updated %d cached build(s) (0 clones, 0 API calls, 0 LLM calls)",
+                updated,
+            )
+        return updated
 
-                # 2. Fidelity pricing from raw DefaultSetting values
-                if report.default_settings:
-                    repriced, price_changed = default_settings.reprice_settings(report.default_settings)
-                    if price_changed:
-                        report.default_settings = repriced
-                        det_rep_present = any(
-                            f.category == "parity" and "replacement shader/asset file(s)" in f.detail
-                            for f in report.findings
-                        )
-                        report.findings = [
-                            f for f in report.findings
-                            if not (
-                                f.points is not None
-                                and f.category in ("parity", "framegen")
-                                and "replacement shader/asset file(s)" not in f.detail
-                            )
-                        ]
-                        for setting in repriced:
-                            if setting.points:
-                                if setting.kind == "shader_replacements" and det_rep_present:
-                                    continue
-                                report.findings.append(
-                                    Finding(
-                                        category="framegen" if setting.kind == "frame_generation" else "parity",
-                                        severity="FAIL" if setting.points >= 15 else "WARN",
-                                        location=setting.location,
-                                        detail=(
-                                            f"{default_settings.LABELS[setting.kind]} (`{setting.name}` = `{setting.shown}`): {setting.effect}"
-                                            + (f". {setting.why.rstrip('.')}." if setting.why else ".")
-                                        ),
-                                        points=setting.points,
-                                    )
-                                )
-                        changed = True
+    async def recompute_all_from_facts_async(
+        self,
+        *,
+        extra_anchors: list[tuple[str, str]] | None = None,
+        force: bool = False,
+    ) -> int:
+        """Event-loop-safe offline recomputation: keeps SQLite on the loop thread, CPU in `to_thread`."""
+        if self._cache_store is None or not (
+            hasattr(self._cache_store, "iter_validation_cache_entries")
+            and hasattr(self._cache_store, "update_validation_cache_payload")
+        ):
+            return 0
 
-                # 3. Exact line-verified overlap, novelty, and family breakdown (non-mod repos with facts)
-                if facts is not None and not report.is_mod and offline_anchors:
-                    row_anchors = offline_anchors
-                    if report.parent_spec:
-                        p_host, p_slug = _parse_anchor_spec(report.parent_spec)
-                        if p_slug and p_slug.lower() not in seen_anchor_slugs:
-                            p_src = _resolve_anchor_src(p_host, p_slug)
-                            if p_src is not None:
-                                row_anchors = [*offline_anchors, (f"Upstream ({p_slug})", p_slug, p_src)]
-                    new_matches, new_novel, new_breakdown = repo_facts.compute_overlap_from_facts(
-                        facts,
-                        row_anchors,
-                        target_slug=report.repo or repo,
-                    )
-                    if (
-                        new_matches != report.overlap_matches
-                        or new_novel != report.novel_code_pct
-                        or new_breakdown != report.family_breakdown
-                    ):
-                        report.overlap_matches = new_matches
-                        report.novel_code_pct = new_novel
-                        report.family_breakdown = new_breakdown
-                        changed = True
-
-                if changed:
-                    data["report"] = _validation_report_to_dict(report)
-                data["price_rules"] = _PRICE_RULES
-                if facts is not None:
-                    data["facts_recompute_rules"] = rules_sig
-                self._cache_store.update_validation_cache_payload(
-                    cache_key, json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+        custom_anchors = self._list_custom_anchors()
+        entries = list(self._cache_store.iter_validation_cache_entries())
+        shared_dict_bytes, offline_anchors, seen_anchor_slugs, rules_sig = await asyncio.to_thread(
+            self._prepare_offline_recompute, custom_anchors, extra_anchors
+        )
+        updated = 0
+        for cache_key, host, repo, _branch, head_sha, payload, _stored_at in entries:
+            try:
+                res = await asyncio.to_thread(
+                    self._recompute_row_from_facts,
+                    host,
+                    repo,
+                    head_sha,
+                    payload,
+                    shared_dict_bytes=shared_dict_bytes,
+                    offline_anchors=offline_anchors,
+                    seen_anchor_slugs=seen_anchor_slugs,
+                    rules_sig=rules_sig,
+                    force=force,
                 )
-
-                if changed and hasattr(self._cache_store, "_conn"):
-                    fid = None if (report.is_mod or report.fidelity_unverified) else report.fidelity_score
-                    self._cache_store._conn.execute(
-                        "UPDATE repo_ledger SET last_verdict = ?, last_fidelity = ?, last_dmca_risk = ?, last_novel_pct = ? WHERE repo_key = ?",
-                        (report.overall_status, fid, report.dmca_risk_score, report.novel_code_pct, rk),
-                    )
-                    self._cache_store._conn.commit()
-                    updated += 1
+                if res is not None:
+                    changed, new_payload, report, rk = res
+                    updated += self._persist_recomputed_row(cache_key, new_payload, changed, report, rk)
             except Exception as exc:
                 logger.warning("Offline facts recompute skipped row %s: %s", repo, exc)
 
@@ -3617,6 +3746,7 @@ class PublicRepoValidator:
             rows_by_key.setdefault(norm_key, []).append((cache_key, head_sha, data, rep))
 
         active_entries = self._cache_store.list_ledger_entries(status="active", limit=500)
+        shared_dict_bytes = repo_facts.read_dict_bytes(self._facts_dir)
         targets: list[tuple[Any, list[tuple[str, dict[str, Any], ValidationReport]], str, bool]] = []
         for entry in active_entries:
             norm_key = self._cache_store._norm_repo_key(entry.repo_key)
@@ -3636,7 +3766,12 @@ class PublicRepoValidator:
             facts_claim = f"repo-facts-v{repo_facts.FACTS_SCHEMA_VERSION}:{entry.repo_key}:{(wanted_sha or 'head')[:12]}"
             needs_facts = (
                 self._facts_dir is not None
-                and repo_facts.load_facts(self._facts_dir, norm_key, expected_sha=wanted_sha) is None
+                and repo_facts.load_facts(
+                    self._facts_dir,
+                    norm_key,
+                    expected_sha=wanted_sha,
+                    dict_bytes=shared_dict_bytes,
+                ) is None
             )
             has_facts_claim = hasattr(self._cache_store, "has_resumed_once") and self._cache_store.has_resumed_once(facts_claim)
             if not ((needs_compat and not has_compat_claim) or (needs_facts and not has_facts_claim)):
@@ -3683,8 +3818,9 @@ class PublicRepoValidator:
             if res is True:
                 upgraded += 1
         logger.info("Lightweight metadata & RepoFacts backfill upgraded %d/%d active repo(s)", upgraded, len(targets))
+        repo_facts.clear_writer_index(self._facts_dir)
         if upgraded > 0 and self._facts_dir is not None:
-            self.recompute_all_from_facts()
+            await self.recompute_all_from_facts_async()
         return upgraded
 
     def _load_saved(self, cache_key: str) -> _SavedRun | None:

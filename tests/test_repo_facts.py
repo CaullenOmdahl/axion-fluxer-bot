@@ -374,3 +374,152 @@ def test_save_facts_from_source_matches_save_facts(tmp_path: Path) -> None:
     assert fa.shas == fb.shas
     assert fa.line_counts("src/main.rs") == fb.line_counts("src/main.rs")
     assert fa.line_counts("src/blob.rs") == fb.line_counts("src/blob.rs")
+
+
+def test_rf3_format_and_prune_legacy_facts(tmp_path: Path) -> None:
+    facts_dir = tmp_path / "repo_facts"
+    src_text = "fn check_rf3() -> u32 {\n    let v = 123;\n    v * 2\n}\n"
+    out = repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/example/rf3-demo",
+        head_sha="sha3",
+        tree_paths=["src/main.rs", "third_party/vend.rs"],
+        source_blobs=[
+            ("src/main.rs", "s1", len(src_text)),
+            ("third_party/vend.rs", "s2", len(src_text)),
+        ],
+        repo_files=_DummyRepoFiles({"src/main.rs": src_text, "third_party/vend.rs": src_text}),
+    )
+    assert out is not None and out.suffix == ".rf3"
+    assert (facts_dir / "line_dict.bin").is_file()
+    loaded = repo_facts.load_facts(facts_dir, "github.com/example/rf3-demo", expected_sha="sha3")
+    assert loaded is not None
+    # Non-vendored file is hashed; vendored file keeps SHA entry with empty line blob.
+    assert loaded.shas == {"s1", "s2"}
+    assert sum(loaded.line_counts("src/main.rs").values()) >= 2
+    assert loaded.line_counts("third_party/vend.rs") == {}
+
+    legacy_gz = facts_dir / "old_repo__deadbeef.json.gz"
+    legacy_tmp = facts_dir / "partial__cafebabe.tmp"
+    legacy_gz.write_bytes(b"legacy-gz-payload")
+    legacy_tmp.write_bytes(b"partial-tmp")
+
+    removed = repo_facts.prune_legacy_facts(facts_dir)
+    assert removed == 2
+    assert not legacy_gz.exists()
+    assert not legacy_tmp.exists()
+    assert out.is_file()
+    assert (facts_dir / "line_dict.bin").is_file()
+
+
+def test_save_facts_respects_min_free_disk_guard(tmp_path: Path, monkeypatch) -> None:
+    from collections import namedtuple
+
+    facts_dir = tmp_path / "repo_facts"
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    monkeypatch.setattr(
+        repo_facts.shutil,
+        "disk_usage",
+        lambda _p: Usage(500 * 1024 * 1024, 490 * 1024 * 1024, repo_facts.MIN_FREE_DISK_BYTES - 1),
+    )
+    out = repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/example/low-disk",
+        head_sha="h1",
+        tree_paths=["src/main.rs"],
+        source_blobs=[("src/main.rs", "sha1", 32)],
+        repo_files=_DummyRepoFiles({"src/main.rs": "fn x() { let y = 123456; }\n"}),
+    )
+    assert out is None
+    assert not facts_dir.exists()
+
+
+def test_recompute_all_from_facts_async_and_dedup_larp(tmp_path: Path) -> None:
+    import asyncio
+
+    db_path = str(tmp_path / "memory.db")
+    store = MemoryStore(db_path)
+    validator = PublicRepoValidator(cache_store=store)
+    assert validator._facts_dir is not None
+
+    shared = "\n".join(f"pub fn async_rt_line_{i}() -> usize {{ {i} }}" for i in range(25))
+    repo_facts.save_facts(
+        validator._facts_dir,
+        repo_key="github.com/larp-more-better/larp-more-better",
+        head_sha="l0",
+        tree_paths=["src/rt.rs"],
+        source_blobs=[("src/rt.rs", "sha_larp", len(shared))],
+        repo_files=_DummyRepoFiles({"src/rt.rs": shared}),
+    )
+    repo_facts.save_facts(
+        validator._facts_dir,
+        repo_key="github.com/larpcity/larp",
+        head_sha="l1",
+        tree_paths=["src/rt.rs"],
+        source_blobs=[("src/rt.rs", "sha_larp", len(shared))],
+        repo_files=_DummyRepoFiles({"src/rt.rs": shared}),
+    )
+    repo_facts.save_facts(
+        validator._facts_dir,
+        repo_key="github.com/example/async-fork",
+        head_sha="a1",
+        tree_paths=["LICENSE", "src/rt.rs"],
+        source_blobs=[("src/rt.rs", "sha_larp", len(shared))],
+        repo_files=_DummyRepoFiles({"src/rt.rs": shared}),
+    )
+
+    report = ValidationReport(
+        repo="example/async-fork",
+        url="https://github.com/example/async-fork",
+        default_branch="main",
+        files_scanned=1,
+        tree_entries=2,
+        license_spdx="NOASSERTION",
+        overlap_matches=[],
+        novel_code_pct=100.0,
+    )
+    cache_key = '["github.com","example/async-fork","main",true,"full",""]'
+    payload = json.dumps({"report": _validation_report_to_dict(report), "rules": "old"}, separators=(",", ":"))
+    store.put_validation_cache(
+        cache_key=cache_key,
+        scope_key="scope-async",
+        host="github.com",
+        repo="example/async-fork",
+        branch="main",
+        head_sha="a1",
+        payload=payload,
+        max_entries=64,
+    )
+    store.record_ledger_validation(
+        repo_key="github.com/example/async-fork",
+        display_repo="example/async-fork",
+        host="github.com",
+        url="https://github.com/example/async-fork",
+        verdict="WARN",
+        fidelity=100,
+        dmca_risk=0,
+        novel_pct=100.0,
+        license_spdx="NOASSERTION",
+        branch="main",
+        head_sha="a1",
+    )
+
+    updated = asyncio.run(
+        validator.recompute_all_from_facts_async(
+            extra_anchors=[("Larp", "larpcity/larp")],
+            force=True,
+        )
+    )
+    assert updated == 1
+
+    entries = store.iter_validation_cache_entries()
+    new_report = _validation_report_from_dict(json.loads(entries[0][5])["report"])
+    larp_matches = [m for m in new_report.overlap_matches if m[0].lower() == "larp"]
+    assert len(larp_matches) == 1
+    assert new_report.novel_code_pct == 0.0
+
+    row = store._conn.execute(
+        "SELECT last_novel_pct FROM repo_ledger WHERE repo_key = ?",
+        ("github.com/example/async-fork",),
+    ).fetchone()
+    assert row is not None and row[0] == 0.0
