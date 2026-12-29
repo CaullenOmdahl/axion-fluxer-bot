@@ -20,7 +20,7 @@ from typing import Any, Iterator
 
 # Bump whenever `detect_platform_compatibility` output schema or core heuristics change so
 # deterministic cache backfills upgrade older cached rows idempotently.
-COMPAT_SCHEMA_VERSION = 3
+COMPAT_SCHEMA_VERSION = 4
 
 # Paths excluded from runtime capability/malware heuristics so unit-test fixtures, documentation,
 # build-only xtask helpers, static websites, and vendored third-party trees do not produce false flags.
@@ -269,10 +269,20 @@ _SPV_AMD_FALLBACK_RE = re.compile(
     r"\b(?:supports_gather_bias_lod_amd|allow_gather_bias_lod_amd|gather_bias_lod_fallback|"
     r"lower_gather_lod)\b"
 )
-# Hard NVIDIA-only code gate (never `== 0x10de` adapter identification or PCI name tables).
+# Optional NVIDIA-only helpers (driver profile tweaks, DLSS/NGX upscalers, benchmark probes)
+# legitimately check `vendor_id != 0x10de` to skip themselves on AMD/Intel; they do NOT lock
+# the whole engine to NVIDIA.
+_NVIDIA_OPTIONAL_HELPER_PATH_RE = re.compile(
+    r"(?:^|/)(?:nvprofile|driver_profile|dlss[^/]*|ngx[^/]*|bench[^/]*|hardware)\.[^/]+$"
+    r"|(?:^|/)(?:dlss|ngx|upscale|upscaler|presentation/upscale)/",
+    re.IGNORECASE,
+)
+# Hard NVIDIA-only engine gate (actual runtime rejection of non-NVIDIA GPUs, never optional
+# NVAPI profile helpers, DLSS/NGX guards, or per-vendor layout tweaks).
 _NVIDIA_LOCK_RE = re.compile(
-    r"\b(?:NvAPI_DRS_SetSetting|REQUIRED_HEAP_MB\s*:\s*u32\s*=\s*2048)\b"
-    r"|vendor(?:_id)?\s*!=\s*0x10de\b",
+    r"vendor(?:_id)?\s*!=\s*0x10de[^\n]{0,120}\b(?:bail!|panic!|return\s+Err\b|Err\(|throw\b|exit\()"
+    r"|\b(?:requires?\s+an?\s+nvidia\s+(?:rtx|gpu|card)|nvidia\s+(?:rtx|gpu|card)\s+(?:only|is\s+required)|"
+    r"only\s+nvidia\s+gpus?\s+are\s+supported|non-nvidia\s+gpus?\s+are\s+not\s+supported)\b",
     re.IGNORECASE,
 )
 _NVIDIA_VENDOR_CODE_RE = re.compile(
@@ -618,7 +628,7 @@ def detect_platform_compatibility(
                 spv_amd_ext_ev = _cite(_SPV_AMD_EXT_RE)
             if not spv_amd_fallback_ev:
                 spv_amd_fallback_ev = _cite(_SPV_AMD_FALLBACK_RE)
-            if not nvidia_lock_ev:
+            if not nvidia_lock_ev and not _NVIDIA_OPTIONAL_HELPER_PATH_RE.search(path):
                 nvidia_lock_ev = _cite(_NVIDIA_LOCK_RE)
             if not nvidia_vendor_ev:
                 nvidia_vendor_ev = _cite(_NVIDIA_VENDOR_CODE_RE, skip_vendor_table=True)

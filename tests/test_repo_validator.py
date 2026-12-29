@@ -839,15 +839,43 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.release_provenance.get("kind"), "manual_releases")
 
         # D3D12-only engine with umu-run/Proton wrapper is Windows native + Linux wrapper (never Linux native).
-        # Vendor-name logger tables (`0x1002 => "AMD"`, `0x8086 => "Intel"`) must not grant Intel support
-        # or override an NVIDIA-locked gate; explicit FSR SDK yields AMD `partial` on a hybrid repo.
-        self.assertEqual(report.compatibility["v"], 3)
+        # Vendor-name logger tables (`0x1002 => "AMD"`, `0x8086 => "Intel"`) must not grant Intel support.
+        # Optional `nvprofile.rs` (`NvAPI_DRS_SetSetting`) must NOT mark the engine NVIDIA-locked or
+        # downgrade AMD support to `partial`.
+        self.assertEqual(report.compatibility["v"], 4)
         self.assertEqual(report.compatibility["os"], {"windows": "native", "linux": "wrapper", "macos": "none"})
-        self.assertEqual(report.compatibility["gpus"], {"nvidia": "targeted", "amd": "partial", "intel": "none", "apple": "none"})
-        self.assertTrue(report.compatibility["shader_pipeline"]["nvidia_lock"])
+        self.assertEqual(report.compatibility["gpus"], {"nvidia": "targeted", "amd": "targeted", "intel": "unverified", "apple": "none"})
+        self.assertFalse(report.compatibility["shader_pipeline"]["nvidia_lock"])
         self.assertIn("D3D12", report.compatibility["apis"])
         self.assertIn("DLSS", report.compatibility["upscalers"])
         self.assertIn("FSR", report.compatibility["upscalers"])
+
+        # Hard NVIDIA-only adapter rejection gate DOES lock AMD/Intel out, while `vendor_id != 0x10de`
+        # inside an optional DLSS/upscaler helper does not.
+        nv_only = scan_tree_and_files(
+            "example/nvonly",
+            "main",
+            "MIT",
+            ["src/device.rs"],
+            {"src/device.rs": 'fn init(vendor_id: u32) -> Result<()> { D3D12CreateDevice(0); if vendor_id != 0x10de { bail!("Only NVIDIA GPUs are supported"); } Ok(()) }'},
+        )
+        self.assertTrue(nv_only.compatibility["shader_pipeline"]["nvidia_lock"])
+        self.assertEqual(nv_only.compatibility["gpus"]["amd"], "none")
+        self.assertEqual(nv_only.compatibility["gpus"]["intel"], "none")
+
+        dlss_guard = scan_tree_and_files(
+            "example/dlssguard",
+            "main",
+            "MIT",
+            ["src/d3d.rs", "src/presentation/upscale/nr/runtime.rs", "src/translate.rs"],
+            {
+                "src/d3d.rs": 'fn init() { D3D12CreateDevice(0); let _ = "CreateWindowExW"; }',
+                "src/presentation/upscale/nr/runtime.rs": 'fn init(vendor_id: u32) { if vendor_id != 0x10de { return; } }',
+                "src/translate.rs": 'fn rdna() { let _ = "RDNA4"; }',
+            },
+        )
+        self.assertFalse(dlss_guard.compatibility["shader_pipeline"]["nvidia_lock"])
+        self.assertEqual(dlss_guard.compatibility["gpus"]["amd"], "targeted")
 
         # Cross-platform clean-room runner (Vulkan + Metal + AMD Direct DRM + Series S 8 GB profile).
         # Without Wave32/DLSS or Intel Arc code, NVIDIA & Intel stay honestly `unverified`.
@@ -902,7 +930,7 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         c = noisy.compatibility
-        self.assertEqual(c["v"], 3)
+        self.assertEqual(c["v"], 4)
         self.assertEqual(c["apis"], ["D3D12"])
         self.assertEqual(c["os"], {"windows": "native", "linux": "none", "macos": "none"})
         self.assertEqual(c["gpus"], {"nvidia": "unverified", "amd": "unverified", "intel": "unverified", "apple": "none"})
@@ -946,7 +974,7 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         wc = w64_only.compatibility
-        self.assertEqual(wc["v"], 3)
+        self.assertEqual(wc["v"], 4)
         self.assertTrue(wc["shader_pipeline"]["wave64_only"])
         self.assertEqual(wc["gpus"], {"nvidia": "none", "amd": "targeted", "intel": "none", "apple": "none"})
         self.assertIn("Wave64-only", wc["notes"][0])
