@@ -29,7 +29,7 @@ from . import lineage as _lineage
 logger = logging.getLogger("axion.repo_facts")
 
 FACTS_SCHEMA_VERSION = 1
-_MAX_FINGERPRINT_CHARS = 8_388_608  # Match anchor_snapshot.py 8 MiB ceiling.
+_MAX_FINGERPRINT_CHARS = 8_388_608  # Match anchor_snapshot.py & repo_validator.py 8 MiB ceiling.
 
 _REP_DIR_RE = re.compile(
     r"(?:^|/)(?:shader[-_]?replace(?:ments?)?|asset[-_]?replace(?:ments?)?|texture[-_]?replace(?:ments?)|"

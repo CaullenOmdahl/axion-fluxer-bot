@@ -3795,7 +3795,10 @@ class PublicRepoValidator:
 
         async def _text(repo: GitRepo, name: str) -> str:
             try:
-                return await repo.text(name, 1_048_576)
+                # INVARIANT (overlap-byte-ceiling): must match `anchor_snapshot.py` and
+                # `repo_facts._MAX_FINGERPRINT_CHARS` (8 MiB) so live GitRepos and offline
+                # AnchorSnapshots hash the exact same byte prefix on large generated shaders.
+                return await repo.text(name, 8_388_608)
             except GitError as exc:
                 logger.warning("Comparison could not read %s: %s", name, exc)
                 # An unread file counts as not shared, so the figure must not be kept as final.
