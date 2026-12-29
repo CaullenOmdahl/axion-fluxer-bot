@@ -1171,17 +1171,23 @@ def scan_tree_and_files(
     )
 
     # 1. License adherence check: respect the repo's own declared license.
-    # - Missing license -> WARN.
+    # - Missing license (no SPDX and no root LICENSE/COPYING file) -> WARN.
+    # - Custom/source-available LICENSE file (`NOASSERTION` or root `LICENSE`/`COPYING`) -> no WARN.
     # - Non-copyleft repo referencing GPL/LGPL/AGPL in manifests -> FAIL (contamination).
     # - Copyleft-licensed repo -> allowed to declare/use its own copyleft license.
     repo_is_copyleft = bool(license_spdx and _COPYLEFT_SPDX_RE.search(license_spdx))
-    if not license_spdx or license_spdx.upper() in ("NONE", "NOASSERTION", "UNKNOWN"):
+    spdx_upper = (license_spdx or "").strip().upper()
+    has_root_license = any(
+        "/" not in p and p.lower().split(".", 1)[0] in ("license", "licence", "copying")
+        for p in tree_paths
+    )
+    if (not spdx_upper or spdx_upper in ("NONE", "UNKNOWN")) and not has_root_license:
         report.findings.append(
             Finding(
                 category="license",
                 severity="WARN",
                 location="LICENSE",
-                detail="No standard SPDX license detected on the repository.",
+                detail="No LICENSE file detected on the repository.",
             )
         )
 
@@ -1531,15 +1537,20 @@ def scan_mod_tree_and_files(
         is_mod=True,
     )
 
-    # 1. License hygiene
+    # 1. License hygiene (custom LICENSE/COPYING files and GitHub NOASSERTION do not WARN)
     repo_is_copyleft = bool(license_spdx and _COPYLEFT_SPDX_RE.search(license_spdx))
-    if not license_spdx or license_spdx.upper() in ("NONE", "NOASSERTION", "UNKNOWN"):
+    spdx_upper = (license_spdx or "").strip().upper()
+    has_root_license = any(
+        "/" not in p and p.lower().split(".", 1)[0] in ("license", "licence", "copying")
+        for p in tree_paths
+    )
+    if (not spdx_upper or spdx_upper in ("NONE", "UNKNOWN")) and not has_root_license:
         report.findings.append(
             Finding(
                 category="license",
                 severity="WARN",
                 location="LICENSE",
-                detail="No standard SPDX license detected on the repository.",
+                detail="No LICENSE file detected on the repository.",
             )
         )
 
@@ -2888,6 +2899,56 @@ class PublicRepoValidator:
         if updated:
             logger.info("Offline fidelity reprice updated %d cached build(s) (0 LLM calls)", updated)
         return updated
+
+    def repair_custom_license_warnings(self) -> int:
+        """Zero-network cleanup: strip stale WARN findings on repos with a custom LICENSE (`NOASSERTION`)."""
+        if self._cache_store is None or not (
+            hasattr(self._cache_store, "iter_validation_cache_entries")
+            and hasattr(self._cache_store, "update_validation_cache_payload")
+        ):
+            return 0
+
+        repaired = 0
+        for cache_key, host, repo, _branch, _head_sha, payload, _stored_at in self._cache_store.iter_validation_cache_entries():
+            try:
+                data = json.loads(payload)
+                if not isinstance(data, dict):
+                    continue
+                rep_dict = data.get("report")
+                if not isinstance(rep_dict, dict) or rep_dict.get("error"):
+                    continue
+                lic = str(rep_dict.get("license_spdx") or "").strip().upper()
+                if lic != "NOASSERTION":
+                    continue
+                report = _validation_report_from_dict(rep_dict)
+                before = len(report.findings)
+                report.findings = [
+                    f for f in report.findings
+                    if not (
+                        f.category == "license"
+                        and f.severity == "WARN"
+                        and "No standard SPDX license detected" in f.detail
+                    )
+                ]
+                if len(report.findings) == before:
+                    continue
+                data["report"] = _validation_report_to_dict(report)
+                self._cache_store.update_validation_cache_payload(
+                    cache_key, json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                )
+                if hasattr(self._cache_store, "_conn"):
+                    rk, _, _, _ = canonical_key_from_parts(host or report.host, report.repo or repo, report.url)
+                    self._cache_store._conn.execute(
+                        "UPDATE repo_ledger SET verdict = ? WHERE repo_key = ?",
+                        (report.overall_status, rk),
+                    )
+                    self._cache_store._conn.commit()
+                repaired += 1
+            except Exception as exc:
+                logger.warning("Custom license warning repair skipped %s: %s", repo, exc)
+        if repaired:
+            logger.info("Cleared custom-LICENSE WARN on %d cached build(s)", repaired)
+        return repaired
 
     async def repair_failed_deep_summaries(self, deepseek: Any, *, concurrency: int = 3) -> int:
         """Fast zero-clone startup repair for cached reports whose Deep AI Summary failed.

@@ -1297,6 +1297,7 @@ class AxionBot:
             self._seed_local_reports()
             self.validator.backfill_offline_cache_metadata()
             self.validator.reprice_cached_fidelity()
+            self.validator.repair_custom_license_warnings()
             await self.validator.repair_failed_deep_summaries(self.deepseek)
             await self.validator.backfill_active_repo_metadata()
             await self.backfill_missing_anchors()

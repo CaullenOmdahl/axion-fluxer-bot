@@ -554,6 +554,10 @@ def _render_lineage_page() -> str:
     return _fill(_LINEAGE_HTML, {"__PAGE_URL__": _html.escape(_public_base() + "/lineage")})
 
 
+def _render_compare_page() -> str:
+    return _fill(_COMPARE_HTML, {"__PAGE_URL__": _html.escape(_public_base() + "/compare")})
+
+
 def _render_not_found_page(path: str) -> str:
     """HTML 404 with a way back, for people who follow an old or mistyped report link."""
     if path.startswith("/report/"):
@@ -953,6 +957,9 @@ def handle_request(
 
     if path in ("/lineage", "/lineage/"):
         return as_html(200, "OK", _render_lineage_page().encode("utf-8"), cache_control=_REVALIDATE, csp=_LINEAGE_CSP)
+
+    if path in ("/compare", "/compare/"):
+        return as_html(200, "OK", _render_compare_page().encode("utf-8"), cache_control=_REVALIDATE, csp=_COMPARE_CSP)
 
     if path.startswith("/report/"):
         raw_key = unquote(path[len("/report/"):]).strip().strip("/")
@@ -1818,6 +1825,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         <button class="btn btn-ghost" id="toggleGuideBtn" type="button" aria-expanded="false" aria-controls="guideDrawer">Scoring guide</button>
         <button class="btn" id="refreshBtn" type="button">Refresh</button>
         <nav class="actions" aria-label="Navigation">
+          <a class="btn" href="/compare">Compare</a>
           <a class="btn" href="/lineage">Genealogy</a>
           <a class="btn btn-ghost" href="/api/builds">JSON API</a>
         </nav>
@@ -2694,6 +2702,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       <nav class="topbar" aria-label="Site">
         <div class="hero-actions">
           <a class="btn" href="/">← All Validated Builds</a>
+          <a class="btn" href="/compare">Compare</a>
           <a class="btn" href="/lineage">Genealogy</a>
         </div>
         <div class="hero-actions">
@@ -3095,6 +3104,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
               }
               return '<button class="btn" id="refreshBtn" type="button">Request refresh</button>';
             })() : ""}
+            <a class="btn" href="/compare?a=${encodeURIComponent(d.repo_key || "")}">Compare</a>
             <button class="btn" id="copyBtn" type="button">Copy link</button>
             <a class="btn" href="${esc(jsonUrl)}">Full JSON</a>
             <span class="sr" id="copyStatus" role="status"></span>
@@ -3466,6 +3476,7 @@ _LINEAGE_HTML = _compose(r"""<!doctype html>
       </div>
       <div class="actions">
         <a class="btn" href="/">← All Validated Builds</a>
+        <a class="btn" href="/compare">Compare</a>
         <a class="btn btn-ghost" href="/api/lineage">JSON API</a>
         <!--THEME_BTN-->
       </div>
@@ -3646,7 +3657,408 @@ _NOT_FOUND_HTML = _compose(r"""<!doctype html>
 """)
 
 
+_COMPARE_HTML = _compose(r"""<!doctype html>
+<html lang="en">
+<head>
+  <!--HEAD_SHARED-->
+  <title>AXION Validator — Compare Two Projects</title>
+  <meta name="description" content="Side-by-side diff of two validated builds: fidelity scores, launch settings, platform and GPU compatibility, lineage, security, and DMCA risk." />
+  <link rel="canonical" href="__PAGE_URL__" />
+  <meta property="og:title" content="AXION Validator — Compare Two Projects" />
+  <meta property="og:description" content="Side-by-side diff of hardware fidelity, launch defaults, compatibility, lineage, and security across any two audited builds." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="__PAGE_URL__" />
+  <style>
+    /*CSS_SHARED*/
+
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 32px 24px 64px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 16px 24px; padding-bottom: 20px; border-bottom: 1px solid var(--rule); }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    h1 { margin: 0; font-size: clamp(1.75rem, 1.4rem + 1.5vw, 2.3rem); letter-spacing: 0.04em; }
+    .sub { margin: 6px 0 0; max-width: 72ch; color: var(--muted); font-size: 0.92rem; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+
+    .picker {
+      display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; align-items: end;
+      margin: 22px 0 14px; padding: 16px; border-radius: 10px;
+      background: var(--panel); border: 1px solid var(--rule-soft);
+    }
+    .pick-col label { display: block; font-size: 0.78rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px; }
+    .pick-col select {
+      width: 100%; min-height: 42px; padding: 0 12px; border-radius: 6px;
+      border: 1px solid var(--rule-soft); background: var(--surface); color: var(--ink); font-size: 0.88rem;
+    }
+    .pick-col select:hover { border-color: var(--rule-strong); }
+    .picker-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 20px; }
+    .toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 0.85rem; color: var(--muted); cursor: pointer; user-select: none; }
+
+    .section { background: var(--panel); border: 1px solid var(--rule-soft); border-radius: 10px; margin-bottom: 18px; overflow: hidden; }
+    .sec-head {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px;
+      padding: 13px 18px; border-bottom: 1px solid var(--rule-soft); background: var(--surface-soft);
+    }
+    .sec-head h2 { margin: 0; font-family: var(--sans); font-size: 0.98rem; font-weight: 700; }
+    .sec-sub { font-size: 0.8rem; color: var(--muted); }
+
+    .cmp-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    .cmp-table th, .cmp-table td { padding: 10px 16px; text-align: left; border-bottom: 1px solid var(--rule-soft); vertical-align: top; }
+    .cmp-table tr:last-child td { border-bottom: 0; }
+    .cmp-table th { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; background: var(--surface-soft); }
+    .cmp-table .k { width: 210px; color: var(--muted); font-weight: 600; }
+    .cmp-table .d { width: 110px; font-family: var(--mono); font-size: 0.8rem; text-align: center; white-space: nowrap; }
+    .cmp-table tr.is-diff { background: color-mix(in srgb, var(--signal) 7%, transparent); }
+    .cmp-table tr.is-same.hide-same { display: none; }
+
+    .repo-hd { display: flex; flex-direction: column; gap: 3px; }
+    .repo-hd a { font-weight: 700; font-size: 0.95rem; color: var(--ink); text-decoration: none; }
+    .repo-hd a:hover { text-decoration: underline; }
+    .repo-hd small { font-family: var(--mono); font-size: 0.75rem; color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; }
+
+    .delta-pos { color: var(--pass); font-weight: 700; }
+    .delta-neg { color: var(--fail); font-weight: 700; }
+    .delta-neu { color: var(--muted); }
+    .chip {
+      display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+      font-size: 0.76rem; font-weight: 600; border: 1px solid var(--rule-soft); background: var(--surface); margin: 2px 4px 2px 0;
+    }
+    .chip.ok { border-color: color-mix(in srgb, var(--pass) 55%, transparent); color: var(--pass); }
+    .chip.warn { border-color: color-mix(in srgb, var(--warn) 55%, transparent); color: var(--warn); }
+    .chip.bad { border-color: color-mix(in srgb, var(--fail) 55%, transparent); color: var(--fail); }
+    .chip.mut { color: var(--muted); }
+    .num { font-family: var(--mono); }
+    .muted { color: var(--muted); }
+
+    .comp-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--surface); border: 1px solid var(--rule-soft); margin: 4px 0 6px; }
+    .cap-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; padding: 16px; }
+    .cap-box { background: var(--surface); border: 1px solid var(--rule-soft); border-radius: 8px; padding: 12px 14px; }
+    .cap-box h3 { margin: 0 0 8px; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .empty { padding: 36px 20px; text-align: center; color: var(--muted); }
+
+    @media (max-width: 820px) {
+      .picker { grid-template-columns: 1fr; }
+      .cap-grid { grid-template-columns: 1fr; }
+      .cmp-table .k { width: 130px; }
+      .cmp-table .d { width: 76px; }
+      .wrap { padding: 20px 14px 44px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="brand">
+          <!--MARK_SVG-->
+          <h1>Compare Projects</h1>
+        </div>
+        <p class="sub">Side-by-side diff of hardware fidelity, 16 GB launch defaults, platform &amp; GPU support, lineage, security, and DMCA risk.</p>
+      </div>
+      <div class="actions">
+        <a class="btn" href="/">← All Validated Builds</a>
+        <a class="btn" href="/lineage">Genealogy</a>
+        <!--THEME_BTN-->
+      </div>
+    </header>
+
+    <main>
+      <section class="picker" aria-label="Choose two projects to compare">
+        <div class="pick-col">
+          <label for="selA">Project A</label>
+          <select id="selA"><option value="">Loading builds…</option></select>
+        </div>
+        <button class="btn" id="swapBtn" type="button" title="Swap Project A and Project B">⇄ Swap</button>
+        <div class="pick-col">
+          <label for="selB">Project B</label>
+          <select id="selB"><option value="">Loading builds…</option></select>
+        </div>
+      </section>
+
+      <div class="picker-bar">
+        <label class="toggle"><input type="checkbox" id="onlyDiff" /> Highlight &amp; show differences only</label>
+        <div class="actions">
+          <button class="btn" id="copyLinkBtn" type="button">Copy comparison link</button>
+          <span id="copyMsg" class="muted" style="font-size:0.82rem" role="status"></span>
+        </div>
+      </div>
+
+      <div id="mount"><p class="empty">Select two projects above to compare them side by side.</p></div>
+    </main>
+  </div>
+
+  <script>
+    /*JS_SHARED*/
+
+    const reportPath = (key) => "/report/" + String(key || "").split("/").map(encodeURIComponent).join("/");
+    const selA = $("selA"), selB = $("selB"), mount = $("mount"), onlyDiff = $("onlyDiff");
+    let builds = [];
+    const detailCache = new Map();
+
+    const SETTING_LABELS = {
+      render_scale: "Render scale",
+      resolution: "Output resolution",
+      upscaler: "Upscaler",
+      frame_generation: "Frame generation",
+      mip_bias: "Mip / LOD bias",
+      streaming_budget: "Streaming budget",
+      ray_tracing: "Ray tracing",
+      shadows: "Shadows",
+      reflections: "Reflections",
+      precision: "Shader precision",
+      draw_skip: "Draw / pass skipping",
+      dynamic_mip_thinning: "Dynamic mip thinning",
+      console_profile: "Console profile",
+      secondary_mip_bias: "Secondary mip bias",
+      anisotropy_override: "Anisotropy override",
+      mip_streaming_throttle: "Mip streaming throttle",
+      rt_completeness: "RT completeness",
+      shader_replacements: "Shader / asset replacements",
+    };
+
+    const toneChip = (val, map) => {
+      const s = String(val ?? "—");
+      const cls = (map && map[s.toLowerCase()]) || "mut";
+      return `<span class="chip ${cls}">${esc(s)}</span>`;
+    };
+    const gpuChip = (v) => toneChip(v || "unverified", { targeted: "ok", supported: "ok", partial: "warn", unverified: "mut", none: "bad" });
+    const osChip = (v) => toneChip(v || "none", { native: "ok", wrapper: "warn", none: "mut" });
+    const verdictChip = (v) => toneChip(v || "—", { pass: "ok", warn: "warn", fail: "bad" });
+
+    const fmtDelta = (a, b, higherIsBetter = true, suffix = "") => {
+      if (a == null || b == null || Number.isNaN(Number(a)) || Number.isNaN(Number(b))) return '<span class="delta-neu">—</span>';
+      const diff = Math.round((Number(a) - Number(b)) * 10) / 10;
+      if (diff === 0) return '<span class="delta-neu">0</span>';
+      const sign = diff > 0 ? "+" : "";
+      const good = higherIsBetter ? diff > 0 : diff < 0;
+      return `<span class="${good ? "delta-pos" : "delta-neg"}">${sign}${diff}${suffix}</span>`;
+    };
+
+    const row = (label, htmlA, htmlB, diffKeyA, diffKeyB, deltaHtml = "") => {
+      const same = String(diffKeyA ?? "") === String(diffKeyB ?? "");
+      const cls = same ? (onlyDiff.checked ? "is-same hide-same" : "is-same") : "is-diff";
+      return `<tr class="${cls}"><td class="k">${esc(label)}</td><td>${htmlA}</td><td class="d">${deltaHtml || (same ? '<span class="delta-neu">=</span>' : '<span class="chip warn">diff</span>')}</td><td>${htmlB}</td></tr>`;
+    };
+
+    const compBar = (d) => {
+      const parts = (d.lineage && d.lineage.composition) || d.family_breakdown || [];
+      if (!parts.length) return '<span class="muted">No breakdown</span>';
+      const bar = parts.map((p) => `<span style="width:${Math.max(0, Number(p.pct || 0))}%;background:${esc(p.color || "#64748b")}" title="${esc(p.label)}: ${esc(p.pct)}%"></span>`).join("");
+      const leg = parts.map((p) => `<span class="chip"><span style="width:8px;height:8px;border-radius:2px;background:${esc(p.color || "#64748b")}"></span>${esc(p.label)} ${esc(p.pct)}%</span>`).join("");
+      return `<div class="comp-bar">${bar}</div><div>${leg}</div>`;
+    };
+
+    async function getDetail(key) {
+      if (detailCache.has(key)) return detailCache.get(key);
+      const res = await fetch("/api/builds/detail?key=" + encodeURIComponent(key), { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const d = await res.json();
+      detailCache.set(key, d);
+      return d;
+    }
+
+    function syncUrl(a, b) {
+      const u = new URL(location.href);
+      if (a) u.searchParams.set("a", a); else u.searchParams.delete("a");
+      if (b) u.searchParams.set("b", b); else u.searchParams.delete("b");
+      history.replaceState(null, "", u.pathname + u.search);
+    }
+
+    function colHead(d) {
+      const name = d.display_repo || d.repo_key;
+      const sha = d.head_sha ? String(d.head_sha).slice(0, 10) : "—";
+      return `<div class="repo-hd"><a href="${esc(reportPath(d.repo_key))}">${esc(name)}</a><small>${esc(d.host || "")} · ${esc(sha)}${d.status === "dmca_removed" ? " · archived" : ""}</small></div>`;
+    }
+
+    function renderComparison(a, b) {
+      const repA = a.report || a, repB = b.report || b;
+      const ca = a.compatibility || {}, cb = b.compatibility || {};
+      const osa = ca.os || {}, osb = cb.os || {};
+      const ga = ca.gpus || {}, gb = cb.gpus || {};
+      const spa = ca.shader_pipeline || {}, spb = cb.shader_pipeline || {};
+
+      const scoreRows = [
+        row("Verdict", verdictChip(a.verdict), verdictChip(b.verdict), a.verdict, b.verdict),
+        row("Hardware Fidelity", a.fidelity != null ? `<strong class="num">${a.fidelity}/100</strong>` : `<span class="muted">${esc(a.fidelity_unverified || "Unverified")}</span>`,
+            b.fidelity != null ? `<strong class="num">${b.fidelity}/100</strong>` : `<span class="muted">${esc(b.fidelity_unverified || "Unverified")}</span>`,
+            a.fidelity, b.fidelity, fmtDelta(a.fidelity, b.fidelity, true)),
+        row("DMCA Risk", a.dmca_risk != null ? `<strong class="num">${a.dmca_risk}/100</strong>` : "—",
+            b.dmca_risk != null ? `<strong class="num">${b.dmca_risk}/100</strong>` : "—",
+            a.dmca_risk, b.dmca_risk, fmtDelta(a.dmca_risk, b.dmca_risk, false)),
+        row("Novel Code", a.novel_pct != null ? `<strong class="num">${a.novel_pct}%</strong>` : "—",
+            b.novel_pct != null ? `<strong class="num">${b.novel_pct}%</strong>` : "—",
+            a.novel_pct, b.novel_pct, fmtDelta(a.novel_pct, b.novel_pct, true, "%")),
+        row("License", `<span class="num">${esc(a.license || "NONE")}</span>`, `<span class="num">${esc(b.license || "NONE")}</span>`, a.license, b.license),
+        row("Source Files", `<span class="num">${esc(a.source_files ?? "—")}</span>`, `<span class="num">${esc(b.source_files ?? "—")}</span>`, a.source_files, b.source_files, fmtDelta(a.source_files, b.source_files, true)),
+        row("Findings (FAIL / WARN)", `<span class="num">${esc(a.fail_count ?? 0)} / ${esc(a.warn_count ?? 0)}</span>`, `<span class="num">${esc(b.fail_count ?? 0)} / ${esc(b.warn_count ?? 0)}</span>`,
+            `${a.fail_count}/${a.warn_count}`, `${b.fail_count}/${b.warn_count}`),
+      ].join("");
+
+      const fmtList = (arr) => (arr && arr.length) ? arr.map((x) => `<span class="chip">${esc(x)}</span>`).join("") : '<span class="muted">None</span>';
+      const fmtPipe = (sp) => {
+        const tags = [];
+        if (sp.wave32) tags.push("Wave32");
+        if (sp.wave64_only) tags.push("Wave64-only"); else if (sp.wave64) tags.push("Wave64");
+        if (sp.intel_explicit) tags.push("Intel Arc");
+        if (sp.nvidia_lock) tags.push("NVIDIA-locked");
+        if (sp.amd_spv_ext_only) tags.push("AMD-only SPIR-V");
+        return fmtList(tags);
+      };
+      const pipeKey = (sp) => [sp.wave32, sp.wave64, sp.wave64_only, sp.intel_explicit, sp.nvidia_lock, sp.amd_spv_ext_only].join(",");
+
+      const compatRows = [
+        row("Windows", osChip(osa.windows), osChip(osb.windows), osa.windows, osb.windows),
+        row("Linux", osChip(osa.linux), osChip(osb.linux), osa.linux, osb.linux),
+        row("macOS", osChip(osa.macos), osChip(osb.macos), osa.macos, osb.macos),
+        row("NVIDIA GPU", gpuChip(ga.nvidia), gpuChip(gb.nvidia), ga.nvidia, gb.nvidia),
+        row("AMD GPU", gpuChip(ga.amd), gpuChip(gb.amd), ga.amd, gb.amd),
+        row("Intel GPU", gpuChip(ga.intel), gpuChip(gb.intel), ga.intel, gb.intel),
+        row("Apple Silicon", gpuChip(ga.apple), gpuChip(gb.apple), ga.apple, gb.apple),
+        row("Graphics APIs", fmtList(ca.apis), fmtList(cb.apis), (ca.apis || []).join(","), (cb.apis || []).join(",")),
+        row("Shader Pipeline", fmtPipe(spa), fmtPipe(spb), pipeKey(spa), pipeKey(spb)),
+        row("Upscalers & FG", fmtList(ca.upscalers), fmtList(cb.upscalers), (ca.upscalers || []).join(","), (cb.upscalers || []).join(",")),
+        row("Min VRAM Target", ca.min_vram_gb ? `<span class="num">${ca.min_vram_gb} GB</span>` : "—",
+            cb.min_vram_gb ? `<span class="num">${cb.min_vram_gb} GB</span>` : "—", ca.min_vram_gb, cb.min_vram_gb, fmtDelta(ca.min_vram_gb, cb.min_vram_gb, false, " GB")),
+        row("Series S Profile", ca.series_s_mode ? '<span class="chip warn">Yes</span>' : '<span class="chip mut">No</span>',
+            cb.series_s_mode ? '<span class="chip warn">Yes</span>' : '<span class="chip mut">No</span>', !!ca.series_s_mode, !!cb.series_s_mode),
+      ].join("");
+
+      const mapSettings = (rep) => {
+        const m = new Map();
+        for (const s of (rep.default_settings || [])) m.set(s.kind, s);
+        return m;
+      };
+      const setA = mapSettings(repA), setB = mapSettings(repB);
+      const allKinds = Array.from(new Set([...setA.keys(), ...setB.keys()]));
+      const fmtSetting = (s) => {
+        if (!s) return '<span class="muted">Not detected</span>';
+        const pts = Number(s.points || 0);
+        const badge = pts > 0 ? `<span class="chip ${pts >= 15 ? "bad" : "warn"}">-${pts}</span>` : '<span class="chip ok">0</span>';
+        return `${badge} <code>${esc(s.shown || s.value || "—")}</code><div class="muted" style="font-size:0.78rem;margin-top:3px">${esc(s.effect || "")}</div>`;
+      };
+      const settingsRows = allKinds.length
+        ? allKinds.map((k) => {
+            const sa = setA.get(k), sb = setB.get(k);
+            const pa = sa ? Number(sa.points || 0) : 0, pb = sb ? Number(sb.points || 0) : 0;
+            const ka = sa ? `${sa.shown}|${pa}` : "none", kb = sb ? `${sb.shown}|${pb}` : "none";
+            return row(SETTING_LABELS[k] || k, fmtSetting(sa), fmtSetting(sb), ka, kb, fmtDelta(-pa, -pb, true));
+          }).join("")
+        : `<tr><td colspan="4" class="empty">No 16 GB launch quality settings recorded for either project.</td></tr>`;
+
+      const linPath = (d) => {
+        const p = (d.lineage && d.lineage.path) || [];
+        return p.length ? p.map((n) => esc(n.label)).join(" → ") : '<span class="muted">Independent / original</span>';
+      };
+      const lineageRows = [
+        row("Primary Family", esc((a.lineage && a.lineage.primary_family_label) || "Original"),
+            esc((b.lineage && b.lineage.primary_family_label) || "Original"),
+            (a.lineage && a.lineage.primary_family) || "", (b.lineage && b.lineage.primary_family) || ""),
+        row("Ancestry Path", linPath(a), linPath(b), linPath(a), linPath(b)),
+        row("Code Composition", compBar(a), compBar(b), JSON.stringify(a.family_breakdown || []), JSON.stringify(b.family_breakdown || [])),
+        row("Release Provenance", esc((a.release_provenance && a.release_provenance.label) || "—"),
+            esc((b.release_provenance && b.release_provenance.label) || "—"),
+            (a.release_provenance && a.release_provenance.kind) || "", (b.release_provenance && b.release_provenance.kind) || ""),
+      ].join("");
+
+      const capsOf = (d) => new Set((d.security_capabilities || (d.report && d.report.security_capabilities) || []).map((c) => Array.isArray(c) ? c[0] : (c.name || String(c))));
+      const capsA = capsOf(a), capsB = capsOf(b);
+      const onlyA = [...capsA].filter((x) => !capsB.has(x));
+      const both = [...capsA].filter((x) => capsB.has(x));
+      const onlyB = [...capsB].filter((x) => !capsA.has(x));
+
+      const tblHead = `<thead><tr><th class="k">Metric</th><th>${colHead(a)}</th><th class="d">Diff (A−B)</th><th>${colHead(b)}</th></tr></thead>`;
+
+      mount.innerHTML = `
+        <section class="section">
+          <div class="sec-head"><h2>Scorecard Diff</h2><span class="sec-sub">Delta column shows A minus B</span></div>
+          <table class="cmp-table">${tblHead}<tbody>${scoreRows}</tbody></table>
+        </section>
+        <section class="section">
+          <div class="sec-head"><h2>Platform &amp; Hardware Compatibility</h2><span class="sec-sub">Code-verified OS, GPU, API, shader pipeline, and upscaler support</span></div>
+          <table class="cmp-table">${tblHead}<tbody>${compatRows}</tbody></table>
+        </section>
+        <section class="section">
+          <div class="sec-head"><h2>Default Launch Settings (16 GB Fidelity Rubric)</h2><span class="sec-sub">${allKinds.length} evaluated setting(s)</span></div>
+          <table class="cmp-table">${tblHead}<tbody>${settingsRows}</tbody></table>
+        </section>
+        <section class="section">
+          <div class="sec-head"><h2>Lineage &amp; Release Provenance</h2><span class="sec-sub">Verified overlap composition &amp; release channel</span></div>
+          <table class="cmp-table">${tblHead}<tbody>${lineageRows}</tbody></table>
+        </section>
+        <section class="section">
+          <div class="sec-head"><h2>Security Capabilities Diff</h2><span class="sec-sub">Static code capabilities observed in each repository</span></div>
+          <div class="cap-grid">
+            <div class="cap-box"><h3>Only in ${esc(a.display_repo || "A")}</h3>${onlyA.length ? onlyA.map((x) => `<span class="chip warn">${esc(x)}</span>`).join("") : '<span class="muted">None</span>'}</div>
+            <div class="cap-box"><h3>Shared by Both</h3>${both.length ? both.map((x) => `<span class="chip">${esc(x)}</span>`).join("") : '<span class="muted">None</span>'}</div>
+            <div class="cap-box"><h3>Only in ${esc(b.display_repo || "B")}</h3>${onlyB.length ? onlyB.map((x) => `<span class="chip warn">${esc(x)}</span>`).join("") : '<span class="muted">None</span>'}</div>
+          </div>
+        </section>
+      `;
+    }
+
+    async function runCompare() {
+      const aKey = selA.value, bKey = selB.value;
+      syncUrl(aKey, bKey);
+      if (!aKey || !bKey) {
+        mount.innerHTML = '<p class="empty">Select two projects above to compare them side by side.</p>';
+        return;
+      }
+      if (aKey === bKey) {
+        mount.innerHTML = '<p class="empty">Pick two different projects to compare.</p>';
+        return;
+      }
+      mount.innerHTML = '<p class="empty">Loading project details…</p>';
+      try {
+        const [a, b] = await Promise.all([getDetail(aKey), getDetail(bKey)]);
+        renderComparison(a, b);
+      } catch (err) {
+        mount.innerHTML = `<p class="empty">Could not load comparison (${esc(err.message)}).</p>`;
+      }
+    }
+
+    async function init() {
+      const res = await fetch("/api/builds", { cache: "no-cache" });
+      const data = await res.json();
+      builds = (data.builds || []).slice().sort((x, y) => String(x.display_repo || x.repo_key).localeCompare(String(y.display_repo || y.repo_key)));
+      const opts = ['<option value="">— Select a project —</option>'].concat(
+        builds.map((b) => {
+          const fid = b.fidelity != null ? ` · fid ${b.fidelity}` : "";
+          const tag = b.status === "dmca_removed" ? " [archived]" : "";
+          return `<option value="${esc(b.repo_key)}">${esc(b.display_repo || b.repo_key)} (${esc(b.verdict || "?")}${fid})${tag}</option>`;
+        })
+      ).join("");
+      selA.innerHTML = opts;
+      selB.innerHTML = opts;
+      const params = new URLSearchParams(location.search);
+      const qa = params.get("a") || "", qb = params.get("b") || "";
+      if (qa && builds.some((b) => b.repo_key === qa)) selA.value = qa;
+      if (qb && builds.some((b) => b.repo_key === qb)) selB.value = qb;
+      if (selA.value && selB.value) runCompare();
+    }
+
+    selA.addEventListener("change", runCompare);
+    selB.addEventListener("change", runCompare);
+    onlyDiff.addEventListener("change", () => {
+      document.querySelectorAll(".cmp-table tr.is-same").forEach((tr) => tr.classList.toggle("hide-same", onlyDiff.checked));
+    });
+    $("swapBtn").addEventListener("click", () => {
+      const tmp = selA.value; selA.value = selB.value; selB.value = tmp;
+      runCompare();
+    });
+    $("copyLinkBtn").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(location.href);
+        $("copyMsg").textContent = "Copied!";
+        setTimeout(() => { $("copyMsg").textContent = ""; }, 2000);
+      } catch { $("copyMsg").textContent = location.href; }
+    });
+    init();
+  </script>
+</body>
+</html>
+""")
+
+
 _INDEX_CSP = _csp_for(_INDEX_HTML)
 _REPORT_CSP = _csp_for(_REPORT_HTML)
 _LINEAGE_CSP = _csp_for(_LINEAGE_HTML)
+_COMPARE_CSP = _csp_for(_COMPARE_HTML)
 _NOT_FOUND_CSP = _csp_for(_NOT_FOUND_HTML)

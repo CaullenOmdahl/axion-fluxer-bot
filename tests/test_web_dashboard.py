@@ -638,6 +638,40 @@ class WebDashboardTests(unittest.TestCase):
             bot_stub._seed_local_reports()
         self.assertEqual(self.memory.get_ledger_entry(repo_key).validation_count, 1)
 
+    def test_compare_page_serves_html_and_csp(self) -> None:
+        resp = handle_request(self.memory, "GET", "/compare?a=github.com/a/b&b=github.com/c/d")
+        head, body = resp.split(b"\r\n\r\n", 1)
+        self.assertIn(b"200 OK", head)
+        self.assertIn(b"Content-Security-Policy:", head)
+        html = body.decode("utf-8")
+        self.assertIn("Compare Projects", html)
+        self.assertIn('id="selA"', html)
+        self.assertIn('id="selB"', html)
+        self.assertIn('id="onlyDiff"', html)
+
+    def test_custom_license_noassertion_does_not_warn(self) -> None:
+        from bot.repo_validator import scan_tree_and_files
+
+        rep_custom = scan_tree_and_files(
+            "example/custom-lic",
+            "main",
+            "NOASSERTION",
+            ["LICENSE", "src/main.rs"],
+            {"src/main.rs": "fn main() {}\n"},
+        )
+        self.assertEqual(rep_custom.overall_status, "PASS")
+        self.assertFalse(any(f.category == "license" for f in rep_custom.findings))
+
+        rep_missing = scan_tree_and_files(
+            "example/no-lic",
+            "main",
+            "NONE",
+            ["src/main.rs"],
+            {"src/main.rs": "fn main() {}\n"},
+        )
+        self.assertEqual(rep_missing.overall_status, "WARN")
+        self.assertTrue(any(f.category == "license" and f.severity == "WARN" for f in rep_missing.findings))
+
 
 if __name__ == "__main__":
     unittest.main()
