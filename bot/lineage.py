@@ -268,6 +268,7 @@ def build_exclusive_family_breakdown(
     per_file_node: dict[str, dict[str, float]],
     *,
     primary_threshold_pct: float = 15.0,
+    target_node_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Compute an exclusive, byte-weighted 100% per-layer ancestry breakdown (schema v3).
 
@@ -313,23 +314,32 @@ def build_exclusive_family_breakdown(
             primary_family = best_fam
 
     # 2. Compute primary pedigree `path_ids` first (>= primary_threshold_pct, deepest within 8%).
+    # If the target is itself a known backbone node in `primary_family`, honor its own pedigree
+    # rather than letting a sibling node claim its ancestor-shared bytes.
     path_ids: set[str] = set()
     if primary_family is not None:
-        node_raw_bytes: dict[str, float] = {}
-        for path, _, sz in src_blobs:
-            for nid, ratio in per_file_node.get(path, {}).items():
-                if ratio > 0.0 and nid in NODE_BY_ID and NODE_BY_ID[nid]["family"] == primary_family:
-                    node_raw_bytes[nid] = node_raw_bytes.get(nid, 0.0) + (sz * ratio)
-        candidates = [
-            (nid, 100.0 * b / total_bytes, int(NODE_BY_ID[nid]["depth"]))
-            for nid, b in node_raw_bytes.items()
-            if (100.0 * b / total_bytes) >= primary_threshold_pct
-        ]
-        if candidates:
-            max_pct = max(c[1] for c in candidates)
-            near_best = [c for c in candidates if c[1] >= max_pct - 8.0]
-            chosen = max(near_best, key=lambda c: (c[2], c[1]))
-            path_ids = {n["id"] for n in node_path(chosen[0])}
+        if (
+            target_node_id
+            and target_node_id in NODE_BY_ID
+            and NODE_BY_ID[target_node_id]["family"] == primary_family
+        ):
+            path_ids = {n["id"] for n in node_path(target_node_id)}
+        else:
+            node_raw_bytes: dict[str, float] = {}
+            for path, _, sz in src_blobs:
+                for nid, ratio in per_file_node.get(path, {}).items():
+                    if ratio > 0.0 and nid in NODE_BY_ID and NODE_BY_ID[nid]["family"] == primary_family:
+                        node_raw_bytes[nid] = node_raw_bytes.get(nid, 0.0) + (sz * ratio)
+            candidates = [
+                (nid, 100.0 * b / total_bytes, int(NODE_BY_ID[nid]["depth"]))
+                for nid, b in node_raw_bytes.items()
+                if (100.0 * b / total_bytes) >= primary_threshold_pct
+            ]
+            if candidates:
+                max_pct = max(c[1] for c in candidates)
+                near_best = [c for c in candidates if c[1] >= max_pct - 8.0]
+                chosen = max(near_best, key=lambda c: (c[2], c[1]))
+                path_ids = {n["id"] for n in node_path(chosen[0])}
 
     # 3. Attribute each file's shared bytes to the earliest matching ancestor on the pedigree.
     buckets: dict[str, float] = {}

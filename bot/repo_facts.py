@@ -47,15 +47,6 @@ _GENERIC_BASENAMES: frozenset[str] = frozenset({
     "index.ts", "index.js", "app.rs", "state.rs", "init.py", "__init__.py",
 })
 
-_REP_DIR_RE = re.compile(
-    r"(?:^|/)(?:shader[-_]?replace(?:ments?)?|asset[-_]?replace(?:ments?)?|texture[-_]?replace(?:ments?)|"
-    r"replacement[-_]?assets?|replacements|override[-_]?assets?|custom[-_]?shaders?)/",
-    re.IGNORECASE,
-)
-_REP_EXTS: tuple[str, ...] = (
-    ".dxil", ".spv", ".cso", ".dxbc", ".dds", ".ktx", ".ktx2", ".png", ".tga", ".bin",
-)
-
 
 @dataclass
 class RepoFacts:
@@ -368,16 +359,16 @@ def save_facts(
     """Persist compact RF03 raw facts for `repo_key@head_sha` (atomic rename, non-fatal)."""
     if facts_dir is None or not repo_key or not head_sha:
         return None
-    from .repo_validator import _is_vendored_path
+    from .repo_validator import _is_overlap_excluded_path
 
     try:
         if not _has_free_space(facts_dir):
             return None
-        has_non_vendored = any(not _is_vendored_path(p) for p, _, _ in source_blobs)
+        has_non_excluded = any(not _is_overlap_excluded_path(p) for p, _, _ in source_blobs)
         line_digest_cache: dict[str, bytes] = {}
         entries: list[tuple[str, str, int, Counter[bytes] | None]] = []
         for path, sha, sz in source_blobs:
-            if has_non_vendored and _is_vendored_path(path):
+            if has_non_excluded and _is_overlap_excluded_path(path):
                 entries.append((path, sha, int(sz), None))
                 continue
             text = None
@@ -411,18 +402,18 @@ def save_facts_from_source(
     """Stream source blobs directly from `GitRepo`/`ArchiveSource.read_many` into compact RF03 facts."""
     if facts_dir is None or not repo_key or not head_sha:
         return None
-    from .repo_validator import _is_vendored_path
+    from .repo_validator import _is_overlap_excluded_path
 
     try:
         if not _has_free_space(facts_dir):
             return None
-        has_non_vendored = any(not _is_vendored_path(rf.path) for rf in source_files)
+        has_non_excluded = any(not _is_overlap_excluded_path(rf.path) for rf in source_files)
         line_digest_cache: dict[str, bytes] = {}
         by_path: dict[str, Counter[bytes]] = {}
         readable = [
             rf
             for rf in source_files
-            if (not has_non_vendored or not _is_vendored_path(rf.path))
+            if (not has_non_excluded or not _is_overlap_excluded_path(rf.path))
             and 0 < int(rf.size) <= 32 * 1024 * 1024
         ]
         for rf, data in source_reader.read_many(readable):
@@ -543,36 +534,17 @@ def recompute_tree_rules_from_facts(report: Any, facts: RepoFacts) -> bool:
 
     # 2. Deterministic replacement shaders/assets rule (non-mod repos only)
     if not getattr(report, "is_mod", False):
-        rep_assets: list[tuple[str, str]] = []
-        for path in tree_paths:
-            if _REP_DIR_RE.search(path):
-                low = path.lower()
-                for ext in _REP_EXTS:
-                    if low.endswith(ext):
-                        rep_assets.append((path, ext))
-                        break
+        from .repo_validator import build_replacement_asset_finding, scan_replacement_assets
+
         before_rep = [f for f in report.findings if f.category == "parity" and "replacement shader/asset file(s)" in f.detail]
         other_findings = [f for f in report.findings if not (f.category == "parity" and "replacement shader/asset file(s)" in f.detail)]
-        new_rep: list[Any] = []
-        if rep_assets:
-            n_rep = len(rep_assets)
-            pts = 25 if n_rep > 150 else (20 if n_rep > 50 else (15 if n_rep > 10 else 5))
-            rep_exts = sorted({ext for _, ext in rep_assets})
-            rep_sample = ", ".join(p for p, _ in rep_assets[:2])
-            new_rep.append(
-                Finding(
-                    category="parity",
-                    severity="FAIL" if pts >= 15 else "WARN",
-                    points=pts,
-                    location=rep_assets[0][0],
-                    detail=(
-                        f"Ships {n_rep} replacement shader/asset file(s) "
-                        f"({', '.join(rep_exts)}; e.g. {rep_sample}); "
-                        "substituting prebuilt replacement assets diverges from hardware-accurate translation."
-                    ),
-                )
-            )
-        if len(before_rep) != len(new_rep) or (before_rep and new_rep and before_rep[0].points != new_rep[0].points):
+        rep_finding = build_replacement_asset_finding(scan_replacement_assets(tree_paths))
+        new_rep: list[Any] = [rep_finding] if rep_finding is not None else []
+        if len(before_rep) != len(new_rep) or (
+            before_rep
+            and new_rep
+            and (before_rep[0].points != new_rep[0].points or before_rep[0].detail != new_rep[0].detail)
+        ):
             report.findings = other_findings + new_rep
             changed = True
 
@@ -591,7 +563,7 @@ def compute_overlap_from_facts(
     `anchors` is a list of `(label, slug, source)` where `source` is either an `AnchorSnapshot`
     or another `RepoFacts` (both expose `.shas`, `.line_counts(path)`, and source paths).
     """
-    from .repo_validator import _is_source_file, _is_vendored_path, _normalize_path, _shared_line_ratio
+    from .repo_validator import _is_overlap_excluded_path, _is_source_file, _normalize_path, _shared_line_ratio
 
     all_src: list[tuple[str, str, int]] = [
         (p, str(v[0]), max(1, int(v[1])))
@@ -600,8 +572,8 @@ def compute_overlap_from_facts(
     ]
     if not all_src:
         return [], None, []
-    non_vendored = [row for row in all_src if not _is_vendored_path(row[0])]
-    src_blobs = non_vendored or all_src
+    non_excluded = [row for row in all_src if not _is_overlap_excluded_path(row[0])]
+    src_blobs = non_excluded or all_src
     total_bytes = sum(sz for _, _, sz in src_blobs)
     total_files = len(src_blobs)
     if total_bytes <= 0 or total_files <= 0:
@@ -624,10 +596,10 @@ def compute_overlap_from_facts(
             ref_pairs = [
                 (p, str(v[0]))
                 for p, v in src.source_files.items()
-                if isinstance(v, list) and v and v[0] and not _is_vendored_path(p)
+                if isinstance(v, list) and v and v[0] and not _is_overlap_excluded_path(p)
             ]
         else:
-            ref_pairs = [(p, sha) for p, sha in src.file_shas() if not _is_vendored_path(p)]
+            ref_pairs = [(p, sha) for p, sha in src.file_shas() if not _is_overlap_excluded_path(p)]
         ref_shas = {sha for _, sha in ref_pairs}
         ref_norm_map: dict[str, str] = {}
         for rp, _ in ref_pairs:
@@ -716,5 +688,10 @@ def compute_overlap_from_facts(
     matches.sort(key=lambda item: (-item[4], item[0]))
     union_shared_bytes = sum(sz * best_file_shared.get(p, 0.0) for p, _, sz in src_blobs)
     novel_pct = max(0.0, min(100.0, 100.0 * (1.0 - (union_shared_bytes / total_bytes))))
-    breakdown = _lineage.build_exclusive_family_breakdown(src_blobs, best_file_shared, per_file_family)
+    breakdown = _lineage.build_exclusive_family_breakdown(
+        src_blobs,
+        best_file_shared,
+        per_file_family,
+        target_node_id=target_nid,
+    )
     return matches, novel_pct, breakdown

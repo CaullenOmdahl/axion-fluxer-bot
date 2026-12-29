@@ -418,6 +418,86 @@ _SETTINGS_RULES = _digest(
 )
 _PRICE_RULES = _digest(inspect.getsource(default_settings.price))
 
+# Standard vendored third-party directories excluded from overlap/novelty denominators so
+# vendoring large headers/libraries (e.g. Vulkan-Headers, ImGui) cannot dilute a fork into
+# appearing overwhelmingly "novel".
+_VENDORED_DIR_RE = re.compile(
+    r"(?:^|/)(?:third[-_]?party|3rd[-_]?party|vendor|vendored|external|extern|deps|submodules|node_modules)/",
+    re.IGNORECASE,
+)
+
+# Canonical replacement-shader/asset directory patterns and extensions (shared by live audits
+# and offline `RepoFacts` recomputation).
+_REPLACEMENT_ASSET_DIR_RE = re.compile(
+    r"(?:^|/)(?:shader[-_]?replace(?:ments?)?|shaders/replace(?:ments?)?|"
+    r"asset[-_]?replace(?:ments?)?|texture[-_]?replace(?:ments?)?|"
+    r"replacement[-_]?assets?|replacements|override[-_]?assets?|custom[-_]?shaders?)/",
+    re.IGNORECASE,
+)
+_REPLACEMENT_OVERLAP_DIR_RE = re.compile(
+    r"(?:^|/)(?:shader[-_]?replace(?:ments?)?|shaders/(?:replace(?:ments?)?|disabled)|"
+    r"asset[-_]?replace(?:ments?)?|texture[-_]?replace(?:ments?)?|"
+    r"replacement[-_]?assets?|replacements|override[-_]?assets?|custom[-_]?shaders?)/",
+    re.IGNORECASE,
+)
+_REPLACEMENT_ASSET_EXTS: tuple[str, ...] = (
+    ".dxil", ".spv", ".cso", ".dxbc", ".hlsl", ".glsl", ".wgsl", ".metal",
+    ".dds", ".ktx", ".ktx2", ".png", ".tga", ".bmp", ".bin",
+    ".glb", ".gltf", ".fbx", ".obj", ".mesh",
+    ".wem", ".bnk", ".xnb", ".rpf",
+)
+_REPLACEMENT_IGNORE_PARTS: tuple[str, ...] = (
+    "/tests/", "/test/", "/fixtures/", "/testdata/", "/docs/",
+)
+
+
+def _is_vendored_path(path: str) -> bool:
+    return bool(_VENDORED_DIR_RE.search(path))
+
+
+def _is_overlap_excluded_path(path: str) -> bool:
+    # INVARIANT (engine-only-lineage): exclude vendored third-party libraries AND multi-MB
+    # replacement-shader/asset dumps (e.g. `shaders/replace/*.hlsl`, penalized separately under
+    # parity) from code-lineage overlap so generated asset dumps never hijack engine pedigree.
+    return bool(_VENDORED_DIR_RE.search(path) or _REPLACEMENT_OVERLAP_DIR_RE.search(path))
+
+
+def scan_replacement_assets(tree_paths: Iterable[str]) -> list[tuple[str, str]]:
+    """Return `(path, ext)` pairs for tracked prebuilt replacement shader/asset files."""
+    replacement_assets: list[tuple[str, str]] = []
+    for path in tree_paths:
+        lower = path.lower()
+        if any(part in f"/{lower}" for part in _REPLACEMENT_IGNORE_PARTS):
+            continue
+        if not _REPLACEMENT_ASSET_DIR_RE.search(lower):
+            continue
+        matched_rep_ext = next((ext for ext in _REPLACEMENT_ASSET_EXTS if lower.endswith(ext)), None)
+        if matched_rep_ext:
+            replacement_assets.append((path, matched_rep_ext))
+    return replacement_assets
+
+
+def build_replacement_asset_finding(replacement_assets: list[tuple[str, str]]) -> Finding | None:
+    """Build the canonical parity Finding for tracked replacement shader/asset files."""
+    if not replacement_assets:
+        return None
+    n_rep = len(replacement_assets)
+    rep_pts = 25 if n_rep > 150 else (20 if n_rep > 50 else (15 if n_rep > 10 else 5))
+    rep_exts = sorted({ext for _, ext in replacement_assets})
+    rep_sample = ", ".join(p for p, _ in replacement_assets[:2])
+    rep_more = f" (+{n_rep - 2} more)" if n_rep > 2 else ""
+    return Finding(
+        category="parity",
+        severity="FAIL" if rep_pts >= 15 else "WARN",
+        location=replacement_assets[0][0],
+        detail=(
+            f"Ships {n_rep} replacement shader/asset file(s) "
+            f"({', '.join(rep_exts)}: {rep_sample}{rep_more}); "
+            "substituting prebuilt replacement assets diverges from hardware-accurate translation."
+        ),
+        points=rep_pts,
+    )
+
 
 def _facts_recompute_digest() -> str:
     """Digest of all offline-recomputable rules (weights, tree rules, lineage, anchor snapshots)."""
@@ -425,6 +505,8 @@ def _facts_recompute_digest() -> str:
         _PRICE_RULES,
         Path(__file__).with_name("repo_facts.py").read_text("utf-8"),
         Path(__file__).with_name("lineage.py").read_text("utf-8"),
+        inspect.getsource(_is_overlap_excluded_path),
+        inspect.getsource(scan_replacement_assets),
     ]
     snap_dir = Path(__file__).with_name("anchor_snapshots")
     if snap_dir.is_dir():
@@ -1347,47 +1429,9 @@ def scan_tree_and_files(
     # Scaled by count so a handful of workarounds (-5) is distinguished from shipping hundreds
     # of replacement shaders/assets (-25), without double-counting LLM `shader_replacements`.
     if not report.is_mod:
-        _rep_dir_re = re.compile(
-            r"(?:^|/)(?:shader[-_]?replace|shaders/replace|asset[-_]?replace|texture[-_]?replace|"
-            r"replacement[-_]?assets?|replacements|override[-_]?assets?|custom[-_]?shaders?)/",
-            re.IGNORECASE,
-        )
-        _rep_exts = (
-            ".dxil", ".spv", ".cso", ".hlsl", ".glsl", ".wgsl", ".metal",
-            ".dds", ".ktx", ".ktx2", ".tga", ".bmp",
-            ".glb", ".gltf", ".fbx", ".obj", ".mesh",
-            ".wem", ".bnk", ".xnb", ".rpf",
-        )
-        _rep_ignore = ("/tests/", "/test/", "/fixtures/", "/testdata/", "/docs/")
-        replacement_assets: list[tuple[str, str]] = []
-        for path in tree_paths:
-            lower = path.lower()
-            if any(part in f"/{lower}" for part in _rep_ignore):
-                continue
-            if not _rep_dir_re.search(lower):
-                continue
-            matched_rep_ext = next((ext for ext in _rep_exts if lower.endswith(ext)), None)
-            if matched_rep_ext:
-                replacement_assets.append((path, matched_rep_ext))
-        if replacement_assets:
-            n_rep = len(replacement_assets)
-            rep_pts = 25 if n_rep > 150 else (20 if n_rep > 50 else (15 if n_rep > 10 else 5))
-            rep_exts = sorted({ext for _, ext in replacement_assets})
-            rep_sample = ", ".join(p for p, _ in replacement_assets[:2])
-            rep_more = f" (+{n_rep - 2} more)" if n_rep > 2 else ""
-            report.findings.append(
-                Finding(
-                    category="parity",
-                    severity="FAIL" if rep_pts >= 15 else "WARN",
-                    location=replacement_assets[0][0],
-                    detail=(
-                        f"Ships {n_rep} replacement shader/asset file(s) "
-                        f"({', '.join(rep_exts)}: {rep_sample}{rep_more}); "
-                        "substituting prebuilt replacement assets diverges from hardware-accurate translation."
-                    ),
-                    points=rep_pts,
-                )
-            )
+        rep_finding = build_replacement_asset_finding(scan_replacement_assets(tree_paths))
+        if rep_finding is not None:
+            report.findings.append(rep_finding)
 
     if screenshot_media:
         sample = ", ".join(screenshot_media[:2])
@@ -1895,19 +1939,6 @@ def line_overlap_ratio(target_text: str, ref_text: str) -> float:
     return _shared_line_ratio(clean_line_counts(target_text), clean_line_counts(ref_text))
 
 
-# Standard vendored third-party directories excluded from overlap/novelty denominators so
-# vendoring large headers/libraries (e.g. Vulkan-Headers, ImGui) cannot dilute a fork into
-# appearing overwhelmingly "novel".
-_VENDORED_DIR_RE = re.compile(
-    r"(?:^|/)(?:third[-_]?party|3rd[-_]?party|vendor|vendored|external|extern|deps|submodules|node_modules)/",
-    re.IGNORECASE,
-)
-
-
-def _is_vendored_path(path: str) -> bool:
-    return bool(_VENDORED_DIR_RE.search(path))
-
-
 def _is_source_file(path: str) -> bool:
     """True when `path` is an actual source code file (excludes LICENSE, README, PNGs, etc.)."""
     lower = path.lower()
@@ -1934,9 +1965,11 @@ def compute_blob_overlap(
     matches: list[tuple[str, str, int, int, float]] = []
 
     if target_source_blobs is not None:
-        src_blobs = [(p, s, max(1, sz)) for p, s, sz in target_source_blobs if _is_source_file(p)]
-        if not src_blobs:
+        all_src = [(p, s, max(1, sz)) for p, s, sz in target_source_blobs if _is_source_file(p)]
+        if not all_src:
             return []
+        non_excluded = [row for row in all_src if not _is_overlap_excluded_path(row[0])]
+        src_blobs = non_excluded or all_src
         total_files = len(src_blobs)
         total_bytes = sum(sz for _, _, sz in src_blobs)
         for label, (ref_slug, ref_shas, ref_norm_paths) in ref_trees.items():
@@ -3983,14 +4016,14 @@ class PublicRepoValidator:
             # The live repository is gone or blocked: compare with our saved fingerprints instead.
             snapshot = self._snapshot(spec)
             assert snapshot is not None  # `head` came from it
-            # Exclude vendored third-party libraries from anchor SHAs/paths to prevent false matches.
-            non_vendored = [(p, sha) for p, sha in snapshot.file_shas() if not _is_vendored_path(p)]
+            # Exclude vendored libraries and replacement-shader dumps from anchor SHAs/paths.
+            non_excluded = [(p, sha) for p, sha in snapshot.file_shas() if not _is_overlap_excluded_path(p)]
             anchor = _Anchor(
                 snapshot,
                 slug,
                 snapshot.commit,
-                {sha for _, sha in non_vendored},
-                self._path_map(p for p, _ in non_vendored),
+                {sha for _, sha in non_excluded},
+                self._path_map(p for p, _ in non_excluded),
             )
         else:
             repo = GitRepo(url)
@@ -4014,8 +4047,8 @@ class PublicRepoValidator:
         return found
 
     async def _read_anchor(self, repo: GitRepo, slug: str, commit: str) -> _Anchor:
-        # Exclude vendored third-party libraries from anchor SHAs/paths so shared deps never inflate overlap.
-        files = [f for f in await repo.files(commit) if not _is_vendored_path(f.path)]
+        # Exclude vendored libraries and replacement-shader dumps from anchor SHAs/paths.
+        files = [f for f in await repo.files(commit) if not _is_overlap_excluded_path(f.path)]
         return _Anchor(repo, slug, commit, {f.sha for f in files}, self._path_map(f.path for f in files))
 
     async def _older_anchors(self, spec: str, current: _Anchor) -> list[_Anchor]:
@@ -4091,10 +4124,10 @@ class PublicRepoValidator:
         all_src = [(p, s, max(1, sz)) for p, s, sz in source_blobs if _is_source_file(p)]
         if not all_src:
             return [], None
-        # Exclude vendored third-party libraries from the overlap/novelty denominator unless
-        # the entire repo lives under a vendored folder.
-        non_vendored = [row for row in all_src if not _is_vendored_path(row[0])]
-        src_blobs = non_vendored or all_src
+        # Exclude vendored libraries and replacement-shader dumps from the overlap/novelty
+        # denominator unless every source file in the repo falls in an excluded folder.
+        non_excluded = [row for row in all_src if not _is_overlap_excluded_path(row[0])]
+        src_blobs = non_excluded or all_src
 
         total_files = len(src_blobs)
         total_bytes = sum(sz for _, _, sz in src_blobs)
@@ -4303,7 +4336,12 @@ class PublicRepoValidator:
         union_shared_bytes = sum(sz * best_file_shared.get(p, 0.0) for p, _, sz in src_blobs)
         novel_pct = max(0.0, min(100.0, 100.0 * (1.0 - (union_shared_bytes / total_bytes)))) if total_bytes else None
         if family_out is not None:
-            family_out[:] = _lineage.build_exclusive_family_breakdown(src_blobs, best_file_shared, per_file_family)
+            family_out[:] = _lineage.build_exclusive_family_breakdown(
+                src_blobs,
+                best_file_shared,
+                per_file_family,
+                target_node_id=target_nid,
+            )
         return matches, novel_pct
 
     def check_cooldown(self, channel_id: str) -> float:

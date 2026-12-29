@@ -420,6 +420,23 @@ class TestLineageAndComposition(unittest.TestCase):
         self.assertAlmostEqual(rels[0]["similarity_pct"], 35.0, places=1)
         self.assertIn("Cousin", rels[0]["relationship"])
 
+    def test_backbone_self_target_node_id_prefers_own_pedigree_over_sibling(self) -> None:
+        """Backbone self breakdown credits ancestor Larp on own pedigree, not sibling Vodka."""
+        src_blobs = [("crates/gpu/src/core.rs", "s1", 1000)]
+        best_shared = {"crates/gpu/src/core.rs": 0.90}
+        per_file_node = {"crates/gpu/src/core.rs": {"larp": 0.88, "vodka": 0.90}}
+        slices = build_exclusive_family_breakdown(
+            src_blobs,
+            best_shared,
+            per_file_node,
+            target_node_id="kelvaroq_vodka",
+        )
+        by_id = {s["id"]: s for s in slices}
+        self.assertIn("larp", by_id)
+        self.assertNotIn("vodka", by_id)
+        self.assertAlmostEqual(by_id["larp"]["pct"], 90.0, places=1)
+        self.assertAlmostEqual(by_id["original"]["pct"], 10.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

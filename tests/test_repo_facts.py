@@ -523,3 +523,121 @@ def test_recompute_all_from_facts_async_and_dedup_larp(tmp_path: Path) -> None:
         ("github.com/example/async-fork",),
     ).fetchone()
     assert row is not None and row[0] == 0.0
+
+
+def test_replacement_shader_dumps_excluded_from_lineage_overlap(tmp_path: Path) -> None:
+    from bot.lineage import analyze_repo_lineage
+
+    facts_dir = tmp_path / "repo_facts"
+    rs_host = "\n".join(f"pub fn vodka_host_fn_{i}(v: u64) -> u64 {{ v + {i} }}" for i in range(25))
+    rs_rt = "\n".join(f"pub fn vodka_rt_fn_{i}(v: u64) -> u64 {{ v * {i + 1} }}" for i in range(25))
+    kelv_other = "\n".join(f"pub fn kelvaroq_only_{i}() -> u32 {{ {i} }}" for i in range(30))
+
+    # Huge generated HLSL dump (~3x larger than the Rust files combined).
+    big_hlsl_target = "\n".join(f"float4 trace_step_{i}(float4 p) {{ return p + {i}.0; }}" for i in range(200))
+    big_hlsl_kelv = "\n".join(
+        [f"float4 trace_step_{i}(float4 p) {{ return p + {i}.0; }}" for i in range(192)]
+        + [f"float4 kelv_delta_{i}(float4 p) {{ return p - {i}.0; }}" for i in range(8)]
+    )
+    big_hlsl_vodka_old = "\n".join(
+        [f"float4 trace_step_{i}(float4 p) {{ return p + {i}.0; }}" for i in range(100)]
+        + [f"float4 old_vodka_delta_{i}(float4 p) {{ return p * {i}.0; }}" for i in range(100)]
+    )
+
+    rep_paths = ["shaders/replace/big.compute.hlsl", *[f"shaders/replace/s{i}.compute.hlsl" for i in range(11)]]
+    rep_small = "float4 small_rep() { return float4(0, 0, 0, 1); }\n"
+
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/skuza-oss/vodka",
+        head_sha="v1",
+        tree_paths=["crates/larp-gpu/src/host.rs", "crates/larp-gpu/src/rt.rs", "shaders/replace/big.compute.hlsl"],
+        source_blobs=[
+            ("crates/larp-gpu/src/host.rs", "sha_v_host", len(rs_host)),
+            ("crates/larp-gpu/src/rt.rs", "sha_v_rt", len(rs_rt)),
+            ("shaders/replace/big.compute.hlsl", "sha_v_hlsl", len(big_hlsl_vodka_old)),
+        ],
+        repo_files=_DummyRepoFiles({
+            "crates/larp-gpu/src/host.rs": rs_host,
+            "crates/larp-gpu/src/rt.rs": rs_rt,
+            "shaders/replace/big.compute.hlsl": big_hlsl_vodka_old,
+        }),
+    )
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/fablinoo/kelvaroq",
+        head_sha="k1",
+        tree_paths=["engine/crates/kelvaroq-gpu/src/pipeline/other.rs", "engine/shaders/replace/big.compute.hlsl"],
+        source_blobs=[
+            ("engine/crates/kelvaroq-gpu/src/pipeline/other.rs", "sha_k_other", len(kelv_other)),
+            ("engine/shaders/replace/big.compute.hlsl", "sha_k_hlsl", len(big_hlsl_kelv)),
+        ],
+        repo_files=_DummyRepoFiles({
+            "engine/crates/kelvaroq-gpu/src/pipeline/other.rs": kelv_other,
+            "engine/shaders/replace/big.compute.hlsl": big_hlsl_kelv,
+        }),
+    )
+    target_blobs = [
+        ("crates/merlin-gpu/src/host.rs", "sha_v_host", len(rs_host)),
+        ("crates/merlin-gpu/src/rt.rs", "sha_v_rt", len(rs_rt)),
+        ("shaders/replace/big.compute.hlsl", "sha_t_hlsl", len(big_hlsl_target)),
+        *[(f"shaders/replace/s{i}.compute.hlsl", f"sha_s{i}", len(rep_small)) for i in range(11)],
+    ]
+    target_texts = {
+        "crates/merlin-gpu/src/host.rs": rs_host,
+        "crates/merlin-gpu/src/rt.rs": rs_rt,
+        "shaders/replace/big.compute.hlsl": big_hlsl_target,
+        **{f"shaders/replace/s{i}.compute.hlsl": rep_small for i in range(11)},
+    }
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/example/merlin-fork",
+        head_sha="m1",
+        tree_paths=["crates/merlin-gpu/src/host.rs", "crates/merlin-gpu/src/rt.rs", *rep_paths],
+        source_blobs=target_blobs,
+        repo_files=_DummyRepoFiles(target_texts),
+    )
+
+    vodka = repo_facts.load_facts(facts_dir, "github.com/skuza-oss/vodka")
+    kelv = repo_facts.load_facts(facts_dir, "github.com/fablinoo/kelvaroq")
+    tgt = repo_facts.load_facts(facts_dir, "github.com/example/merlin-fork")
+    assert vodka is not None and kelv is not None and tgt is not None
+
+    # 1. Replacement-asset parity rule still detects all 12 `.hlsl` replacement files.
+    report = ValidationReport(
+        repo="example/merlin-fork",
+        url="https://github.com/example/merlin-fork",
+        default_branch="main",
+        files_scanned=14,
+        tree_entries=14,
+        license_spdx="MIT",
+        findings=[],
+    )
+    assert repo_facts.recompute_tree_rules_from_facts(report, tgt) is True
+    rep_findings = [f for f in report.findings if "replacement shader/asset file(s)" in f.detail]
+    assert len(rep_findings) == 1
+    assert ".hlsl" in rep_findings[0].detail
+    assert "Ships 12 replacement shader/asset file(s)" in rep_findings[0].detail
+    assert rep_findings[0].severity == "FAIL"
+    assert rep_findings[0].points == 15
+
+    # 2. Overlap ignores `shaders/replace/*.hlsl`, placing target under Vodka rather than Kelvaroq.
+    matches, novel_pct, breakdown = repo_facts.compute_overlap_from_facts(
+        tgt,
+        [("Vodka", "skuza-oss/vodka", vodka), ("kelvaroq", "fablinoo/kelvaroq", kelv)],
+        target_slug="example/merlin-fork",
+    )
+    assert [m[0] for m in matches] == ["Vodka"]
+    assert novel_pct == 0.0
+    lin = analyze_repo_lineage({
+        "repo_key": "github.com/example/merlin-fork",
+        "display_repo": "example/merlin-fork",
+        "novel_pct": novel_pct,
+        "overlap_matches": [
+            {"anchor": m[0], "repo": m[1], "shared_files": m[2], "total_files": m[3], "shared_pct": m[4]}
+            for m in matches
+        ],
+        "family_breakdown": breakdown,
+    })
+    assert lin["parent_node"] == "vodka"
+    assert [n["label"] for n in lin["path"]] == ["VIctory", "Larp", "Vodka"]
