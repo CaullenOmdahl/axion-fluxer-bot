@@ -2889,6 +2889,71 @@ class PublicRepoValidator:
             logger.info("Offline fidelity reprice updated %d cached build(s) (0 LLM calls)", updated)
         return updated
 
+    async def repair_failed_deep_summaries(self, deepseek: Any, *, concurrency: int = 3) -> int:
+        """Fast zero-clone startup repair for cached reports whose Deep AI Summary failed.
+
+        Regenerates ONLY `deep_summary` for cached reports whose stored summary is empty or starts
+        with `_AUDIT_FAILED_PREFIX`, without re-cloning repos or re-running `default_settings`.
+        """
+        if (
+            deepseek is None
+            or not getattr(deepseek, "enabled", False)
+            or self._cache_store is None
+            or not hasattr(self._cache_store, "iter_validation_cache_entries")
+            or not hasattr(self._cache_store, "update_validation_cache_payload")
+        ):
+            return 0
+
+        targets: list[tuple[str, dict[str, Any], ValidationReport]] = []
+        for cache_key, _host, _repo, _branch, _head_sha, payload, _stored_at in self._cache_store.iter_validation_cache_entries():
+            try:
+                data = json.loads(payload)
+                rep_dict = data.get("report") if isinstance(data, dict) else None
+                if not isinstance(rep_dict, dict) or rep_dict.get("error"):
+                    continue
+                ds = str(rep_dict.get("deep_summary") or "").strip()
+                if ds and not ds.startswith(_AUDIT_FAILED_PREFIX):
+                    continue
+                report = _validation_report_from_dict(rep_dict)
+                if not report.deep:
+                    continue
+                targets.append((cache_key, data, report))
+            except Exception:
+                continue
+
+        if not targets:
+            return 0
+
+        logger.info("Repairing %d cached Deep AI summary/summaries (zero-clone pass)", len(targets))
+        sem = asyncio.Semaphore(max(1, concurrency))
+        repaired = 0
+
+        async def _fix_one(cache_key: str, data: dict[str, Any], report: ValidationReport) -> bool:
+            async with sem:
+                blob_paths = [
+                    str(row[0])
+                    for row in (data.get("source_blobs") or [])
+                    if isinstance(row, list) and row and row[0]
+                ]
+                summary = await _run_deep_audit(report, {}, deepseek, tree_paths=blob_paths or None)
+                if not summary or summary.startswith(_AUDIT_FAILED_PREFIX):
+                    return False
+                report.deep_summary = summary
+                data["report"] = _validation_report_to_dict(report)
+                return bool(
+                    self._cache_store.update_validation_cache_payload(
+                        cache_key, json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                    )
+                )
+
+        results = await asyncio.gather(*(_fix_one(ck, d, r) for ck, d, r in targets), return_exceptions=True)
+        for res in results:
+            if res is True:
+                repaired += 1
+        if repaired:
+            logger.info("Repaired %d/%d cached Deep AI summary/summaries", repaired, len(targets))
+        return repaired
+
     def _resolve_backfill_git_candidates(
         self,
         entry: Any,
@@ -4504,13 +4569,17 @@ async def _run_deep_audit(
             "Never invent findings not present in the provided snippets."
         )
         for budget in (6144, 12288):
-            out = await deepseek._chat(system_msg, prompt, max_tokens=budget)
+            out = await deepseek._chat(system_msg, prompt, max_tokens=budget, timeout=90.0)
             if out and out.strip():
                 return out.strip()
         logger.warning("Deep audit returned empty content for %s", report.repo)
+        if previous_summary and not previous_summary.startswith(_AUDIT_FAILED_PREFIX):
+            return previous_summary
         return "Deep AI audit returned an empty response; deterministic scores above still apply."
     except Exception as exc:
-        logger.warning("Deep audit failed for %s: %s", report.repo, exc)
+        logger.warning("Deep audit failed for %s: %r", report.repo, exc)
+        if previous_summary and not previous_summary.startswith(_AUDIT_FAILED_PREFIX):
+            return previous_summary
         return "Deep AI audit unavailable right now; deterministic scores above still apply."
 
 

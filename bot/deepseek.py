@@ -196,6 +196,7 @@ class DeepSeekClient:
         *,
         json_mode: bool = False,
         max_tokens: int = 350,
+        timeout: float | None = None,
     ) -> str:
         payload: dict[str, Any] = {
             "model": self._model,
@@ -213,14 +214,29 @@ class DeepSeekClient:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        resp = await self._http.post(
-            f"{self._base_url}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {self._api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        )
+        req_timeout = timeout if timeout is not None else (90.0 if max_tokens > 1000 else 30.0)
+        resp: httpx.Response | None = None
+        for attempt in range(3):
+            try:
+                resp = await self._http.post(
+                    f"{self._base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                    timeout=req_timeout,
+                )
+                if resp.status_code != 429 and resp.status_code < 500:
+                    break
+                problem = f"HTTP {resp.status_code}"
+            except httpx.TransportError as exc:
+                problem = repr(exc)
+                if attempt == 2:
+                    raise
+            logger.warning("DeepSeek _chat failed (try %d/3): %s", attempt + 1, problem)
+            await asyncio.sleep(2 * (attempt + 1))
+        assert resp is not None
         resp.raise_for_status()
         data = resp.json()
         choice = data["choices"][0]
