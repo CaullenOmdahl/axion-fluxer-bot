@@ -1484,6 +1484,7 @@ class AxionBot:
                 "vodka",
                 "pengvin",
                 "wingvin",
+                "coroq",
                 "tequila",
                 "kelvaroq",
                 "larpcity",

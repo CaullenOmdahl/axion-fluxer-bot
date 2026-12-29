@@ -1303,6 +1303,53 @@ def scan_tree_and_files(
             )
         )
 
+    # Deterministic fidelity deduction for repositories that ship prebuilt replacement
+    # shaders or game assets (e.g. `shader-replace/*.dxil`, `asset-replace/*`, `texture-replace/*`).
+    # Scaled by count so a handful of workarounds (-5) is distinguished from shipping hundreds
+    # of replacement shaders/assets (-25), without double-counting LLM `shader_replacements`.
+    if not report.is_mod:
+        _rep_dir_re = re.compile(
+            r"(?:^|/)(?:shader[-_]?replace|shaders/replace|asset[-_]?replace|texture[-_]?replace|"
+            r"replacement[-_]?assets?|replacements|override[-_]?assets?|custom[-_]?shaders?)/",
+            re.IGNORECASE,
+        )
+        _rep_exts = (
+            ".dxil", ".spv", ".cso", ".hlsl", ".glsl", ".wgsl", ".metal",
+            ".dds", ".ktx", ".ktx2", ".tga", ".bmp",
+            ".glb", ".gltf", ".fbx", ".obj", ".mesh",
+            ".wem", ".bnk", ".xnb", ".rpf",
+        )
+        _rep_ignore = ("/tests/", "/test/", "/fixtures/", "/testdata/", "/docs/")
+        replacement_assets: list[tuple[str, str]] = []
+        for path in tree_paths:
+            lower = path.lower()
+            if any(part in f"/{lower}" for part in _rep_ignore):
+                continue
+            if not _rep_dir_re.search(lower):
+                continue
+            matched_rep_ext = next((ext for ext in _rep_exts if lower.endswith(ext)), None)
+            if matched_rep_ext:
+                replacement_assets.append((path, matched_rep_ext))
+        if replacement_assets:
+            n_rep = len(replacement_assets)
+            rep_pts = 25 if n_rep > 150 else (20 if n_rep > 50 else (15 if n_rep > 10 else 5))
+            rep_exts = sorted({ext for _, ext in replacement_assets})
+            rep_sample = ", ".join(p for p, _ in replacement_assets[:2])
+            rep_more = f" (+{n_rep - 2} more)" if n_rep > 2 else ""
+            report.findings.append(
+                Finding(
+                    category="parity",
+                    severity="FAIL" if rep_pts >= 15 else "WARN",
+                    location=replacement_assets[0][0],
+                    detail=(
+                        f"Ships {n_rep} replacement shader/asset file(s) "
+                        f"({', '.join(rep_exts)}: {rep_sample}{rep_more}); "
+                        "substituting prebuilt replacement assets diverges from hardware-accurate translation."
+                    ),
+                    points=rep_pts,
+                )
+            )
+
     if screenshot_media:
         sample = ", ".join(screenshot_media[:2])
         more = f" (+{len(screenshot_media) - 2} more)" if len(screenshot_media) > 2 else ""
@@ -1927,8 +1974,16 @@ async def apply_default_settings(
         if not (f.category == "parity" and "render_scale" in kinds and _SAMPLED_SCALE_RE.search(f.detail))
         and not (f.category == "framegen" and "frame_generation" in kinds)
     ]
+    has_det_replacement_assets = any(
+        f.category == "parity" and "replacement shader/asset file(s)" in f.detail
+        for f in report.findings
+    )
     for setting in report.default_settings or []:
         if setting.points:
+            # INVARIANT: when deterministic tree scan already priced tracked replacement
+            # shaders/assets by count, do not double-charge the LLM `shader_replacements` flag.
+            if setting.kind == "shader_replacements" and has_det_replacement_assets:
+                continue
             report.findings.append(Finding(
                 category="framegen" if setting.kind == "frame_generation" else "parity",
                 severity="FAIL" if setting.points >= 15 else "WARN",
