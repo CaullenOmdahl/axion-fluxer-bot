@@ -1346,7 +1346,7 @@ class AxionBot:
                                 branch=str(data["branch"]),
                                 head_sha=head_sha,
                                 payload=str(data["payload"]),
-                                max_entries=256,
+                                max_entries=1024,
                             )
                         continue
                     if needs_dmca_upgrade:
@@ -1359,15 +1359,25 @@ class AxionBot:
                         branch=str(data["branch"]),
                         head_sha=head_sha,
                         payload=str(data["payload"]),
-                        max_entries=256,
+                        max_entries=1024,
+                    )
+                    from .repo_validator import _validation_report_from_dict
+                    seeded_status = str(ledger.get("status") or "").strip()
+                    rep_payload = json.loads(str(data["payload"])).get("report")
+                    rep_obj = _validation_report_from_dict(rep_payload) if isinstance(rep_payload, dict) else None
+                    seeded_verdict = "FAIL" if seeded_status == "dmca_removed" else str(ledger["verdict"])
+                    seeded_fid = (
+                        None
+                        if (rep_obj is not None and (rep_obj.is_mod or rep_obj.fidelity_unverified))
+                        else ledger.get("fidelity")
                     )
                     self.memory.record_ledger_validation(
                         repo_key=repo_key,
                         display_repo=str(ledger["display_repo"]),
                         host=str(ledger["host"]),
                         url=str(ledger["url"]),
-                        verdict=str(ledger["verdict"]),
-                        fidelity=ledger.get("fidelity"),
+                        verdict=seeded_verdict,
+                        fidelity=seeded_fid,
                         dmca_risk=ledger.get("dmca_risk"),
                         novel_pct=ledger.get("novel_pct"),
                         license_spdx=str(ledger.get("license_spdx") or ""),
@@ -1375,7 +1385,7 @@ class AxionBot:
                         head_sha=str(ledger.get("head_sha") or head_sha),
                         validated_at=ledger.get("validated_at"),
                     )
-                    status = str(ledger.get("status") or "").strip()
+                    status = seeded_status
                     notes = str(ledger.get("notes") or "").strip()
                     if status and status != "active":
                         self.memory.set_ledger_status(

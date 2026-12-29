@@ -28,8 +28,15 @@ from . import lineage as _lineage
 
 logger = logging.getLogger("axion.repo_facts")
 
-FACTS_SCHEMA_VERSION = 1
+FACTS_SCHEMA_VERSION = 2
 _MAX_FINGERPRINT_CHARS = 8_388_608  # Match anchor_snapshot.py & repo_validator.py 8 MiB ceiling.
+
+# Generic basenames excluded from moved-file basename fallback (matches repo_validator.py).
+_GENERIC_BASENAMES: frozenset[str] = frozenset({
+    "mod.rs", "lib.rs", "main.rs", "build.rs", "config.rs", "settings.rs",
+    "types.rs", "utils.rs", "util.rs", "error.rs", "errors.rs", "tests.rs",
+    "index.ts", "index.js", "app.rs", "state.rs", "init.py", "__init__.py",
+})
 
 _REP_DIR_RE = re.compile(
     r"(?:^|/)(?:shader[-_]?replace(?:ments?)?|asset[-_]?replace(?:ments?)?|texture[-_]?replace(?:ments?)|"
@@ -251,13 +258,17 @@ def compute_overlap_from_facts(
     `anchors` is a list of `(label, slug, source)` where `source` is either an `AnchorSnapshot`
     or another `RepoFacts` (both expose `.shas`, `.line_counts(path)`, and source paths).
     """
-    from .repo_validator import _normalize_path, _shared_line_ratio
+    from .repo_validator import _is_source_file, _is_vendored_path, _normalize_path, _shared_line_ratio
 
-    src_blobs: list[tuple[str, str, int]] = [
-        (p, str(v[0]), int(v[1]))
+    all_src: list[tuple[str, str, int]] = [
+        (p, str(v[0]), max(1, int(v[1])))
         for p, v in facts.source_files.items()
-        if isinstance(v, list) and len(v) >= 2 and int(v[1]) > 0
+        if isinstance(v, list) and len(v) >= 2 and _is_source_file(p)
     ]
+    if not all_src:
+        return [], None, []
+    non_vendored = [row for row in all_src if not _is_vendored_path(row[0])]
+    src_blobs = non_vendored or all_src
     total_bytes = sum(sz for _, _, sz in src_blobs)
     total_files = len(src_blobs)
     if total_bytes <= 0 or total_files <= 0:
@@ -276,16 +287,27 @@ def compute_overlap_from_facts(
             continue
         fam_id = anc_nid or _lineage.anchor_to_family(label, ref_slug)
 
-        ref_shas = src.shas
-        ref_paths = src.source_paths if isinstance(src, RepoFacts) else src.paths
+        if isinstance(src, RepoFacts):
+            ref_pairs = [
+                (p, str(v[0]))
+                for p, v in src.source_files.items()
+                if isinstance(v, list) and v and v[0] and not _is_vendored_path(p)
+            ]
+        else:
+            ref_pairs = [(p, sha) for p, sha in src.file_shas() if not _is_vendored_path(p)]
+        ref_shas = {sha for _, sha in ref_pairs}
         ref_norm_map: dict[str, str] = {}
-        base_buckets: dict[str, list[str]] = {}
-        for rp in ref_paths:
-            np = _normalize_path(rp)
-            if np not in ref_norm_map:
-                ref_norm_map[np] = rp
-            base_buckets.setdefault(rp.rsplit("/", 1)[-1].lower(), []).append(rp)
-        uniq_base = {k: v[0] for k, v in base_buckets.items() if len(v) == 1}
+        for rp, _ in ref_pairs:
+            ref_norm_map.setdefault(_normalize_path(rp), rp)
+        base_counts: Counter[str] = Counter()
+        base_first: dict[str, str] = {}
+        for orig in ref_norm_map.values():
+            base = orig.rsplit("/", 1)[-1].lower()
+            if base in _GENERIC_BASENAMES or not _is_source_file(base):
+                continue
+            base_counts[base] += 1
+            base_first.setdefault(base, orig)
+        uniq_base = {b: p for b, p in base_first.items() if base_counts[b] == 1}
 
         exact_bytes = 0
         exact_files = 0

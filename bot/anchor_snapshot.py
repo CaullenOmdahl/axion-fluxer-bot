@@ -24,6 +24,9 @@ SNAPSHOT_DIR = Path(__file__).with_name("anchor_snapshots")
 # Marks a reference tree whose text comes from a snapshot instead of a host.
 SNAPSHOT_HOST = "snapshot"
 _VERSION = 1
+_SLUG_FALLBACKS: dict[str, str] = {
+    "larp-more-better/larp-more-better": "larpcity/larp",
+}
 
 
 def line_key(line: str) -> str:
@@ -66,7 +69,12 @@ def load(slug: str) -> AnchorSnapshot | None:
     """Return the snapshot for `owner/repo`, or None when there is none or it is unreadable."""
     path = _file_for(slug)
     if not path.is_file():
-        return None
+        alt = _SLUG_FALLBACKS.get(slug.strip().lower())
+        if not alt:
+            return None
+        path = _file_for(alt)
+        if not path.is_file():
+            return None
     try:
         with gzip.open(path, "rt", encoding="utf-8") as handle:
             return AnchorSnapshot(json.load(handle))

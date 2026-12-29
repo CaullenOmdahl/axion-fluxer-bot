@@ -257,3 +257,77 @@ def test_recompute_all_from_facts_updates_cache_and_ledger(tmp_path: Path) -> No
 
     # Second call without force should be an instant 0-update no-op
     assert validator.recompute_all_from_facts(extra_anchors=[("CustomAnchor", "example/custom-anchor")]) == 0
+
+    # Adding a brand-new anchor RepoFacts must invalidate rules_sig (via anchor_sig) and trigger recompute
+    extra_shared = "\n".join(f"pub fn common_rt_line_{i}() -> usize {{ {i} }}" for i in range(25))
+    repo_facts.save_facts(
+        validator._facts_dir,
+        repo_key="github.com/example/second-anchor",
+        head_sha="v2",
+        tree_paths=["src/rt.rs"],
+        source_blobs=[("src/rt.rs", "sha_rt", len(extra_shared))],
+        repo_files=_DummyRepoFiles({"src/rt.rs": extra_shared}),
+    )
+    updated2 = validator.recompute_all_from_facts(
+        extra_anchors=[("CustomAnchor", "example/custom-anchor"), ("SecondAnchor", "example/second-anchor")],
+    )
+    assert updated2 == 1
+    new_data2 = json.loads(store.iter_validation_cache_entries()[0][5])
+    new_report2 = _validation_report_from_dict(new_data2["report"])
+    assert any(m[0] == "SecondAnchor" for m in new_report2.overlap_matches)
+
+
+def test_compute_overlap_excludes_vendored_and_generic_basenames(tmp_path: Path) -> None:
+    facts_dir = tmp_path / "repo_facts"
+    vendored = "\n".join(f"fn vendor_dep_{i}() -> u32 {{ {i} }}" for i in range(30))
+    generic = "\n".join(f"fn main_line_{i}() -> u32 {{ {i} }}" for i in range(30))
+    unique_t = "\n".join(f"fn original_impl_{i}() -> u32 {{ {i} }}" for i in range(20))
+
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/example/anc-filter",
+        head_sha="a1",
+        tree_paths=["third_party/dep.rs", "sub_a/main.rs"],
+        source_blobs=[
+            ("third_party/dep.rs", "sha_vend", len(vendored)),
+            ("sub_a/main.rs", "sha_main_a", len(generic)),
+        ],
+        repo_files=_DummyRepoFiles({"third_party/dep.rs": vendored, "sub_a/main.rs": generic}),
+    )
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/example/tgt-filter",
+        head_sha="t1",
+        tree_paths=["third_party/dep.rs", "sub_b/main.rs", "src/app_core.rs"],
+        source_blobs=[
+            ("third_party/dep.rs", "sha_vend", len(vendored)),
+            ("sub_b/main.rs", "sha_main_b", len(generic)),
+            ("src/app_core.rs", "sha_uniq", len(unique_t)),
+        ],
+        repo_files=_DummyRepoFiles({
+            "third_party/dep.rs": vendored,
+            "sub_b/main.rs": generic,
+            "src/app_core.rs": unique_t,
+        }),
+    )
+    anc = repo_facts.load_facts(facts_dir, "github.com/example/anc-filter")
+    tgt = repo_facts.load_facts(facts_dir, "github.com/example/tgt-filter")
+    assert anc is not None and tgt is not None
+
+    matches, novel_pct, _breakdown = repo_facts.compute_overlap_from_facts(
+        tgt,
+        [("AncFilter", "example/anc-filter", anc)],
+        target_slug="example/tgt-filter",
+    )
+    # Vendored exact SHA and moved generic basename (`main.rs`) must NOT produce overlap.
+    assert matches == []
+    assert novel_pct == 100.0
+
+
+def test_anchor_snapshot_larp_slug_fallback() -> None:
+    from bot import anchor_snapshot
+
+    if (anchor_snapshot.SNAPSHOT_DIR / "larpcity__larp.json.gz").is_file():
+        snap = anchor_snapshot.load("larp-more-better/larp-more-better")
+        assert snap is not None
+        assert snap.slug.lower() == "larpcity/larp"

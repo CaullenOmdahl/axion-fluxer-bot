@@ -781,6 +781,85 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("github.com/neworg/widget", keys)
         self.assertNotIn("github.com/oldowner/widget", keys)
 
+    async def test_github_same_owner_rename_and_redirect_handling(self) -> None:
+        self.store.record_ledger_validation(
+            repo_key="github.com/sameowner/oldname",
+            display_repo="SameOwner/OldName",
+            host="github.com",
+            url="https://github.com/SameOwner/OldName",
+            verdict="PASS",
+            fidelity=100,
+            dmca_risk=0,
+            novel_pct=95.0,
+            license_spdx="MIT",
+            branch="main",
+            head_sha="1111111111111111",
+        )
+        self.store.record_ledger_validation(
+            repo_key="github.com/sameowner/newname",
+            display_repo="SameOwner/NewName",
+            host="github.com",
+            url="https://github.com/SameOwner/NewName",
+            verdict="PASS",
+            fidelity=100,
+            dmca_risk=0,
+            novel_pct=95.0,
+            license_spdx="MIT",
+            branch="main",
+            head_sha="2222222222222222",
+        )
+
+        seen_calls: list[tuple[str, dict | None, bool]] = []
+
+        class _FakeResp:
+            status_code = 200
+
+            def json(self) -> dict:
+                return {"full_name": "SameOwner/NewName"}
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs) -> None:
+                self.follow_redirects = bool(kwargs.get("follow_redirects", False))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args) -> None:
+                return None
+
+            async def get(self, url: str, headers: dict | None = None, **kwargs):
+                seen_calls.append((url, headers, bool(kwargs.get("follow_redirects", self.follow_redirects))))
+                return _FakeResp()
+
+        validator = PublicRepoValidator(cache_store=self.store)
+        with mock.patch("bot.repo_validator.httpx.AsyncClient", _FakeClient):
+            await validator._detect_github_relocations(
+                host="github.com",
+                repo="SameOwner/NewName",
+                url="https://github.com/SameOwner/NewName",
+            )
+        self.assertEqual(seen_calls, [("https://api.github.com/repos/sameowner/oldname", None, True)])
+        old_entry = self.store.get_ledger_entry("github.com/sameowner/oldname")
+        self.assertIsNotNone(old_entry)
+        self.assertEqual(old_entry.status, "relocated")
+
+    def test_validation_cache_eviction_keeps_latest_per_repo(self) -> None:
+        def put(key: str, host: str, repo: str, ts: int) -> None:
+            with mock.patch("bot.memory.time.time", return_value=ts):
+                self.store.put_validation_cache(
+                    cache_key=key, scope_key=f"{host}/{repo}", host=host, repo=repo,
+                    branch="main", head_sha=key, payload=key, max_entries=3,
+                )
+
+        # Stable older repo should survive newer multi-commit churn on an active repo.
+        put("stable-v1", "github.com", "owner/stable", 10)
+        put("active-v1", "github.com", "owner/active", 20)
+        put("active-v2", "github.com", "owner/active", 30)
+        put("active-v3", "github.com", "owner/active", 40)
+        put("other-v1", "github.com", "owner/other", 50)
+        keys = [r[0] for r in self.store._conn.execute("SELECT cache_key FROM validation_cache ORDER BY 1")]
+        self.assertEqual(keys, ["active-v3", "other-v1", "stable-v1"])
+
     async def test_bare_radicle_rid_falls_back_to_community_seeds(self) -> None:
         rid = "rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho"
         self.hosts.commit("oak.radicle.garden/z3LpR11DDTA6XyYrPfBAXGt4DGCho", {"src/main.rs": "fn main() {}\n"})

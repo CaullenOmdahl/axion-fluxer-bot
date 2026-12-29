@@ -394,7 +394,7 @@ REFERENCE_REPOS: tuple[tuple[str, str], ...] = (
 
 # Finished results are kept in the volume-backed SQLite store. A commit never changes, so nothing
 # expires with time: a result is replaced only when one of its inputs changes (see `_SavedRun`).
-_RESULT_CACHE_MAX_ENTRIES = 256
+_RESULT_CACHE_MAX_ENTRIES = 1024
 
 
 def _digest(*parts: str) -> str:
@@ -2725,7 +2725,9 @@ class PublicRepoValidator:
             old_owner, old_name = old_slug.split("/", 1)
             if not old_owner or not old_name or "/" in old_name:
                 continue
-            if old_name.lower() == new_name.lower() and old_owner.lower() != new_owner.lower():
+            same_name_diff_owner = old_name.lower() == new_name.lower() and old_owner.lower() != new_owner.lower()
+            same_owner_diff_name = old_owner.lower() == new_owner.lower() and old_name.lower() != new_name.lower()
+            if same_name_diff_owner or same_owner_diff_name:
                 candidates.append((entry, old_slug))
 
         if not candidates:
@@ -3019,7 +3021,27 @@ class PublicRepoValidator:
 
         from .repo_ledger import canonical_key_from_parts
 
-        # Assemble offline anchor sources once (AnchorSnapshots + persisted RepoFacts for custom anchors).
+        def _parse_anchor_spec(spec: str) -> tuple[str, str]:
+            norm_slug = spec.strip().rstrip("/")
+            if norm_slug.lower().startswith(("http://", "https://")):
+                parsed = urlsplit(norm_slug)
+                anc_host = (parsed.hostname or "github.com").lower()
+                anc_slug = parsed.path.strip("/")
+                if anc_slug.lower().endswith(".git"):
+                    anc_slug = anc_slug[:-4]
+                return anc_host, anc_slug
+            return "github.com", norm_slug
+
+        def _resolve_anchor_src(anc_host: str, anc_slug: str) -> Any:
+            src: Any = None
+            if self._facts_dir is not None:
+                anc_rk, _, _, _ = canonical_key_from_parts(anc_host, anc_slug, "")
+                src = repo_facts.load_facts(self._facts_dir, anc_rk)
+            if src is None:
+                src = self._snapshot(anc_slug)
+            return src
+
+        # Assemble offline anchor sources once (persisted RepoFacts first, then AnchorSnapshots).
         anchor_specs: list[tuple[str, str]] = list(REFERENCE_REPOS)
         if hasattr(self._cache_store, "list_anchors"):
             try:
@@ -3028,32 +3050,31 @@ class PublicRepoValidator:
                 logger.debug("recompute_all_from_facts could not list custom anchors: %s", exc)
         if extra_anchors:
             anchor_specs.extend(extra_anchors)
+        anchor_specs.extend([
+            ("Larp", "larpcity/larp"),
+            ("ReVIctory", "ReTerryDavis/ReVIctory"),
+            ("Kelvaroq (Archive Rust)", "stellarr-studio/kelvaroq"),
+        ])
 
         seen_anchor_slugs: set[str] = set()
         offline_anchors: list[tuple[str, str, Any]] = []
         for label, spec in anchor_specs:
-            norm_slug = spec.strip().rstrip("/")
-            if norm_slug.lower().startswith(("http://", "https://")):
-                parsed = urlsplit(norm_slug)
-                anc_host = (parsed.hostname or "github.com").lower()
-                anc_slug = parsed.path.strip("/")
-                if anc_slug.lower().endswith(".git"):
-                    anc_slug = anc_slug[:-4]
-            else:
-                anc_host = "github.com"
-                anc_slug = norm_slug
+            anc_host, anc_slug = _parse_anchor_spec(spec)
             slug_low = anc_slug.lower()
             if not slug_low or slug_low in seen_anchor_slugs:
                 continue
             seen_anchor_slugs.add(slug_low)
-            src: Any = self._snapshot(anc_slug)
-            if src is None and self._facts_dir is not None:
-                anc_rk, _, _, _ = canonical_key_from_parts(anc_host, anc_slug, "")
-                src = repo_facts.load_facts(self._facts_dir, anc_rk)
+            src = _resolve_anchor_src(anc_host, anc_slug)
             if src is not None:
                 offline_anchors.append((label, anc_slug, src))
 
-        rules_sig = _facts_recompute_digest()
+        anchor_sig = _digest(
+            *(
+                f"{lbl}:{sl}:{getattr(s, 'head_sha', '') or getattr(s, 'commit', '')}"
+                for lbl, sl, s in offline_anchors
+            )
+        )
+        rules_sig = _digest(_facts_recompute_digest(), anchor_sig)
         updated = 0
         for cache_key, host, repo, _branch, head_sha, payload, _stored_at in self._cache_store.iter_validation_cache_entries():
             try:
@@ -3114,9 +3135,16 @@ class PublicRepoValidator:
 
                 # 3. Exact line-verified overlap, novelty, and family breakdown (non-mod repos with facts)
                 if facts is not None and not report.is_mod and offline_anchors:
+                    row_anchors = offline_anchors
+                    if report.parent_spec:
+                        p_host, p_slug = _parse_anchor_spec(report.parent_spec)
+                        if p_slug and p_slug.lower() not in seen_anchor_slugs:
+                            p_src = _resolve_anchor_src(p_host, p_slug)
+                            if p_src is not None:
+                                row_anchors = [*offline_anchors, (f"Upstream ({p_slug})", p_slug, p_src)]
                     new_matches, new_novel, new_breakdown = repo_facts.compute_overlap_from_facts(
                         facts,
-                        offline_anchors,
+                        row_anchors,
                         target_slug=report.repo or repo,
                     )
                     if (
@@ -3297,6 +3325,58 @@ class PublicRepoValidator:
             _add_http_candidate(f"https://{fallback_host}/{fallback_slug}", is_mirror=False)
         return out
 
+    async def _reconcile_unavailable_github_entry(self, entry: Any) -> None:
+        """Reconcile a GitHub ledger entry whose git remote failed via one unauthenticated API probe."""
+        if self._cache_store is None:
+            return
+        if str(getattr(entry, "host", "") or "").lower() != "github.com":
+            return
+        slug = str(getattr(entry, "display_repo", "") or "").strip().strip("/")
+        if "/" not in slug or slug.lower() in self._own_repos:
+            return
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "axion-fluxer-bot-validator/1.0",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
+                resp = await client.get(f"https://api.github.com/repos/{slug}")
+            if resp.status_code == 200:
+                resolved = str((resp.json() or {}).get("full_name") or "").strip().strip("/")
+                if "/" in resolved and resolved.lower() != slug.lower() and hasattr(self._cache_store, "link_repo_relocation"):
+                    from .repo_ledger import canonical_key_from_parts
+                    old_k, old_d, old_h, old_u = canonical_key_from_parts("github.com", slug, f"https://github.com/{slug}")
+                    new_k, new_d, new_h, new_u = canonical_key_from_parts("github.com", resolved, f"https://github.com/{resolved}")
+                    if old_k != new_k:
+                        self._cache_store.link_repo_relocation(
+                            from_key=old_k, from_display=old_d, from_host=old_h, from_url=old_u,
+                            to_key=new_k, to_display=new_d, to_host=new_h, to_url=new_u,
+                            reason="GitHub org transfer / rename", added_by="validator",
+                        )
+                        logger.info("Reconciled GitHub rename/transfer: %s -> %s", old_k, new_k)
+            elif resp.status_code == 451 and hasattr(self._cache_store, "set_ledger_status"):
+                self._cache_store.set_ledger_status(
+                    repo_key=entry.repo_key,
+                    display_repo=entry.display_repo,
+                    host=entry.host,
+                    url=entry.url,
+                    status="dmca_removed",
+                    notes="Repository unavailable due to a DMCA / legal takedown (HTTP 451).",
+                )
+                logger.info("Reconciled GitHub HTTP 451 as dmca_removed: %s", entry.repo_key)
+            elif resp.status_code == 404 and hasattr(self._cache_store, "set_ledger_status"):
+                self._cache_store.set_ledger_status(
+                    repo_key=entry.repo_key,
+                    display_repo=entry.display_repo,
+                    host=entry.host,
+                    url=entry.url,
+                    status="unreachable",
+                    notes="Repository removed or made private on GitHub (HTTP 404).",
+                )
+                logger.info("Reconciled GitHub HTTP 404 as unreachable: %s", entry.repo_key)
+        except Exception as exc:
+            logger.debug("Unavailable GitHub reconciliation failed for %s: %s", slug, exc)
+
     async def _backfill_one_active_repo(
         self,
         entry: Any,
@@ -3304,11 +3384,11 @@ class PublicRepoValidator:
         *,
         per_repo_timeout: float = 45.0,
     ) -> bool:
-        """Shallow-fetch one active repository and run whole-repo trust/compatibility with 0 LLM calls.
+        """Shallow-fetch one active repository, save `RepoFacts`, and run whole-repo trust/compatibility with 0 LLM calls.
 
         // INVARIANT (zero-llm-frozen-verdict-backfill): updates only `files_scanned`,
-        // `security_capabilities`, `release_provenance`, and `compatibility` (`offline_inferred=False`)
-        // on matching cached rows; never calls DeepSeek and never mutates `findings`, scores, or timestamps.
+        // `security_capabilities`, `release_provenance`, `compatibility` (`offline_inferred=False`),
+        // and persisted `RepoFacts`; never calls DeepSeek and never mutates `findings`, scores, or timestamps.
         """
         if not rows or self._cache_store is None:
             return False
@@ -3395,6 +3475,18 @@ class PublicRepoValidator:
                         return caps_out, prov_out, compat_out
 
                     caps, prov, compat = await asyncio.to_thread(_analyze_repo_metadata)
+                    if self._facts_dir is not None and commit and tree_paths:
+                        source_blobs = [(f.path, f.sha, f.size) for f in files if _is_source_file(f.path)]
+                        norm_rk = self._cache_store._norm_repo_key(entry.repo_key)
+                        await asyncio.to_thread(
+                            repo_facts.save_facts,
+                            self._facts_dir,
+                            repo_key=norm_rk,
+                            head_sha=commit,
+                            tree_paths=tree_paths,
+                            source_blobs=source_blobs,
+                            repo_files=scan.files,
+                        )
                     return len(scan.files.files), caps, prov, compat
                 except Exception as exc:
                     logger.debug("Lightweight backfill candidate %s failed: %s", git_url, exc)
@@ -3411,6 +3503,7 @@ class PublicRepoValidator:
             logger.warning("Lightweight metadata backfill timed out after %.0fs for %s", per_repo_timeout, entry.repo_key)
             return False
         if result is None:
+            await self._reconcile_unavailable_github_entry(entry)
             logger.info("Lightweight metadata backfill kept offline inference for %s (remote unavailable)", entry.repo_key)
             return False
 
@@ -3427,6 +3520,10 @@ class PublicRepoValidator:
             encoded = json.dumps(raw_data, separators=(",", ":"), ensure_ascii=False)
             if self._cache_store.update_validation_cache_payload(cache_key, encoded):
                 wrote_any = True
+        if wrote_any and str(getattr(entry, "host", "") or "").lower() == "github.com":
+            await self._detect_github_relocations(
+                host=entry.host, repo=entry.display_repo, url=entry.url,
+            )
         return wrote_any
 
     async def backfill_active_repo_metadata(
@@ -3476,28 +3573,35 @@ class PublicRepoValidator:
             sha_rows = [r for r in candidates if wanted_sha and r[1] == wanted_sha]
             selected = sha_rows if sha_rows else [candidates[0]]
             primary_compat = selected[0][3].compatibility or {}
-            if (
+            compat_claim = f"compat-meta-v{platform_compat.COMPAT_SCHEMA_VERSION}:{entry.repo_key}"
+            needs_compat = not (
                 primary_compat.get("v") == platform_compat.COMPAT_SCHEMA_VERSION
                 and not primary_compat.get("offline_inferred", False)
-            ):
+            )
+            has_compat_claim = hasattr(self._cache_store, "has_resumed_once") and self._cache_store.has_resumed_once(compat_claim)
+            facts_claim = f"repo-facts-v{repo_facts.FACTS_SCHEMA_VERSION}:{entry.repo_key}:{(wanted_sha or 'head')[:12]}"
+            needs_facts = (
+                self._facts_dir is not None
+                and repo_facts.load_facts(self._facts_dir, norm_key, expected_sha=wanted_sha) is None
+            )
+            has_facts_claim = hasattr(self._cache_store, "has_resumed_once") and self._cache_store.has_resumed_once(facts_claim)
+            if not ((needs_compat and not has_compat_claim) or (needs_facts and not has_facts_claim)):
                 continue
-            compat_claim = f"compat-meta-v{platform_compat.COMPAT_SCHEMA_VERSION}:{entry.repo_key}"
-            if hasattr(self._cache_store, "has_resumed_once") and self._cache_store.has_resumed_once(compat_claim):
-                continue
-            targets.append((entry, [(ck, d, rep) for ck, _sha, d, rep in selected]))
+            targets.append((entry, [(ck, d, rep) for ck, _sha, d, rep in selected], facts_claim))
 
         if not targets:
             return 0
 
         logger.info(
-            "Lightweight metadata backfill starting for %d/%d active ledger repo(s) (0 LLM calls)",
+            "Lightweight metadata & RepoFacts v%d backfill starting for %d/%d active ledger repo(s) (0 LLM calls)",
+            repo_facts.FACTS_SCHEMA_VERSION,
             len(targets),
             len(active_entries),
         )
         sem = asyncio.Semaphore(max(1, concurrency))
         upgraded = 0
 
-        async def _worker(entry: Any, entry_rows: list[tuple[str, dict[str, Any], ValidationReport]]) -> bool:
+        async def _worker(entry: Any, entry_rows: list[tuple[str, dict[str, Any], ValidationReport]], f_claim: str) -> bool:
             async with sem:
                 ok = await self._backfill_one_active_repo(
                     entry, entry_rows, per_repo_timeout=per_repo_timeout,
@@ -3506,14 +3610,22 @@ class PublicRepoValidator:
                     self._cache_store.claim_resumed_once(
                         f"compat-meta-v{platform_compat.COMPAT_SCHEMA_VERSION}:{entry.repo_key}"
                     )
+                    still_active = True
+                    if hasattr(self._cache_store, "get_ledger_entry"):
+                        cur = self._cache_store.get_ledger_entry(entry.repo_key)
+                        still_active = cur is not None and str(getattr(cur, "status", "")).lower() == "active"
+                    if ok or not still_active:
+                        self._cache_store.claim_resumed_once(f_claim)
                 await asyncio.sleep(0.15)
                 return ok
 
-        results = await asyncio.gather(*(_worker(e, r) for e, r in targets), return_exceptions=True)
+        results = await asyncio.gather(*(_worker(e, r, fc) for e, r, fc in targets), return_exceptions=True)
         for res in results:
             if res is True:
                 upgraded += 1
-        logger.info("Lightweight metadata backfill upgraded %d/%d active repo(s)", upgraded, len(targets))
+        logger.info("Lightweight metadata & RepoFacts backfill upgraded %d/%d active repo(s)", upgraded, len(targets))
+        if upgraded > 0 and self._facts_dir is not None:
+            self.recompute_all_from_facts()
         return upgraded
 
     def _load_saved(self, cache_key: str) -> _SavedRun | None:
@@ -4135,7 +4247,9 @@ class PublicRepoValidator:
             else f"https://{host}/api/v1/repos/{slug}"
         )
         async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
-            meta_resp = await client.get(api_repo_url)
+            # Follow 301/302 redirects on unauthenticated lookups so renamed/DMCA-blocked
+            # GitHub repos resolve to their final 200/451 response. Never follow redirects with `own_token`.
+            meta_resp = await client.get(api_repo_url, follow_redirects=True)
             # Not needed once the repository is public, so the token is tried only after the plain
             # request was refused (404: GitHub's answer for a private one; 403/429: request limit).
             if token and meta_resp.status_code in (403, 404, 429):
@@ -4191,6 +4305,20 @@ class PublicRepoValidator:
                     host=host,
                     error="Private repositories are never audited.",
                 )
+
+            resolved_full = str(meta.get("full_name") or "").strip().strip("/")
+            if is_github and "/" in resolved_full and resolved_full.lower() != slug.lower():
+                if self._cache_store is not None and hasattr(self._cache_store, "link_repo_relocation"):
+                    from .repo_ledger import canonical_key_from_parts
+                    old_k, old_d, old_h, old_u = canonical_key_from_parts(host, slug, f"https://{host}/{slug}")
+                    new_k, new_d, new_h, new_u = canonical_key_from_parts(host, resolved_full, f"https://{host}/{resolved_full}")
+                    if old_k != new_k:
+                        self._cache_store.link_repo_relocation(
+                            from_key=old_k, from_display=old_d, from_host=old_h, from_url=old_u,
+                            to_key=new_k, to_display=new_d, to_host=new_h, to_url=new_u,
+                            reason="GitHub org transfer / rename", added_by="validator",
+                        )
+                slug = resolved_full
 
             lic = meta.get("license")
             if isinstance(lic, dict):

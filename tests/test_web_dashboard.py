@@ -186,7 +186,7 @@ class WebDashboardTests(unittest.TestCase):
         self.assertEqual(self._split("/api/nope")[1]["content-type"], "application/json; charset=utf-8")
 
     def test_csp_allows_exactly_the_inline_scripts_served(self) -> None:
-        for target in ("/", "/lineage", "/report/github.com/example/warn-build", "/nope"):
+        for target in ("/", "/lineage", "/compare", "/report/github.com/example/warn-build", "/nope"):
             _, headers, body = self._split(target)
             csp = headers["content-security-policy"]
             for directive in ("object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'"):
@@ -236,7 +236,7 @@ class WebDashboardTests(unittest.TestCase):
     def test_markdown_rendering_and_script_syntax(self) -> None:
         from bot import web_dashboard
 
-        for page in (web_dashboard._INDEX_HTML, web_dashboard._REPORT_HTML, web_dashboard._LINEAGE_HTML):
+        for page in (web_dashboard._INDEX_HTML, web_dashboard._REPORT_HTML, web_dashboard._LINEAGE_HTML, web_dashboard._COMPARE_HTML):
             for code in re.findall(r"<script>(.*?)</script>", page, re.S):
                 subprocess.run(["node", "--check", "-"], input=code, text=True, check=True, capture_output=True)
 
@@ -671,6 +671,52 @@ class WebDashboardTests(unittest.TestCase):
         )
         self.assertEqual(rep_missing.overall_status, "WARN")
         self.assertTrue(any(f.category == "license" and f.severity == "WARN" for f in rep_missing.findings))
+
+    def test_dmca_removed_forces_fail_and_unverified_fidelity_is_none(self) -> None:
+        key = self._add(
+            "archived-dmca-warn",
+            verdict="WARN",
+            fidelity=100,
+            dmca_risk=95,
+        )
+        self.memory.set_ledger_status(
+            repo_key=key,
+            display_repo="example/archived-dmca-warn",
+            host="github.com",
+            url="https://github.com/example/archived-dmca-warn",
+            status="dmca_removed",
+            notes="Archived",
+        )
+        self.memory.put_validation_cache(
+            cache_key=f"{key}@main:ff",
+            scope_key=f"{key}@main",
+            host="github.com",
+            repo="example/archived-dmca-warn",
+            branch="main",
+            head_sha="ff" * 8,
+            payload=json.dumps({
+                "report": {
+                    "repo": "example/archived-dmca-warn",
+                    "default_branch": "main",
+                    "license_spdx": "MIT",
+                    "files_scanned": 10,
+                    "tree_entries": 10,
+                    "host": "github.com",
+                    "url": "https://github.com/example/archived-dmca-warn",
+                    "source_files": 5,
+                    "settings_attempted": True,
+                    "default_settings": [],
+                    "findings": [],
+                }
+            }),
+            max_entries=100,
+        )
+        payload = build_dashboard_payload(self.memory)
+        entry = next(e for e in payload["entries"] if e["repo_key"] == key)
+        self.assertEqual(entry["verdict"], "FAIL")
+        self.assertIsNone(entry["fidelity"])
+        self.assertEqual(entry["dmca_risk"], 100)
+        self.assertTrue(entry["fidelity_unverified"])
 
 
 if __name__ == "__main__":

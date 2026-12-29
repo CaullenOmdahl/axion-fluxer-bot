@@ -232,11 +232,12 @@ def build_dashboard_payload(
     items: list[dict[str, Any]] = []
 
     from . import anchor_snapshot
+    from .platform_compat import detect_platform_compatibility
     from .repo_validator import _is_source_file
 
     for e in entries:
         v = (e.last_verdict or "").upper()
-        if not v and e.status == "dmca_removed":
+        if e.status == "dmca_removed":
             v = "FAIL"
 
         cached = cached_by_key.get(e.repo_key)
@@ -273,11 +274,16 @@ def build_dashboard_payload(
         if snap is not None and not cached:
             item["source_files"] = sum(1 for p in snap.paths if _is_source_file(p))
             item["files_scanned"] = len(snap.paths)
+            item["compatibility"] = detect_platform_compatibility(
+                snap.paths, {}, is_mod=False, offline_inferred=True
+            )
         if cached:
             item["source_files"] = cached["source_files"]
             item["files_scanned"] = cached["files_scanned"]
             item["is_mod"] = cached["is_mod"]
             item["fidelity_unverified"] = cached["fidelity_unverified"]
+            if cached["is_mod"] or cached["fidelity_unverified"]:
+                item["fidelity"] = None
             item["findings_count"] = cached["findings_count"]
             item["fail_count"] = cached["fail_count"]
             item["warn_count"] = cached["warn_count"]
@@ -3827,22 +3833,22 @@ _COMPARE_HTML = _compose(r"""<!doctype html>
 
     const SETTING_LABELS = {
       render_scale: "Render scale",
-      resolution: "Output resolution",
-      upscaler: "Upscaler",
-      frame_generation: "Frame generation",
-      mip_bias: "Mip / LOD bias",
-      streaming_budget: "Streaming budget",
+      mip_skip: "Texture levels",
+      mip_bias: "Texture sharpness bias",
+      texture_scale: "Texture size",
+      texture_max_size: "Texture size limit",
+      texture_budget_mb: "Texture memory budget",
+      detail_distance: "Detail distance",
+      effect_scale: "Shadows and effects",
+      ui_scale: "Interface size",
       ray_tracing: "Ray tracing",
-      shadows: "Shadows",
-      reflections: "Reflections",
-      precision: "Shader precision",
-      draw_skip: "Draw / pass skipping",
+      frame_generation: "Frame generation",
       dynamic_mip_thinning: "Dynamic mip thinning",
       console_profile: "Console profile",
-      secondary_mip_bias: "Secondary mip bias",
-      anisotropy_override: "Anisotropy override",
+      secondary_mip_bias: "Upscaler texture sharpness",
+      anisotropy_override: "Anisotropic filtering",
       mip_streaming_throttle: "Mip streaming throttle",
-      rt_completeness: "RT completeness",
+      rt_completeness: "Ray tracing completeness",
       shader_replacements: "Shader / asset replacements",
     };
 
@@ -3955,7 +3961,15 @@ _COMPARE_HTML = _compose(r"""<!doctype html>
 
       const mapSettings = (rep) => {
         const m = new Map();
-        for (const s of (rep.default_settings || [])) m.set(s.kind, s);
+        for (const s of (rep.default_settings || [])) {
+          let key = s.kind;
+          if (m.has(key)) {
+            let n = 2;
+            while (m.has(`${s.kind}#${n}`)) n += 1;
+            key = `${s.kind}#${n}`;
+          }
+          m.set(key, s);
+        }
         return m;
       };
       const setA = mapSettings(repA), setB = mapSettings(repB);
@@ -3966,12 +3980,17 @@ _COMPARE_HTML = _compose(r"""<!doctype html>
         const badge = pts > 0 ? `<span class="chip ${pts >= 15 ? "bad" : "warn"}">-${pts}</span>` : '<span class="chip ok">0</span>';
         return `${badge} <code>${esc(s.shown || s.value || "—")}</code><div class="muted" style="font-size:0.78rem;margin-top:3px">${esc(s.effect || "")}</div>`;
       };
+      const labelSetting = (k) => {
+        const [base, idx] = String(k).split("#");
+        const lbl = SETTING_LABELS[base] || base;
+        return idx ? `${lbl} (${idx})` : lbl;
+      };
       const settingsRows = allKinds.length
         ? allKinds.map((k) => {
             const sa = setA.get(k), sb = setB.get(k);
             const pa = sa ? Number(sa.points || 0) : 0, pb = sb ? Number(sb.points || 0) : 0;
             const ka = sa ? `${sa.shown}|${pa}` : "none", kb = sb ? `${sb.shown}|${pb}` : "none";
-            return row(SETTING_LABELS[k] || k, fmtSetting(sa), fmtSetting(sb), ka, kb, fmtDelta(-pa, -pb, true));
+            return row(labelSetting(k), fmtSetting(sa), fmtSetting(sb), ka, kb, fmtDelta(-pa, -pb, true));
           }).join("")
         : `<tr><td colspan="4" class="empty">No 16 GB launch quality settings recorded for either project.</td></tr>`;
 
@@ -3979,12 +3998,13 @@ _COMPARE_HTML = _compose(r"""<!doctype html>
         const p = (d.lineage && d.lineage.path) || [];
         return p.length ? p.map((n) => esc(n.label)).join(" → ") : '<span class="muted">Independent / original</span>';
       };
+      const compKey = (d) => ((d.lineage && d.lineage.composition) || d.family_breakdown || []).map((p) => `${p.id}:${p.pct}`).join(",");
       const lineageRows = [
         row("Primary Family", esc((a.lineage && a.lineage.primary_family_label) || "Original"),
             esc((b.lineage && b.lineage.primary_family_label) || "Original"),
             (a.lineage && a.lineage.primary_family) || "", (b.lineage && b.lineage.primary_family) || ""),
         row("Ancestry Path", linPath(a), linPath(b), linPath(a), linPath(b)),
-        row("Code Composition", compBar(a), compBar(b), JSON.stringify(a.family_breakdown || []), JSON.stringify(b.family_breakdown || [])),
+        row("Code Composition", compBar(a), compBar(b), compKey(a), compKey(b)),
         row("Release Provenance", esc((a.release_provenance && a.release_provenance.label) || "—"),
             esc((b.release_provenance && b.release_provenance.label) || "—"),
             (a.release_provenance && a.release_provenance.kind) || "", (b.release_provenance && b.release_provenance.kind) || ""),

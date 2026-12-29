@@ -504,8 +504,18 @@ class MemoryStore:
             """
             DELETE FROM validation_cache
             WHERE cache_key NOT IN (
-                SELECT cache_key FROM validation_cache
-                ORDER BY stored_at DESC, rowid DESC
+                SELECT cache_key FROM (
+                    SELECT
+                        cache_key,
+                        stored_at,
+                        rowid,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY LOWER(host), LOWER(repo)
+                            ORDER BY stored_at DESC, rowid DESC
+                        ) AS rn
+                    FROM validation_cache
+                )
+                ORDER BY (rn = 1) DESC, stored_at DESC, rowid DESC
                 LIMIT ?
             )
             """,

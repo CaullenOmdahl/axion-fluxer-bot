@@ -25,7 +25,7 @@ from typing import Any
 
 logger = logging.getLogger("axion.default_settings")
 
-MAX_FILE_CHARS = 2_000_000
+MAX_FILE_CHARS = 8_388_608  # Match 8 MiB overlap ceiling in anchor_snapshot.py & repo_facts.py.
 MAX_STORED_BYTES = 80 * 1024 * 1024  # compressed; bounds memory on very large repositories
 MAX_LINE_CHARS = 300
 MAX_RESULT_CHARS = 12_000
