@@ -381,6 +381,53 @@ class WebDashboardTests(unittest.TestCase):
         detail_resp = handle_request(self.memory, "GET", "/report/github.com/example/old-widget")
         self.assertTrue(detail_resp.startswith(b"HTTP/1.1 200 OK"))
 
+    def test_same_owner_repo_cross_host_active_duplicates_collapse_into_mirrors(self) -> None:
+        self.memory.record_ledger_validation(
+            repo_key="codefloe.com/alice/myfork",
+            display_repo="Alice/myfork",
+            host="codefloe.com",
+            url="https://codefloe.com/Alice/myfork",
+            verdict="FAIL",
+            fidelity=90,
+            dmca_risk=100,
+            novel_pct=12.0,
+            license_spdx="GPL-3.0-or-later",
+            branch="main",
+            head_sha="a" * 40,
+            validated_at=2000,
+        )
+        self.memory.record_ledger_validation(
+            repo_key="git.gtahub.st/alice/myfork",
+            display_repo="Alice/myfork",
+            host="git.gtahub.st",
+            url="https://git.gtahub.st/Alice/myfork",
+            verdict="FAIL",
+            fidelity=90,
+            dmca_risk=100,
+            novel_pct=12.0,
+            license_spdx="GPL-3.0-or-later",
+            branch="main",
+            head_sha="b" * 40,
+            validated_at=1000,
+        )
+        collapsed = build_dashboard_payload(self.memory, collapse_mirrors=True)
+        keys = [e["repo_key"] for e in collapsed["entries"]]
+        self.assertIn("codefloe.com/alice/myfork", keys)
+        self.assertNotIn("git.gtahub.st/alice/myfork", keys)
+        canonical = next(e for e in collapsed["entries"] if e["repo_key"] == "codefloe.com/alice/myfork")
+        self.assertEqual([m["repo_key"] for m in canonical["mirrors"]], ["git.gtahub.st/alice/myfork"])
+        # Secondary mirror direct report URL still resolves cleanly.
+        detail_resp = handle_request(self.memory, "GET", "/report/git.gtahub.st/alice/myfork")
+        self.assertTrue(detail_resp.startswith(b"HTTP/1.1 200 OK"))
+
+    def test_gpu_filter_has_no_duplicate_metal_apple_option(self) -> None:
+        html_resp = handle_request(self.memory, "GET", "/")
+        self.assertIn(b'value="metal"', html_resp)
+        self.assertNotIn(b'value="apple"', html_resp)
+        self.assertIn(b'<optgroup label="Graphics Backend">', html_resp)
+        self.assertIn(b'<optgroup label="GPU Vendor">', html_resp)
+        self.assertIn(b'<optgroup label="Shader Pipeline">', html_resp)
+
     def test_refresh_endpoint_cooldown_and_dmca_guard(self) -> None:
         import time
 

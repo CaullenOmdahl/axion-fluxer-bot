@@ -364,6 +364,47 @@ def build_dashboard_payload(
             if rm and rm.group(1).lower() in validated_rids:
                 collapsed_keys.add(item["repo_key"])
 
+    # Auto-collapse active cross-host duplicates sharing the exact same `owner/repo` slug
+    # (e.g. `codefloe.com/owner/repo` and `git.gtahub.st/owner/repo`) into the most recently
+    # validated canonical host, attaching the secondary host(s) as mirror chips.
+    # INVARIANT: only collapse `active` entries with an explicit `owner/repo` slug so historical
+    # `dmca_removed` records and distinct-owner forks stay visible.
+    if collapse_mirrors:
+        active_by_slug: dict[str, list[dict[str, Any]]] = {}
+        for item in items:
+            if item["repo_key"] in collapsed_keys or item.get("status") != "active":
+                continue
+            slug = str(item.get("display_repo") or "").strip().lower()
+            if "/" not in slug:
+                continue
+            active_by_slug.setdefault(slug, []).append(item)
+        preferred_hosts = {"github.com", "codefloe.com", "gitlab.com"}
+        for group in active_by_slug.values():
+            if len(group) < 2:
+                continue
+            group.sort(
+                key=lambda x: (
+                    x.get("verdict") != "UNVALIDATED",
+                    int(x.get("last_validated_at") or 0),
+                    int(x.get("updated_at") or 0),
+                    str(x.get("host") or "").lower() in preferred_hosts,
+                    str(x.get("repo_key") or ""),
+                ),
+                reverse=True,
+            )
+            canonical = group[0]
+            for dup in group[1:]:
+                mirror_ref = {
+                    "repo_key": dup["repo_key"],
+                    "display_repo": dup["display_repo"],
+                    "host": dup["host"],
+                    "url": dup["url"],
+                }
+                if all(m["repo_key"] != mirror_ref["repo_key"] for m in canonical["mirrors"]):
+                    canonical["mirrors"].append(mirror_ref)
+                dup["collapsed_into"] = canonical["repo_key"]
+                collapsed_keys.add(dup["repo_key"])
+
     if collapse_mirrors and collapsed_keys:
         items = [item for item in items if item["repo_key"] not in collapsed_keys]
 
@@ -1883,16 +1924,21 @@ _INDEX_HTML = _compose(r"""<!doctype html>
                 <label for="gpuFilter">Backend &amp; GPU target</label>
                 <select id="gpuFilter" aria-label="Backend and GPU target">
                   <option value="ALL">All backends &amp; GPUs</option>
-                  <option value="vulkan">Vulkan (SPIR-V)</option>
-                  <option value="d3d12">D3D12 (DXIL)</option>
-                  <option value="metal">Metal (Apple Silicon)</option>
-                  <option value="amd_drm">AMD Direct DRM</option>
-                  <option value="wave32">Wave32 shader pipeline</option>
-                  <option value="wave64">Wave64 / RDNA pipeline</option>
-                  <option value="nvidia">NVIDIA (code-evidenced)</option>
-                  <option value="amd">AMD (code-evidenced)</option>
-                  <option value="intel">Intel Arc (explicit code)</option>
-                  <option value="apple">Apple Silicon (Metal)</option>
+                  <optgroup label="Graphics Backend">
+                    <option value="vulkan">Vulkan (SPIR-V)</option>
+                    <option value="d3d12">D3D12 (DXIL)</option>
+                    <option value="metal">Metal (Apple Silicon)</option>
+                    <option value="amd_drm">AMD Direct DRM</option>
+                  </optgroup>
+                  <optgroup label="GPU Vendor">
+                    <option value="nvidia">NVIDIA (code-evidenced)</option>
+                    <option value="amd">AMD (code-evidenced)</option>
+                    <option value="intel">Intel Arc (explicit code)</option>
+                  </optgroup>
+                  <optgroup label="Shader Pipeline">
+                    <option value="wave32">Wave32 shader pipeline</option>
+                    <option value="wave64">Wave64 / RDNA pipeline</option>
+                  </optgroup>
                 </select>
               </div>
             </div>
