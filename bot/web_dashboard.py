@@ -654,14 +654,21 @@ class SubmissionManager:
         for jid in expired:
             self._jobs.pop(jid, None)
 
-    @staticmethod
-    def _public_job(job: dict[str, Any]) -> dict[str, Any]:
+    def _public_job(self, job: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {
             "id": job["id"],
             "repo": job["repo"],
             "status": job["status"],
             "created_at": job["created_at"],
         }
+        if job.get("status") == "queued":
+            queued_ids = [
+                jid for jid, j in self._jobs.items() if j.get("status") == "queued"
+            ]
+            try:
+                out["queue_position"] = queued_ids.index(job["id"]) + 1
+            except ValueError:
+                pass
         if job.get("repo_key"):
             out["repo_key"] = job["repo_key"]
         if job.get("report_url"):
@@ -2354,9 +2361,12 @@ _INDEX_HTML = _compose(r"""<!doctype html>
           return;
         }
         if (data.status === "queued") {
-          setSubmitStatus(`Queued <code>${esc(data.repo)}</code> — waiting for a validation slot…`);
+          const pos = data.queue_position ? ` (#${data.queue_position} in queue)` : "";
+          $("submitBtn").textContent = "Queued";
+          setSubmitStatus(`<code>${esc(data.repo)}</code> has been queued${pos} — it will run automatically, no need to resubmit.`, "ok");
           submitPollTimer = setTimeout(() => pollSubmitJob(jobId), 2500);
         } else if (data.status === "running") {
+          $("submitBtn").textContent = "Auditing…";
           setSubmitStatus(`Auditing <code>${esc(data.repo)}</code> (deep scan &amp; line-verified overlap)…`);
           submitPollTimer = setTimeout(() => pollSubmitJob(jobId), 2500);
         } else if (data.status === "done") {
@@ -2408,7 +2418,9 @@ _INDEX_HTML = _compose(r"""<!doctype html>
           showToast("Submission rejected", data.error || ("HTTP " + res.status), "WARN");
           return;
         }
-        setSubmitStatus(`Queued <code>${esc(data.repo)}</code> — starting audit…`);
+        const pos = data.queue_position ? ` (#${data.queue_position} in queue)` : "";
+        btn.textContent = "Queued";
+        setSubmitStatus(`<code>${esc(data.repo)}</code> has been queued${pos} — it will run automatically, no need to resubmit.`, "ok");
         showToast("Queued for audit", data.repo || repo, "OTHER", { ttl: 3200 });
         pollSubmitJob(data.id);
       } catch (err) {
@@ -3274,7 +3286,10 @@ _REPORT_HTML = _compose(r"""<!doctype html>
               showToast("Refresh failed", st.error || ("HTTP " + res.status), "FAIL");
               return;
             }
-            if (st.status === "queued" || st.status === "running") {
+            if (st.status === "queued") {
+              refreshBtn.textContent = st.queue_position ? `Queued (#${st.queue_position})` : "Queued";
+              setTimeout(() => pollRefresh(jobId), 2500);
+            } else if (st.status === "running") {
               refreshBtn.textContent = "Refreshing…";
               setTimeout(() => pollRefresh(jobId), 2500);
             } else if (st.status === "done") {
