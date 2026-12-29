@@ -1,0 +1,259 @@
+"""Unit tests for persistent per-commit `RepoFacts` and zero-network rule recomputation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from bot import default_settings, repo_facts
+from bot.memory import MemoryStore
+from bot.repo_validator import (
+    Finding,
+    PublicRepoValidator,
+    ValidationReport,
+    _validation_report_from_dict,
+    _validation_report_to_dict,
+)
+
+
+class _DummyRepoFiles:
+    def __init__(self, texts: dict[str, str]) -> None:
+        self._texts = texts
+
+    def text(self, path: str) -> str | None:
+        return self._texts.get(path)
+
+
+def test_save_and_load_facts_roundtrip(tmp_path: Path) -> None:
+    facts_dir = tmp_path / "repo_facts"
+    src_text = "fn main() {\n    let alpha = 42;\n    let beta = alpha + 1;\n}\n"
+    out = repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/example/demo",
+        head_sha="abc123def456",
+        tree_paths=["LICENSE", "src/main.rs"],
+        source_blobs=[("src/main.rs", "sha_main_1", len(src_text))],
+        repo_files=_DummyRepoFiles({"src/main.rs": src_text}),
+    )
+    assert out is not None and out.is_file()
+
+    loaded = repo_facts.load_facts(facts_dir, "github.com/example/demo", expected_sha="abc123def456")
+    assert loaded is not None
+    assert loaded.head_sha == "abc123def456"
+    assert loaded.tree_paths == ["LICENSE", "src/main.rs"]
+    assert loaded.shas == {"sha_main_1"}
+    assert sum(loaded.line_counts("src/main.rs").values()) >= 2
+
+    # Stale SHA must be rejected so we never mix old facts with a newer commit.
+    assert repo_facts.load_facts(facts_dir, "github.com/example/demo", expected_sha="deadbeef") is None
+
+
+def test_recompute_tree_rules_license_and_replacements(tmp_path: Path) -> None:
+    # 1. Repo with custom LICENSE file and 12 replacement .dxil shaders.
+    rep_paths = [f"shader_replacements/s{i}.dxil" for i in range(12)]
+    facts = repo_facts.RepoFacts(
+        repo_key="github.com/example/custom-lic",
+        head_sha="111",
+        tree_paths=["LICENSE", "src/lib.rs", *rep_paths],
+        source_files={},
+    )
+    report = ValidationReport(
+        repo="example/custom-lic",
+        url="https://github.com/example/custom-lic",
+        default_branch="main",
+        files_scanned=10,
+        tree_entries=14,
+        license_spdx="NOASSERTION",
+        findings=[
+            Finding(
+                category="license",
+                severity="WARN",
+                location="LICENSE",
+                detail="No standard SPDX license detected on the repository.",
+            )
+        ],
+    )
+    assert repo_facts.recompute_tree_rules_from_facts(report, facts) is True
+    assert not any(f.category == "license" for f in report.findings)
+    rep_findings = [f for f in report.findings if "replacement shader/asset file(s)" in f.detail]
+    assert len(rep_findings) == 1
+    assert rep_findings[0].points == 15
+    assert rep_findings[0].severity == "FAIL"
+
+    # 2. Repo with no SPDX and no root LICENSE emits WARN.
+    facts_no_lic = repo_facts.RepoFacts(
+        repo_key="github.com/example/no-lic",
+        head_sha="222",
+        tree_paths=["src/lib.rs"],
+        source_files={},
+    )
+    report_no_lic = ValidationReport(
+        repo="example/no-lic",
+        url="https://github.com/example/no-lic",
+        default_branch="main",
+        files_scanned=1,
+        tree_entries=1,
+        license_spdx="NONE",
+        findings=[],
+    )
+    assert repo_facts.recompute_tree_rules_from_facts(report_no_lic, facts_no_lic) is True
+    assert any(f.category == "license" and f.severity == "WARN" for f in report_no_lic.findings)
+
+
+def test_compute_overlap_from_facts_exact_and_modified(tmp_path: Path) -> None:
+    facts_dir = tmp_path / "repo_facts"
+    shared_a = "\n".join(f"fn shared_helper_{i}(x: u32) -> u32 {{ x + {i} }}" for i in range(20))
+    mod_anchor = "\n".join(f"fn kernel_step_{i}(v: i64) -> i64 {{ v * {i + 1} }}" for i in range(20))
+    mod_target = "\n".join(
+        [f"fn kernel_step_{i}(v: i64) -> i64 {{ v * {i + 1} }}" for i in range(15)]
+        + [f"fn target_only_{i}(v: i64) -> i64 {{ v - {i} }}" for i in range(5)]
+    )
+    unique_t = "\n".join(f"fn brand_new_code_{i}() -> bool {{ true }}" for i in range(10))
+
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/skuza-oss/vodka",
+        head_sha="anc1",
+        tree_paths=["src/a.rs", "src/b.rs"],
+        source_blobs=[("src/a.rs", "sha_same", len(shared_a)), ("src/b.rs", "sha_anc_b", len(mod_anchor))],
+        repo_files=_DummyRepoFiles({"src/a.rs": shared_a, "src/b.rs": mod_anchor}),
+    )
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/example/fork",
+        head_sha="tgt1",
+        tree_paths=["src/a.rs", "src/b.rs", "src/c.rs"],
+        source_blobs=[
+            ("src/a.rs", "sha_same", len(shared_a)),
+            ("src/b.rs", "sha_tgt_b", len(mod_target)),
+            ("src/c.rs", "sha_uniq_c", len(unique_t)),
+        ],
+        repo_files=_DummyRepoFiles({"src/a.rs": shared_a, "src/b.rs": mod_target, "src/c.rs": unique_t}),
+    )
+
+    anc = repo_facts.load_facts(facts_dir, "github.com/skuza-oss/vodka")
+    tgt = repo_facts.load_facts(facts_dir, "github.com/example/fork")
+    assert anc is not None and tgt is not None
+
+    matches, novel_pct, breakdown = repo_facts.compute_overlap_from_facts(
+        tgt,
+        [("Vodka", "skuza-oss/vodka", anc)],
+        target_slug="example/fork",
+    )
+    assert len(matches) == 1
+    assert matches[0][0] == "Vodka"
+    assert matches[0][2] == 2  # both a.rs (exact) and b.rs (modified) matched
+    assert matches[0][4] > 50.0
+    assert novel_pct is not None and 5.0 < novel_pct < 50.0
+    assert breakdown and any(
+        b.get("id") in ("vodka", "victory") or "vodka" in str(b).lower() for b in breakdown
+    )
+
+
+def test_recompute_all_from_facts_updates_cache_and_ledger(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "memory.db")
+    store = MemoryStore(db_path)
+    validator = PublicRepoValidator(cache_store=store)
+    assert validator._facts_dir == tmp_path / "repo_facts"
+
+    # Persist anchor facts + target facts
+    shared = "\n".join(f"pub fn common_rt_line_{i}() -> usize {{ {i} }}" for i in range(25))
+    repo_facts.save_facts(
+        validator._facts_dir,
+        repo_key="github.com/example/custom-anchor",
+        head_sha="v1",
+        tree_paths=["src/rt.rs"],
+        source_blobs=[("src/rt.rs", "sha_rt", len(shared))],
+        repo_files=_DummyRepoFiles({"src/rt.rs": shared}),
+    )
+    repo_facts.save_facts(
+        validator._facts_dir,
+        repo_key="github.com/example/fork-recomp",
+        head_sha="t1",
+        tree_paths=["LICENSE", "src/rt.rs"],
+        source_blobs=[("src/rt.rs", "sha_rt", len(shared))],
+        repo_files=_DummyRepoFiles({"src/rt.rs": shared}),
+    )
+
+    # Seed cache + ledger with stale license WARN, stale overlap (empty), and stale setting price
+    stale_setting = default_settings.DefaultSetting(
+        kind="render_scale",
+        name="RENDER_SCALE",
+        shown="0.5",
+        location="src/cfg.rs:1",
+        effect="Renders at 50%",
+        why="Hardcoded downscale",
+        points=0,  # stale: price() says 0.5 -> 20 pts
+        value=0.5,
+    )
+    report = ValidationReport(
+        repo="example/fork-recomp",
+        url="https://github.com/example/fork-recomp",
+        default_branch="main",
+        files_scanned=1,
+        tree_entries=2,
+        license_spdx="NOASSERTION",
+        findings=[
+            Finding(
+                category="license",
+                severity="WARN",
+                location="LICENSE",
+                detail="No standard SPDX license detected on the repository.",
+            )
+        ],
+        default_settings=[stale_setting],
+        overlap_matches=[],
+        novel_code_pct=100.0,
+    )
+    cache_key = '["github.com","example/fork-recomp","main",true,"full",""]'
+    payload = json.dumps({"report": _validation_report_to_dict(report), "rules": "old"}, separators=(",", ":"))
+    store.put_validation_cache(
+        cache_key=cache_key,
+        scope_key="scope1",
+        host="github.com",
+        repo="example/fork-recomp",
+        branch="main",
+        head_sha="t1",
+        payload=payload,
+        max_entries=64,
+    )
+    store.record_ledger_validation(
+        repo_key="github.com/example/fork-recomp",
+        display_repo="example/fork-recomp",
+        host="github.com",
+        url="https://github.com/example/fork-recomp",
+        verdict="WARN",
+        fidelity=100,
+        dmca_risk=0,
+        novel_pct=100.0,
+        license_spdx="NOASSERTION",
+        branch="main",
+        head_sha="t1",
+    )
+
+    updated = validator.recompute_all_from_facts(
+        extra_anchors=[("CustomAnchor", "example/custom-anchor")],
+    )
+    assert updated == 1
+
+    # Verify cache was updated with repriced setting, cleared license WARN, and 0% novelty
+    entries = store.iter_validation_cache_entries()
+    assert len(entries) == 1
+    new_data = json.loads(entries[0][5])
+    new_report = _validation_report_from_dict(new_data["report"])
+    assert not any(f.category == "license" for f in new_report.findings)
+    assert new_report.fidelity_score == 80
+    assert new_report.novel_code_pct == 0.0
+    assert any(m[0] == "CustomAnchor" for m in new_report.overlap_matches)
+
+    # Verify ledger reflects updated fidelity and novelty
+    row = store._conn.execute(
+        "SELECT last_verdict, last_fidelity, last_novel_pct FROM repo_ledger WHERE repo_key = ?",
+        ("github.com/example/fork-recomp",),
+    ).fetchone()
+    assert row is not None
+    assert row[1] == 80
+    assert row[2] == 0.0
+
+    # Second call without force should be an instant 0-update no-op
+    assert validator.recompute_all_from_facts(extra_anchors=[("CustomAnchor", "example/custom-anchor")]) == 0

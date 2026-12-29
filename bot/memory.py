@@ -40,6 +40,7 @@ class MemoryStore:
     """SQLite-backed long-term memory and conversation history."""
 
     def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
         parent = os.path.dirname(db_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
