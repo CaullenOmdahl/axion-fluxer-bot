@@ -20,7 +20,7 @@ from typing import Any, Iterator
 
 # Bump whenever `detect_platform_compatibility` output schema or core heuristics change so
 # deterministic cache backfills upgrade older cached rows idempotently.
-COMPAT_SCHEMA_VERSION = 4
+COMPAT_SCHEMA_VERSION = 5
 
 # Paths excluded from runtime capability/malware heuristics so unit-test fixtures, documentation,
 # build-only xtask helpers, static websites, and vendored third-party trees do not produce false flags.
@@ -269,20 +269,20 @@ _SPV_AMD_FALLBACK_RE = re.compile(
     r"\b(?:supports_gather_bias_lod_amd|allow_gather_bias_lod_amd|gather_bias_lod_fallback|"
     r"lower_gather_lod)\b"
 )
-# Optional NVIDIA-only helpers (driver profile tweaks, DLSS/NGX upscalers, benchmark probes)
-# legitimately check `vendor_id != 0x10de` to skip themselves on AMD/Intel; they do NOT lock
-# the whole engine to NVIDIA.
+# Optional NVIDIA-only helpers & UI/i18n files (driver profile tweaks, DLSS/NGX/FidelityFX
+# upscalers, benchmark probes, launcher UI tooltips) legitimately mention `NVIDIA RTX only` or
+# check `vendor_id != 0x10de` to skip an optional feature; they do NOT lock the whole engine.
 _NVIDIA_OPTIONAL_HELPER_PATH_RE = re.compile(
-    r"(?:^|/)(?:nvprofile|driver_profile|dlss[^/]*|ngx[^/]*|bench[^/]*|hardware)\.[^/]+$"
-    r"|(?:^|/)(?:dlss|ngx|upscale|upscaler|presentation/upscale)/",
+    r"(?:^|/)(?:nvprofile|driver_profile|dlss[^/]*|ngx[^/]*|fidelityfx[^/]*|bench[^/]*|hardware)\.[^/]+$"
+    r"|(?:^|/)(?:dlss|ngx|upscale|upscaler|presentation/upscale|i18n|locales?|frontend)/"
+    r"|\.(?:js|jsx|ts|tsx|mjs|cjs|vue|svelte|json|html|css)$",
     re.IGNORECASE,
 )
-# Hard NVIDIA-only engine gate (actual runtime rejection of non-NVIDIA GPUs, never optional
-# NVAPI profile helpers, DLSS/NGX guards, or per-vendor layout tweaks).
+# Hard NVIDIA-only engine gate: require an actual compiled-code adapter-rejection gate
+# (`vendor_id != 0x10de` -> `bail!`/`panic!`/`Err`/`throw`/`exit`), never prose tooltips like
+# `"NVIDIA RTX only"` which describe optional DLSS/RR/FG features.
 _NVIDIA_LOCK_RE = re.compile(
-    r"vendor(?:_id)?\s*!=\s*0x10de[^\n]{0,120}\b(?:bail!|panic!|return\s+Err\b|Err\(|throw\b|exit\()"
-    r"|\b(?:requires?\s+an?\s+nvidia\s+(?:rtx|gpu|card)|nvidia\s+(?:rtx|gpu|card)\s+(?:only|is\s+required)|"
-    r"only\s+nvidia\s+gpus?\s+are\s+supported|non-nvidia\s+gpus?\s+are\s+not\s+supported)\b",
+    r"vendor(?:_id)?\s*!=\s*0x10de[^\n]{0,120}\b(?:bail!|panic!|return\s+Err\b|Err\(|throw\b|exit\()",
     re.IGNORECASE,
 )
 _NVIDIA_VENDOR_CODE_RE = re.compile(
