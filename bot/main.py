@@ -1313,13 +1313,17 @@ class AxionBot:
             seed_dir = Path(__file__).with_name("seed_reports")
             if not seed_dir.is_dir():
                 return
+            import hashlib
+
             for path in sorted(seed_dir.glob("*.json")):
                 try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
+                    raw_text = path.read_text(encoding="utf-8")
+                    data = json.loads(raw_text)
                     ledger = data.get("ledger") or {}
                     repo_key = str(ledger["repo_key"])
                     head_sha = str(data.get("head_sha") or "")
-                    claim_key = f"seed-report:{path.name}:{head_sha[:12]}"
+                    content_hash = hashlib.sha256(raw_text.encode("utf-8", "replace")).hexdigest()[:8]
+                    claim_key = f"seed-report:{path.name}:{head_sha[:12]}:{content_hash}"
                     # INVARIANT (dmca-seed-upgrade): always upgrade a frozen `dmca_removed` ledger
                     # row that still has `validation_count == 0` (even if a prior claim existed),
                     # while keeping `status = "dmca_removed"` frozen and never re-fetching online.
