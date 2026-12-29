@@ -4168,7 +4168,7 @@ _COMPARE_HTML = _compose(r"""<!doctype html>
     async function init() {
       const res = await fetch("/api/builds", { cache: "no-cache" });
       const data = await res.json();
-      builds = (data.builds || []).slice().sort((x, y) => String(x.display_repo || x.repo_key).localeCompare(String(y.display_repo || y.repo_key)));
+      builds = (Array.isArray(data) ? data : (data.entries || data.builds || [])).slice().sort((x, y) => String(x.display_repo || x.repo_key).localeCompare(String(y.display_repo || y.repo_key)));
       const params = new URLSearchParams(location.search);
       const qa = params.get("a") || "", qb = params.get("b") || "";
       if (qa) comboA.setByKey(qa);
