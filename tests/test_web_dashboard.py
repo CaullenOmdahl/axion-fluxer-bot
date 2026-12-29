@@ -428,6 +428,16 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn(b'<optgroup label="GPU Vendor">', html_resp)
         self.assertIn(b'<optgroup label="Shader Pipeline">', html_resp)
 
+    def test_sort_options_include_both_ascending_and_descending_for_every_column(self) -> None:
+        html_resp = handle_request(self.memory, "GET", "/")
+        for opt in (
+            b'value="validated"', b'value="validated_asc"',
+            b'value="fidelity"', b'value="fidelity_asc"',
+            b'value="dmca"', b'value="dmca_desc"',
+            b'value="novel"', b'value="novel_asc"',
+        ):
+            self.assertIn(opt, html_resp)
+
     def test_refresh_endpoint_cooldown_and_dmca_guard(self) -> None:
         import time
 

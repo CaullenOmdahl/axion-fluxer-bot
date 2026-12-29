@@ -385,6 +385,7 @@ def build_dashboard_payload(
             group.sort(
                 key=lambda x: (
                     x.get("verdict") != "UNVALIDATED",
+                    x.get("fidelity") is not None,
                     int(x.get("last_validated_at") or 0),
                     int(x.get("updated_at") or 0),
                     str(x.get("host") or "").lower() in preferred_hosts,
@@ -1879,10 +1880,14 @@ _INDEX_HTML = _compose(r"""<!doctype html>
           </div>
           <button class="btn" id="filterToggleBtn" type="button" aria-expanded="false" aria-controls="filterTray">Filters<span class="filter-cnt" id="filterBadge" hidden>0</span></button>
           <select id="sortBy" aria-label="Sort builds">
-            <option value="validated">Sort: last validated</option>
+            <option value="validated">Sort: newest validated</option>
+            <option value="validated_asc">Sort: oldest validated</option>
             <option value="fidelity">Sort: highest fidelity</option>
+            <option value="fidelity_asc">Sort: lowest fidelity</option>
             <option value="dmca">Sort: lowest DMCA risk</option>
+            <option value="dmca_desc">Sort: highest DMCA risk</option>
             <option value="novel">Sort: most novel code</option>
+            <option value="novel_asc">Sort: least novel code</option>
           </select>
           <button class="btn btn-ghost" id="resetFiltersBtn" type="button" hidden>Reset</button>
         </div>
@@ -2019,11 +2024,26 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       if (animate) runOdometers($("stats"));
     }
 
+    // Every sortable column supports both directions; unscored (null) values always stay at the bottom.
     const SORTS = {
       fidelity: (a, b) => (b.fidelity ?? -1) - (a.fidelity ?? -1),
+      fidelity_asc: (a, b) => (a.fidelity ?? 999) - (b.fidelity ?? 999),
       dmca: (a, b) => (a.dmca_risk ?? 999) - (b.dmca_risk ?? 999),
+      dmca_desc: (a, b) => (b.dmca_risk ?? -1) - (a.dmca_risk ?? -1),
       novel: (a, b) => (b.novel_pct ?? -1) - (a.novel_pct ?? -1),
-      validated: (a, b) => (b.last_validated_at || b.updated_at || 0) - (a.last_validated_at || a.updated_at || 0)
+      novel_asc: (a, b) => (a.novel_pct ?? 999) - (b.novel_pct ?? 999),
+      validated: (a, b) => (b.last_validated_at || b.updated_at || 0) - (a.last_validated_at || a.updated_at || 0),
+      validated_asc: (a, b) => (a.last_validated_at || a.updated_at || 1e15) - (b.last_validated_at || b.updated_at || 1e15)
+    };
+    const SORT_META = {
+      fidelity: ["fidelity", "descending", "fidelity_asc"],
+      fidelity_asc: ["fidelity", "ascending", "fidelity"],
+      dmca: ["dmca", "ascending", "dmca_desc"],
+      dmca_desc: ["dmca", "descending", "dmca"],
+      novel: ["novel", "descending", "novel_asc"],
+      novel_asc: ["novel", "ascending", "novel"],
+      validated: ["validated", "descending", "validated_asc"],
+      validated_asc: ["validated", "ascending", "validated"]
     };
 
     function rowHtml(e, reveal) {
@@ -2184,8 +2204,9 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       const reveal = !hasAnimatedMeters && list.length > 0;
       if (reveal) hasAnimatedMeters = true;
 
+      const activeSortMeta = SORT_META[sortBy] || SORT_META.validated;
       document.querySelectorAll("th[data-sort]").forEach((th) => {
-        if (th.dataset.sort === sortBy) th.setAttribute("aria-sort", sortBy === "dmca" ? "ascending" : "descending");
+        if (th.dataset.sort === activeSortMeta[0]) th.setAttribute("aria-sort", activeSortMeta[1]);
         else th.removeAttribute("aria-sort");
       });
       $("count").textContent = list.length === allEntries.length
@@ -2276,7 +2297,11 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     });
     document.querySelector("thead").addEventListener("click", (ev) => {
       const th = ev.target.closest(".sort") && ev.target.closest("th");
-      if (th) { $("sortBy").value = th.dataset.sort; update(); }
+      if (!th) return;
+      const col = th.dataset.sort;
+      const cur = SORT_META[$("sortBy").value] || SORT_META.validated;
+      $("sortBy").value = cur[0] === col ? cur[2] : col;
+      update();
     });
 
     // The repository name is a real link and serves the keyboard. The rest of the row is a larger
