@@ -1527,39 +1527,43 @@ class AxionBot:
 
             targets.sort(key=_prio)
             logger.info(
-                "Full 16GB fidelity-v3 backfill (%s): refreshing %d/%d active non-mod ledger entries",
+                "Full 16GB fidelity-v3 backfill (%s): refreshing %d/%d active non-mod ledger entries (concurrency=4)",
                 claim_prefix,
                 len(targets),
                 len(entries),
             )
             extra_anchors = self.memory.list_anchors()
-            for entry in targets:
+            sem = asyncio.Semaphore(4)
+
+            async def _run_one(entry: Any) -> None:
                 spec = (entry.url or entry.display_repo or "").strip()
                 if not spec:
-                    continue
+                    return
                 # INVARIANT: claim per-repo AFTER validation completes so a mid-batch redeploy
                 # resumes remaining repos instead of silently skipping the batch.
                 repo_claim = f"{claim_prefix}:{entry.repo_key}"
-                try:
-                    report = await self.validator.validate(
-                        spec,
-                        channel_id="",
-                        deep=True,
-                        deepseek=self.deepseek,
-                        extra_anchors=extra_anchors,
-                        allow_mod_scans=False,
-                    )
-                    self.memory.claim_resumed_once(repo_claim)
-                    logger.info(
-                        "16GB fidelity-v3 backfill done for %s: fidelity=%s settings=%d err=%s",
-                        entry.repo_key,
-                        report.fidelity_score,
-                        len(report.default_settings or []),
-                        bool(report.error),
-                    )
-                except Exception:
-                    logger.exception("16GB fidelity-v3 backfill failed for %s", entry.repo_key)
-                await asyncio.sleep(1.0)
+                async with sem:
+                    try:
+                        report = await self.validator.validate(
+                            spec,
+                            channel_id="",
+                            deep=True,
+                            deepseek=self.deepseek,
+                            extra_anchors=extra_anchors,
+                            allow_mod_scans=False,
+                        )
+                        self.memory.claim_resumed_once(repo_claim)
+                        logger.info(
+                            "16GB fidelity-v3 backfill done for %s: fidelity=%s settings=%d err=%s",
+                            entry.repo_key,
+                            report.fidelity_score,
+                            len(report.default_settings or []),
+                            bool(report.error),
+                        )
+                    except Exception:
+                        logger.exception("16GB fidelity-v3 backfill failed for %s", entry.repo_key)
+
+            await asyncio.gather(*(_run_one(entry) for entry in targets))
         except Exception:
             logger.exception("backfill_fidelity_16gb failed")
 

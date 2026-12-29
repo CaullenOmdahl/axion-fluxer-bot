@@ -211,7 +211,7 @@ class InvestigateTests(unittest.IsolatedAsyncioTestCase):
             await client.investigate("s", "u", tools, execute, "report", 10, 60)
         await client.close()
         self.assertEqual(seen, ["search_many", "read_many", "report"])
-        self.assertEqual(requests[0]["reasoning_effort"], "high")
+        self.assertEqual(requests[0]["reasoning_effort"], "low")
         self.assertTrue(requests[0]["parallel_tool_calls"])
         tool_msgs = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
         self.assertEqual([m["tool_call_id"] for m in tool_msgs], ["a", "b"])

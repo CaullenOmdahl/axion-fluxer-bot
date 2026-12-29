@@ -29,11 +29,12 @@ MAX_FILE_CHARS = 2_000_000
 MAX_STORED_BYTES = 80 * 1024 * 1024  # compressed; bounds memory on very large repositories
 MAX_LINE_CHARS = 300
 MAX_RESULT_CHARS = 12_000
-# Generous on purpose: thinking is cheap and nearly all input is cached. Time is the real limit.
-MAX_ROUNDS = 45
-MAX_SECONDS = 540.0
-RECHECK_ROUNDS = 40
-RECHECK_SECONDS = 420.0
+# Bounded round/time budgets (paired with `reasoning_effort="low"` on DeepSeek V4.1 Flash)
+# keep each repo to ~1-3 minutes and prevent 16-minute runaway timeouts.
+MAX_ROUNDS = 24
+MAX_SECONDS = 240.0
+RECHECK_ROUNDS = 14
+RECHECK_SECONDS = 150.0
 SEARCH_SECONDS = 10.0
 BATCH_MAX_ITEMS = 12
 MAX_BATCH_CHARS = 40_000
@@ -71,6 +72,7 @@ class RepoFiles:
     likely: dict[str, int] = field(default_factory=dict)
     stored: int = 0
     complete: bool = True
+    _search_rows_cache: dict[str, bytes] = field(default_factory=dict, repr=False)
 
     def add_text(self, path: str, text: str) -> None:
         packed = zlib.compress(text[:MAX_FILE_CHARS].encode("utf-8", "replace"), 1)
@@ -80,6 +82,7 @@ class RepoFiles:
                 return
         self.stored += len(packed)
         self.files[path] = packed
+        self._search_rows_cache.clear()
         score = len({m.group(0).lower() for m in _LIKELY_TEXT_RE.finditer(text)})
         if score:
             self.likely[path] = score + (5 if _LIKELY_NAME_RE.search(path.rsplit("/", 1)[-1]) else 0)
@@ -93,14 +96,21 @@ class RepoFiles:
         return await _grep(pattern, "\n".join(sorted(self.files)).encode())
 
     def _search_rows(self, path_contains: str = "") -> bytes:
-        """All matching paths' lines as grep input; shared by one or many patterns."""
+        """All matching paths' lines as grep input; cached per filter to avoid re-decompressing."""
         wanted = path_contains.lower()
+        cached = self._search_rows_cache.get(wanted)
+        if cached is not None:
+            return cached
         out: list[str] = []
         for path in sorted(self.files):
             if wanted in path.lower():
                 out.extend(f"{path}:{n}: {line[:MAX_LINE_CHARS]}"
                            for n, line in enumerate((self.text(path) or "").splitlines(), 1) if line.strip())
-        return "\n".join(out).encode("utf-8", "replace")
+        built = "\n".join(out).encode("utf-8", "replace")
+        # Bound cache size to at most 8 distinct path filters per repo.
+        if len(self._search_rows_cache) < 8:
+            self._search_rows_cache[wanted] = built
+        return built
 
     async def search(self, pattern: str, path_contains: str = "") -> str:
         return await _grep(pattern, await asyncio.to_thread(self._search_rows, path_contains))

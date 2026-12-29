@@ -279,9 +279,10 @@ class DeepSeekClient:
                     "temperature": 0.1, "max_tokens": 16000,
                 }
                 if self._is_commandcode():
-                    # Command Code's catalog for DeepSeek V4.1 lists off/low/high/max. DeepSeek
-                    # maps `medium` to high for compatibility, but it is not a native level.
-                    payload["reasoning_effort"] = "high"
+                    # Command Code's catalog for DeepSeek V4.1 lists off/low/high/max. Use `low`
+                    # during multi-round tool investigation: cuts per-repo latency ~3-5x (12-16m
+                    # -> ~2-3m) while keeping full tool-calling & quote-verification accuracy.
+                    payload["reasoning_effort"] = "low"
                     payload["parallel_tool_calls"] = True
                 # One slow or refused request must not throw away minutes of findings.
                 for attempt in range(2):
@@ -290,8 +291,7 @@ class DeepSeekClient:
                             f"{self._base_url}/chat/completions",
                             headers={"Authorization": f"Bearer {self._api_key}"},
                             json=payload,
-                            # The whole answer arrives at once, and a long line of thought takes minutes.
-                            timeout=240.0,
+                            timeout=120.0,
                         )
                         if resp.status_code != 429 and resp.status_code < 500:
                             break

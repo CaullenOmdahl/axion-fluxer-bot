@@ -3149,6 +3149,9 @@ class PublicRepoValidator:
                 and not primary_compat.get("offline_inferred", False)
             ):
                 continue
+            compat_claim = f"compat-meta-v{platform_compat.COMPAT_SCHEMA_VERSION}:{entry.repo_key}"
+            if hasattr(self._cache_store, "has_resumed_once") and self._cache_store.has_resumed_once(compat_claim):
+                continue
             targets.append((entry, [(ck, d, rep) for ck, _sha, d, rep in selected]))
 
         if not targets:
@@ -3167,6 +3170,10 @@ class PublicRepoValidator:
                 ok = await self._backfill_one_active_repo(
                     entry, entry_rows, per_repo_timeout=per_repo_timeout,
                 )
+                if hasattr(self._cache_store, "claim_resumed_once"):
+                    self._cache_store.claim_resumed_once(
+                        f"compat-meta-v{platform_compat.COMPAT_SCHEMA_VERSION}:{entry.repo_key}"
+                    )
                 await asyncio.sleep(0.15)
                 return ok
 
