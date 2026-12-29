@@ -1,57 +1,121 @@
 # Axion Fluxer Bot & Validator
 
-Open-source moderation, help-desk, and public repository validation bot for Fluxer communities.
+Open-source moderation, help-desk, public repository validation bot, and live ecosystem ledger ([builds.dumawtf.com](https://builds.dumawtf.com)) for Fluxer communities.
 
-Published publicly for full transparency into how **`Axion Validator` (`!validate`)** scores repositories, checks DMCA/license hygiene, and measures shared source LOC.
+Published publicly for full transparency into how **`Axion Validator` (`!validate`)** scores launch fidelity, audits DMCA/license/security hygiene, checks platform compatibility, and computes engine-only codebase lineage.
 
-## Axion Validator (`@Axion !validate <repo>`)
+## Public Web Dashboard ([builds.dumawtf.com](https://builds.dumawtf.com))
 
-Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owner/repo[/tree/branch]`), **GitLab** (`https://gitlab.com/group/[subgroup/]repo[/-/tree/branch]`, plus self-hosted `gitlab.*` instances), **Forgejo/Gitea** hosts (**Codeberg** `codeberg.org`, **Codefloe** `codefloe.com`, etc.), and **Radicle** (`https://radicle.network/nodes/<seed>/rad:<rid>` including URL-encoded `rad%3A...` links, `https://app.radicle.xyz/nodes/<seed>/rad:<rid>`, `https://<seed>/rad:<rid>`, or bare `rad:<rid>` with automatic multi-seed discovery across `seed.radicle.xyz`, `oak.radicle.garden`, `iris.radicle.xyz`, etc.).
+Served directly by `bot/web_dashboard.py`:
+
+- **`/`** — Searchable, multi-column sortable build ledger with OS, GPU vendor, graphics API, and verdict filters, automatic cross-host same-slug mirror collapsing, preserved snapshot reports for archived or `dmca_removed` repositories, and a public submission box with live FIFO queue-position tracking (`/api/submit/status`).
+- **`/report/<repo>`** — Canonical per-build audit report showing line-quoted launch settings, DMCA/license/trust findings, release provenance, `v5` OS/GPU compatibility matrix, and an interactive `v3` codebase composition donut.
+- **`/lineage`** — Interactive ecosystem genealogy tree spanning Core Families, Partial overlap builds, and Independent / Clean-Room repositories.
+- **`/compare`** — Side-by-side Project A vs Project B diff view comparing scores, OS/GPU compatibility, all 18 canonical launch settings (with a diff-only toggle), and lineage composition.
+- **Public JSON endpoints:** `/api/builds`, `/api/builds/detail?repo=<key>`, `/api/lineage`, `/api/submit/status`, `/healthz`.
+
+## Axion Validator (`@Axion !validate [--dev] [--mod|--runner] <repo>`)
+
+Supports **GitHub** (`owner/repo`, `owner/repo@branch`, `https://github.com/owner/repo[/tree/branch]`, with automatic rename/relocation tracking), **GitLab** (`https://gitlab.com/group/[subgroup/]repo[/-/tree/branch]`, plus self-hosted `gitlab.*` instances), **Forgejo / Gitea** hosts (**Codeberg** `codeberg.org`, **Codefloe** `codefloe.com`, `git.gtahub.st`, and self-hosted instances), and **Radicle** (`https://radicle.network/nodes/<seed>/rad:<rid>` including URL-encoded `rad%3A...` links, `https://app.radicle.xyz/nodes/<seed>/rad:<rid>`, `https://<seed>/rad:<rid>`, or bare `rad:<rid>` with automatic multi-seed discovery).
+
+- **Source resolution (`bot/source_resolver.py`):** If the default branch is a landing page with `0` source files, the validator automatically inspects other branches, public Release source archives, and linked mirror/upstream repositories (1 hop max). Repositories that still contain `0` source files report **`N/A (No source code)`** and **`WARN`** (never a false `100/100 PASS`).
+- **Queue feedback:** Concurrent submissions enter a FIFO queue and report an explicit **Queued** status with live queue position rather than dropping requests or prompting users to resubmit.
+- **Result caching:** A commit never changes, so finished results do not expire with time. Cached results are refreshed only when a repository gets a new commit, its metadata or comparison anchor changes, or the scoring rules/prompts change. Unfinished parts are retried on the next request while completed parts are kept.
 
 ### Deterministic Scoring Rubric (`bot/repo_validator.py`)
 
-1. **Hardware Fidelity (`100/100` → `0/100`):**
-   - Scores the picture quality a **new user gets on first launch**, not every option in the code. Where a preset depends on the card, a 12 GB card is assumed, and the result card says so.
-   - An AI investigates the whole repository with read-only tools (list, search, read) and reports the settings in force (`bot/default_settings.py`). It follows launchers, scripts, first-run presets and the project's own meaning of names such as "performance".
-   - Every value must quote real lines of the repository, and every penalty needs a second, separate check. A value whose size the code never states is listed but not scored.
-   - Fixed prices, so equal builds get equal scores:
-     - Render scale: below `0.66` **`-10`**, `0.50` or less **`-20`**, `0.34` or less **`-30`**. `0.67` (1440p to 4K) is console level.
-     - Dropped texture levels or blurrier texture bias: **`-20` per level** (cap `-40`). Half-size textures `-20`, quarter-size `-30`.
-     - Texture size limit `-15`/`-30`, small texture memory budget `-10`/`-20`, shorter detail distance `-10`/`-20`, lower effect quality `-5` to `-15`, half-size interface `-10`.
-     - Ray tracing off **`-15`**, frame generation on **`-25`**.
-   - Hardcoded cheats in sampled files (`skip_draw = true`, `force_low_res = true`, `fps_multiplier >= 2`): **`-20` each** (cap `-60`).
-   - When the settings cannot be read or none are found, the score is **`N/A`**, never a false `100/100`. A possible reduction that the second check cannot confirm is also shown as **`N/A`** rather than scored.
-   - Results never expire with time, because a commit never changes. A stored result is used until the repository gets a new commit, its details change, a comparison repository changes, or the scoring rules or prompts change. Parts that failed or could not be settled are tried again on the next request; finished parts are kept.
-   - Repositories with `0` source code files report **`N/A (No source code)`** and **`WARN`** (never a false `100/100 PASS`).
-   - If the default branch is a landing page with `0` source files, the validator automatically inspects other branches to find and audit the real source branch.
+#### 1. Hardware Fidelity (`100/100` → `0/100`, 16 GB card baseline, `bot/default_settings.py`)
 
-2. **DMCA Risk (`0/100` → `100/100`):**
-   - Starts at `0/100` (100% clean-room zero risk) and scales up to `100/100` (clear violation):
-     - The commercial game named anywhere (file names, code, comments, docs, repository name or description): **automatic `100` (`FAIL`)**. This reads the whole repository, not the sample, and says so when some files could not be read.
-     - Tracked proprietary binaries, game archives, captures, keys, or SDK files (`.dll`, `.exe`, `.xvd`, `.xex`, `.rpf`, `.pak`, `.dds`, `.bik`/`.bk2`, `prod.keys`, etc.): **`+35` each (`FAIL`)**.
-     - Tracked `bcpack` decode tables alone: **`+15` (`WARN`-only)** — attributed to **Microsoft**.
-     - License conflicts (non-copyleft repo referencing `GPL`/`LGPL`/`AGPL` in manifests): **`+25` (`FAIL`)**. Repos are validated against their **own** declared SPDX license.
-   - Clean-room HLE/loader source files (`.rs`, `.py`, `.ts`, `.js`, `.go`, `.zig`, `.md`) are not falsely flagged as proprietary binary dumps.
-   - Attributes DMCA risk to **Microsoft** (platform/SDK/tables) or **Publisher** (game assets).
+- Scores the picture quality a **new user gets on a fresh launch**, before changing any setting. Where a first-run preset chooses a profile from GPU memory, a **16 GB card** is assumed and cited.
+- A read-only AI investigator (`list_files`, `search_many`, `read_many`) inspects the whole repository and extracts raw values across **18 canonical launch-setting kinds**. Every reported value must quote exact lines from the repository, and every penalty requires a second, separate verification pass. Unconfirmed reductions are marked unsettled (`N/A`) rather than scored.
+- Pure-Python pricing (`default_settings.price()`) is decoupled from raw `DefaultSetting.value` extractions via separate `_SETTINGS_RULES` and `_PRICE_RULES` digests, so changing weights re-prices all cached builds offline with **zero LLM calls**:
+  - `render_scale`: `< 0.66` **`-10`**, `<= 0.505` **`-20`**, `<= 0.34` **`-30`** (`0.67` / 1440p→4K is console level `0`).
+  - `mip_skip`: **`-20` per dropped top texture level** (cap **`-40`**).
+  - `mip_bias`: **`-20` per unit of positive bias** (cap **`-40`**; `<= 0.1` ignored as imperceptible).
+  - `dynamic_mip_thinning` (automatic runtime VRAM-pressure mip drops such as `band_drop` / `adaptive_drop`): **`-10` per level** (`-5` minimum, cap **`-25`**).
+  - `secondary_mip_bias` (console upscaler word-12 LOD bias): softened **`-5`**, ignored/dropped **`-15`**.
+  - `texture_scale`: `< 0.99` **`-10`**, `<= 0.50` **`-20`**, `<= 0.25` **`-30`**.
+  - `texture_max_size`: `< 4096 px` **`-15`**, `<= 1024 px` **`-30`**.
+  - `texture_budget_mb`: `< 2048 MB` **`-10`**, `< 1024 MB` **`-20`**.
+  - `detail_distance`: `< 0.99` **`-10`**, `<= 0.50` **`-20`**.
+  - `effect_scale` (shadows/reflections/effects lowered below game requests): `< 0.99` **`-5`**, `<= 0.50` **`-10`**, `<= 0.25` **`-15`**.
+  - `ui_scale` (`< 0.99`): **`-10`**; `console_profile` (defaults to Series S tier): **`-10`**; `anisotropy_override` (`< 0` lowered/disabled): **`-10`** (forced positive override such as `16x` = `0`).
+  - `ray_tracing` off at launch: **`-15`**; `rt_completeness` (runtime drops/masks BVH/BLAS geometries): **`-10`**.
+  - `frame_generation` on at launch: **`-25`**; `mip_streaming_throttle` active by default: **`-5`**; `shader_replacements` active by default: **`-5`**.
+- **Deterministic tree & code deductions:**
+  - Tracked replacement-shader or replacement-asset bundles (`shaders/replace/`, `shader-replace/`, `asset-replace/`, `texture-replace/`, etc., excluding test/fixture/doc paths): **`-5`** (`1–10` files), **`-15`** (`11–50`), **`-20`** (`51–150`), **`-25`** (`>150`), without double-charging the LLM `shader_replacements` setting.
+  - Hardcoded downscale/FPS cheats (`skip_draw = true`, `force_low_res = true`, `fps_multiplier >= 2`, hardcoded scale `< 0.66`): **`-20` each** (cap **`-60`**).
+  - Hardcoded frame-gen/upscaling defaults in sampled code: **`-25` each** (cap **`-50`**); warning-level knobs: **`-5` each** (cap **`-15`**); warning-level parity clamps: **`-10` each** (cap **`-40`**).
+- **Mods & unverified builds:** Repositories whose launch settings cannot be read or verified report **`N/A`** fidelity (never a false `100/100`). Auto-detected (or `--mod`) mods/plugins also report **`N/A`** fidelity and instead receive a dedicated **Security / Malware Risk (`0/100` → `100/100`)** score (`+45` per malware/obfuscation/credential-stealer `FAIL`; `+20` per capability/prebuilt-binary/hook `WARN`, capped at `40`).
 
-3. **Line-Verified Shared LOC (`Codebase Overlap`):**
-   - Compares actual source code files only (excluding `LICENSE`, `README.md`, images, `.txt`) against **Vodka** (`skuza-oss/vodka`), **Larp** (`larp-more-better/larp-more-better`), and any **advertised upstream fork parent**.
-   - A built-in anchor that is no longer online is compared through saved line hashes (`bot/anchor_snapshot.py`), which hold no source code.
-   - Exact Git blob-SHA matches count as `100%` shared; modified files matching normalized paths (handling nested directories and renamed crate prefixes) have their top 12 largest files fetched and **line-diffed** (ignoring blank lines, comments, and bare `{}` syntax).
+#### 2. DMCA Risk & License Hygiene (`0/100` → `100/100`)
 
-4. **Whole-Repo Trust Surface, Release Provenance & Platform Compatibility (`bot/platform_compat.py`):**
-   - **Whole-repo security & capability audit:** Scans every unpacked text file in the repository (not just the 8–20 file sample) for high-privilege capabilities — including **Detached Background Workers** (`CREATE_NO_WINDOW` / post-exit helpers), **Admin / Driver Mutation** (UAC elevation, `NvAPI_DRS_SetSetting`, `HKLM` writes), **Self-Updaters / Binary Fetchers**, **Native DLL/ASI**, **Memory / Hooks**, and **Release Provenance** (`CI-Automated Releases` vs `Owner-Built Releases (Outside CI)` vs `Source / Local Build`).
-   - **Platform & Hardware Compatibility Matrix:** Deterministically detects host OS support (**Windows Native**, **Linux Native ELF** vs **Linux via Wine/Proton Wrapper**, **macOS Native Metal**), GPU vendor support (**NVIDIA**, **AMD**, **Intel**, **Apple Silicon** — including single-vendor lock-in vs multi-engine support), graphics APIs (`D3D12`, `Vulkan`, `Metal`, `AMD Direct DRM`), SDK upscalers (`DLSS`, `FSR`, `XeSS`, `MetalFX`), and VRAM floor (`8 GB Series S` profile vs `12 GB+`), with dashboard filters (`#osFilter`, `#gpuFilter`).
+Calibrated to public Nov–Dec 2026 `github/dmca` notices. Starts at `0/100` (clean-room baseline):
 
-5. **Where results appear:**
-   - In a channel, a short card shows the scores, verdict and main points. A thread on it holds the full report: every topic at full length and up to 150 findings, with the number left out stated.
-   - Where threads are not possible (direct messages, inside a thread, missing permission), one card shows the complete text instead, or the report follows in the messages below it when it is too long for one card.
+- **`100/100` (`FAIL`, proven takedown triggers):**
+  - The commercial game named anywhere across the entire unpacked repository (`bot/name_scan.py`, noting when any files could not be read).
+  - Crediting or linking previously DMCA-removed upstream repositories in `README` / `CREDITS` / `NOTICE` / `THIRD-PARTY` docs.
+  - Citing a leaked commercial build version explicitly named in DMCA filings.
+  - Repositories confirmed removed by DMCA takedown (e.g. HTTP 451 / `dmca_removed` ledger state, always floored at `FAIL`).
+- **Tiered risk points (capped at `95`):**
+  - Tracked proprietary game/console assets, dumps, bootroms, or keys (`.xvd`, `.xex`, `.rpf`, `.dds`, `.bik`/`.bk2`, `.wem`/`.bnk`, `prod.keys`, `title.keys`, `bootrom`, `game_dumps`, etc.): **`+60` each (`FAIL`)**.
+  - Committed screenshot/capture media (`captures/`, `screenshots/`, `ingame*`, etc.): **`+35` (`WARN`, grouped)**.
+  - "Bring your own files" / single-build setup wording in docs: **`+25` (`WARN`)**.
+  - Copyleft license conflict (non-copyleft repo referencing `GPL`/`LGPL`/`AGPL` in manifests): **`+25` (`FAIL`)**. Repositories are validated against their own declared license; custom/source-available root `LICENSE` / `LICENCE` / `COPYING` files (including GitHub `NOASSERTION`) do not trigger false missing-license warnings.
+  - Tracked Microsoft `BCPack` decode tables: **`+20` (`WARN`-only)**.
+  - SDK/codename/header path fingerprints (`d3d12_xs.h`, `xg_xs.h`, `dstorage_xs.h`, `gdkx`, `scarlett`, etc., skipping clean-room `.rs`, `.py`, `.ts`, `.js`, `.go`, `.zig`, `.md` sources): **`+15` (`WARN`-only)**.
+  - Grouped prebuilt host binaries, compiled shaders, or archives (`.dll`, `.exe`, `.dxil`, `.spv`, `.zip`, etc. — exempting synthetic test/benchmark shaders and compiled shaders paired with matching source in-tree) or opaque `.bin` data tables (exempting benign UI font/glyph/icon/palette `.bin` files): **`+10` (`WARN`-only)**.
 
-5. **Security & External-Guild Isolation:**
-   - **Public-only:** repositories are read without credentials and private repos are rejected. One exception: the project's own repositories, listed in `VALIDATE_OWN_REPOS`, can be checked by anyone who may use `!validate` even while they are private, so that people can vet code they cannot read. Results are shown unedited. The bot's token is sent only to GitHub and is never used for another repository.
-   - **External Fluxer servers:** only `@Axion !validate <repo>` is enabled (restricted to `Helper`, `Moderator`, `Admin`, `Lead Dev`, `Veteran Tester`, or the bot owner). Zero auto-moderation, strikes, or admin tools run in external servers.
+#### 3. Engine-Only Codebase Overlap, Genealogy (`v3` Composition) & `RepoFacts` v3 (`bot/lineage.py`, `bot/repo_facts.py`)
+
+- Compares actual engine source files (`8 MiB` per-file ceiling) against the **Core Family & Branch Backbone**:
+  - **VIctory** (`Marvisak/VIctory`) → **hyphenn** (`fxceless/victory-fork`) → **ReVIctory** (`ReTerryDavis/ReVIctory`)
+  - **VIctory** → **Larp** (`larp-more-better/larp-more-better` / `larpcity/larp`) → **Vodka** (`skuza-oss/vodka`) & **Kelvaroq** (`fablinoo/kelvaroq`, sibling of Vodka under Larp)
+  - **Leonida** (`ItsNotRexed/Leonida`)
+  - **xcl** (`ivall/xcl` / `xcl-dev/xcl`)
+  - **Xbox2Windows** (`R0Y00/Xbox2Windows`)
+  - **TuxBox** (`brcly/TuxBox`)
+  - **Kelvaroq (Archive Rust)** (`stellarr-studio/kelvaroq`)
+  - Plus any **advertised upstream fork parent** and persistent custom `!anchor` repositories.
+- **Engine-only exclusions:** Excludes both vendored third-party directories (`third_party/`, `vendor/`, `external/`, `deps/`, `node_modules/`, etc.) and prebuilt/generated replacement-shader/asset dump trees (`shaders/replace/`, `shaders/disabled/`, `shader-replace/`, `asset-replace/`, etc.) so multi-megabyte shader dumps never hijack runtime engine pedigree.
+- **Matching & `v3` 100% composition:**
+  - Exact Git blob SHAs count as `100%` shared.
+  - Modified files match by normalized path (handling nested subtrees and renamed crate prefixes, **`>= 15%`** line threshold) and unique non-generic basename fallback for moved files (**`>= 25%`** threshold), ignoring blank lines, comments, and bare `{}` syntax (top 40 largest modified files fetched during live scans; full source tree fingerprinted in `RepoFacts`).
+  - Produces an exclusive, non-double-counted **100% per-generation `v3` composition** where `Original code % == round(novel_pct, 1)`. Repositories with `5%–14.9%` overlap are classified as **Partial overlap** (never mislabeled **Independent / Clean-Room**).
+- **Offline `AnchorSnapshot` & persistent `RepoFacts` v3 (`RF03`):**
+  - Built-in anchors that are no longer online are compared through saved line hashes (`bot/anchor_snapshot.py`), which hold zero source code.
+  - Audited commits persist compact binary **`RepoFacts` v3** files (`.rf3` delta-varint line-ID counts backed by a shared append-only 8-byte `blake2b` dictionary `line_dict.bin`, holding zero raw source text), allowing `recompute_all_from_facts_async()` to recompute the entire ledger in seconds after rule, weight, anchor, or lineage updates with **zero Git clones, zero forge API calls, and zero LLM calls**.
+
+#### 4. Whole-Repo Trust Surface, Release Provenance & Platform Compatibility (`v5`, `bot/platform_compat.py`)
+
+- **Whole-repo security & capability audit:** Scans every unpacked runtime file (not just an 8–20 file sample) for high-privilege capabilities — **Native DLL/ASI**, **Memory / Hooks**, **Detached Background Workers**, **Admin / Driver Mutation**, **Self-Updaters / Binary Fetchers**, **Outbound Network**, **Shell / Subprocess**, and **Prebuilt Binaries** — alongside **Release Provenance** (`CI-Automated Releases`, `Owner-Built Releases (Outside CI)`, or `Source / Local Build`).
+- **Platform & Hardware Compatibility Matrix (`COMPAT_SCHEMA_VERSION = 5`):** Deterministically detects host OS (**Windows Native**, **Linux Native ELF** vs **Linux via Wine/Proton Wrapper**, **macOS Native Metal**), GPU vendors (**NVIDIA**, **AMD**, **Intel**, **Apple Silicon** — including Wave32 vs Wave64-only shader pipeline gates and single-vendor `nvidia_lock` detection that ignores prose/i18n tooltips and optional DLSS/NVAPI helpers), graphics APIs (`D3D12`, `Vulkan`, `Metal`, `AMD Direct DRM`), upscalers (`DLSS`, `DLSS-FG`, `DLSS-RR`, `FSR`, `FSR-FG`, `XeSS`, `MetalFX`), and VRAM floor (`8 GB Series S` profile vs `12 GB+`).
+
+## Fluxer Commands & Result Delivery
+
+Prefix commands with `@Axion` in external servers:
+
+- **`!validate [--dev] [--mod|--runner] <repo>`** — Audit a public repository (pass `--dev` for remediation notes, or override mod/runner auto-detection).
+- **`!anchor <list|add|remove>`** — List built-in and custom overlap anchors, or manage custom anchors *(Moderator / Admin / Lead Dev)*.
+- **`!ledger <list|show|status|link>`** — Inspect tracked repositories, update lifecycle states (`active`, `dmca`, `relocated`, `archived`, `private`, `unreachable`), or link relocated/moved repos.
+- **`!help`** — Display command help.
+
+**Where results appear:**
+- In a channel, a compact summary card shows scores, verdict, and key points, with a thread holding the full report (up to 150 findings, noting any omitted count).
+- Where threads are unavailable (DMs, nested threads, or missing permissions), the full report is sent inline across one or more cards.
+
+## Security & External-Guild Isolation
+
+- **Public-only:** Repositories are fetched without credentials and private repositories are rejected. One exception: repositories listed in `VALIDATE_OWN_REPOS` can be checked by authorized `!validate` users even while private so reviewers can vet code they cannot read; results are published unedited and the GitHub token is never sent to any other host or repository.
+- **External Fluxer servers:** Only the validation suite (`!validate`, `!anchor`, `!ledger`, `!help`) is active (gated to `Helper`, `Moderator`, `Admin`, `Lead Dev`, `Veteran Tester`, or the bot owner). Zero auto-moderation, strikes, or admin tools run in external servers.
 
 ## Running Tests
+
+```bash
+PYTHONPATH=. pytest -q
+```
+
+Or with the standard library runner:
 
 ```bash
 python3 -m unittest discover -s tests -v
