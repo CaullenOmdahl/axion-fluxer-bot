@@ -2886,10 +2886,12 @@ class PublicRepoValidator:
                     cache_key, json.dumps(data, ensure_ascii=False, separators=(",", ":")),
                 )
                 if changed and hasattr(self._cache_store, "_conn"):
+                    from .repo_ledger import canonical_key_from_parts
+
                     rk, _, _, _ = canonical_key_from_parts(host or report.host, report.repo or repo, report.url)
                     fid = None if (report.is_mod or report.fidelity_unverified) else report.fidelity_score
                     self._cache_store._conn.execute(
-                        "UPDATE repo_ledger SET fidelity = ? WHERE repo_key = ?",
+                        "UPDATE repo_ledger SET last_fidelity = ? WHERE repo_key = ?",
                         (fid, rk),
                     )
                     self._cache_store._conn.commit()
@@ -2907,6 +2909,8 @@ class PublicRepoValidator:
             and hasattr(self._cache_store, "update_validation_cache_payload")
         ):
             return 0
+
+        from .repo_ledger import canonical_key_from_parts
 
         repaired = 0
         for cache_key, host, repo, _branch, _head_sha, payload, _stored_at in self._cache_store.iter_validation_cache_entries():
@@ -2930,20 +2934,24 @@ class PublicRepoValidator:
                         and "No standard SPDX license detected" in f.detail
                     )
                 ]
-                if len(report.findings) == before:
-                    continue
-                data["report"] = _validation_report_to_dict(report)
-                self._cache_store.update_validation_cache_payload(
-                    cache_key, json.dumps(data, ensure_ascii=False, separators=(",", ":")),
-                )
+                payload_changed = len(report.findings) != before
+                if payload_changed:
+                    data["report"] = _validation_report_to_dict(report)
+                    self._cache_store.update_validation_cache_payload(
+                        cache_key, json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                    )
+                ledger_changed = False
                 if hasattr(self._cache_store, "_conn"):
                     rk, _, _, _ = canonical_key_from_parts(host or report.host, report.repo or repo, report.url)
-                    self._cache_store._conn.execute(
-                        "UPDATE repo_ledger SET verdict = ? WHERE repo_key = ?",
-                        (report.overall_status, rk),
+                    cur = self._cache_store._conn.execute(
+                        "UPDATE repo_ledger SET last_verdict = ? WHERE repo_key = ? AND last_verdict != ?",
+                        (report.overall_status, rk, report.overall_status),
                     )
-                    self._cache_store._conn.commit()
-                repaired += 1
+                    if cur.rowcount:
+                        self._cache_store._conn.commit()
+                        ledger_changed = True
+                if payload_changed or ledger_changed:
+                    repaired += 1
             except Exception as exc:
                 logger.warning("Custom license warning repair skipped %s: %s", repo, exc)
         if repaired:
