@@ -1298,6 +1298,7 @@ class AxionBot:
             self.validator.backfill_offline_cache_metadata()
             await self.validator.backfill_active_repo_metadata()
             await self.backfill_missing_anchors()
+            await self.backfill_fidelity_v2()
             self.queue_all_known_upstreams()
 
     def _seed_local_reports(self) -> None:
@@ -1466,6 +1467,77 @@ class AxionBot:
                 await asyncio.sleep(0.5)
         except Exception:
             logger.exception("backfill_missing_anchors failed")
+
+    async def backfill_fidelity_v2(self) -> None:
+        """One-shot targeted backfill for the v2 extended fidelity rubric.
+
+        Re-validates key active Vodka-lineage forks, PengVIn/WingVIn, Tequila/Kelvaroq/Larp,
+        and Axion builds silently (zero chat spam) so their reports reflect dynamic mip thinning,
+        console tier defaults, sampler overrides, RT completeness, and shader replacements.
+        """
+        try:
+            if not self.deepseek.enabled:
+                return
+            claim_key = "fidelity-v2-targeted-backfill:2026-12-29"
+            if not self.memory.claim_resumed_once(claim_key):
+                return
+
+            # Targeted substrings matching key active builds across Vodka forks, PengVIn/WingVIn, and Axion.
+            needles = (
+                "vodka",
+                "pengvin",
+                "wingvin",
+                "tequila",
+                "kelvaroq",
+                "larpcity",
+                "larp-more-better",
+                "victory-bogdy",
+                "axionruntime/axion",
+                "polka-port/polka",
+                "moth6/shotglass",
+                "getmoonshine/moonshine",
+                "niansi12580/kestrel-next",
+            )
+            entries = self.memory.list_ledger_entries(status="active", limit=200)
+            targets = [
+                e for e in entries
+                if any(n in (e.repo_key or "").lower() or n in (e.display_repo or "").lower() for n in needles)
+            ]
+            if not targets:
+                return
+
+            logger.info(
+                "Targeted fidelity-v2 backfill (%s): refreshing %d/%d active ledger entries",
+                claim_key,
+                len(targets),
+                len(entries),
+            )
+            extra_anchors = self.memory.list_anchors()
+            for entry in targets:
+                spec = (entry.url or entry.display_repo or "").strip()
+                if not spec:
+                    continue
+                try:
+                    report = await self.validator.validate(
+                        spec,
+                        channel_id="",
+                        deep=True,
+                        deepseek=self.deepseek,
+                        extra_anchors=extra_anchors,
+                        allow_mod_scans=False,
+                    )
+                    logger.info(
+                        "Targeted fidelity-v2 backfill done for %s: fidelity=%s settings=%d err=%s",
+                        entry.repo_key,
+                        report.fidelity_score,
+                        len(report.default_settings or []),
+                        bool(report.error),
+                    )
+                except Exception:
+                    logger.exception("Targeted fidelity-v2 backfill failed for %s", entry.repo_key)
+                await asyncio.sleep(1.0)
+        except Exception:
+            logger.exception("backfill_fidelity_v2 failed")
 
 
 async def _amain() -> None:

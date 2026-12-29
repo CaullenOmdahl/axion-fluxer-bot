@@ -40,7 +40,12 @@ MAX_BATCH_CHARS = 40_000
 
 # Only used to suggest where to start; the model is free to look anywhere.
 _LIKELY_NAME_RE = re.compile(r"config|setting|option|default|launch|preset|registry|graphics|\.env", re.IGNORECASE)
-_LIKELY_TEXT_RE = re.compile(r"render_?scale|resolution_?scale|upscal|mip_?bias|mip_?drop|texture_?(?:quality|detail|scale)", re.IGNORECASE)
+_LIKELY_TEXT_RE = re.compile(
+    r"render_?scale|resolution_?scale|downscale_factor|upscal|mip_?bias|mip_?drop|"
+    r"texture_?(?:quality|detail|scale|sharpness)|band_drop|adaptive_drop|secondary_mip|"
+    r"aniso16|aniso_?16|max_anisotropy|mip_limits|stream_speed|shader_replace|series-s",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -203,8 +208,8 @@ async def _grep(pattern: str, data: bytes) -> str:
 
 KINDS = {
     "render_scale": "share of output WIDTH actually rendered, e.g. 0.67 (native = 1)",
-    "mip_skip": "number of top texture levels dropped (0 = none)",
-    "mip_bias": "texture level bias added; positive = blurrier (0 = none)",
+    "mip_skip": "number of top texture levels dropped statically (0 = none)",
+    "mip_bias": "extra texture level bias added; positive = blurrier (0 = none)",
     "texture_scale": "share of original texture width kept (1 = full)",
     "texture_max_size": "largest allowed texture size in pixels (0 = no limit)",
     "texture_budget_mb": "fixed texture streaming budget in MB (0 = automatic or none)",
@@ -213,6 +218,14 @@ KINDS = {
     "ui_scale": "share of full size at which the interface is drawn (1 = full)",
     "ray_tracing": "1 = the game's own ray tracing left on, 0 = turned off",
     "frame_generation": "1 = on, 0 = off",
+    # Extended fidelity rubric (v2): runtime mip/LOD/sampler/RT/shader behavior missed by static defaults.
+    "dynamic_mip_thinning": "max mip levels dropped automatically at runtime under VRAM/pool pressure (0 = none; e.g. 2 for band_drop/adaptive_drop)",
+    "console_profile": "default console hardware tier: 1 = Series X / full console tier, 0 = Series S / reduced tier (omit if no console selector)",
+    "secondary_mip_bias": "console secondary upscaler LOD bias (word 12) handling: 1 = kept whole (Sharp), 0.5 = softened (+1 level), 0 = ignored/dropped",
+    "anisotropy_override": "0 = game's own anisotropy kept, >0 = forced max anisotropy override (e.g. 16), <0 = lowered/disabled",
+    "mip_streaming_throttle": "1 = runtime throttles/scales mip streaming eligibility or speed-limits mip upgrades by default, 0 = game's own streaming rate",
+    "rt_completeness": "1 = all console RT geometries/instances kept, 0 = runtime drops/masks out unsupported or oversized BVH/BLAS geometries (mask=0 / returns 0)",
+    "shader_replacements": "1 = ships or loads hand-written replacement shaders overriding translated console shaders by default, 0 = translated console shaders only",
 }
 # How each kind is called in the report; projects' own names are cryptic and differ.
 LABELS = {
@@ -220,6 +233,10 @@ LABELS = {
     "texture_scale": "Texture size", "texture_max_size": "Texture size limit", "texture_budget_mb": "Texture memory budget",
     "detail_distance": "Detail distance", "effect_scale": "Shadows and effects", "ui_scale": "Interface size",
     "ray_tracing": "Ray tracing", "frame_generation": "Frame generation",
+    "dynamic_mip_thinning": "Dynamic mip thinning", "console_profile": "Console profile",
+    "secondary_mip_bias": "Upscaler texture sharpness", "anisotropy_override": "Anisotropic filtering",
+    "mip_streaming_throttle": "Mip streaming throttle", "rt_completeness": "Ray tracing completeness",
+    "shader_replacements": "Shader replacements",
 }
 _SYSTEM = (
     "You investigate source code of console-game runtimes. Find out what PICTURE QUALITY a new user gets on a FRESH LAUNCH, "
@@ -228,11 +245,15 @@ _SYSTEM = (
     "showed the project has no such setting (most repositories need only a few batched steps):\n"
     "1. Render scale or upscaler mode, its default, and the number behind a mode name.\n"
     "2. In the same files: texture mip level or detail, mip bias, texture size or budget, detail distance, effect quality, "
-    "interface size, ray tracing, frame generation.\n"
-    "3. Whether a first launch applies a preset, and what that preset changes in the list above.\n"
-    "4. For each value that looks lowered, the code that acts on it.\n"
-    "Leave out everything else: input, audio, language, windows, sharpening, latency, HDR, shader details and extras above the "
-    "game's own quality, such as 'ultra' ray tracing that is off.\n\n"
+    "interface size, ray tracing, frame generation, and default console profile (`series-s` vs `series-x`).\n"
+    "3. Runtime fidelity hooks active by default: dynamic VRAM-pressure mip thinning (`cardmem.rs`, `band_drop`, `adaptive_drop` — "
+    "report the max near/mid mip drop under pressure even when static `texture_detail` is full), sampler secondary upscaler LOD bias "
+    "(word 12 / `LARP_SECONDARY_MIP_BIAS` / `texture_sharpness`) and forced anisotropy (`ASKED_ANISO16`, `max_anisotropy`), "
+    "active mip-streaming throttles (`mip_limits.rs`, `stream_speed.rs` — report 1 only if active by default, NOT if opt-in/title rule), "
+    "RT BVH/BLAS drop paths (`rt.rs` returning 0 or setting TLAS `mask = 0`), and default runtime shader replacements (`shader_replace.rs`).\n"
+    "4. Whether a first launch applies a preset, and what that preset changes in the list above.\n"
+    "5. For each value that looks lowered, the code that acts on it.\n"
+    "Leave out everything else: input, audio, language, windows, sharpening, latency, HDR, and opt-in extras that are off by default.\n\n"
     "MAP. Most of these runtimes are related or built alike, so start here. Names vary, and a project may differ:\n"
     "- `*settings-core/src/registry.rs`: one row per setting: id, section, key, label, when, scope, choices, DEFAULT, then the "
     "environment variable. The default is the last quoted value before that variable, not one of the choices.\n"
@@ -332,6 +353,26 @@ def price(kind: str, value: float) -> tuple[int, str]:
         return (0, "the game's own is kept") if value else (15, "ray tracing off at launch")
     if kind == "frame_generation":
         return (25, "frame generation on at launch") if value else (0, "off")
+    if kind == "dynamic_mip_thinning":
+        return (min(25, max(5, round(10 * value))), f"drops up to {value:g} mip level(s) under pressure") if value > 0 else (0, "none")
+    if kind == "console_profile":
+        return (0, "Series X / full tier") if value >= 0.99 else (10, "defaults to Series S tier")
+    if kind == "secondary_mip_bias":
+        if value >= 0.99:
+            return 0, "console upscaler bias kept"
+        if value >= 0.49:
+            return 5, "upscaler texture bias softened"
+        return 15, "upscaler texture bias dropped (blurrier)"
+    if kind == "anisotropy_override":
+        if value > 0:
+            return 0, f"forced {value:g}x (sharper)"
+        return (0, "game's own") if value >= 0 else (10, "anisotropic filtering lowered/off")
+    if kind == "mip_streaming_throttle":
+        return (5, "throttles mip streaming rate") if value > 0 else (0, "game's own streaming")
+    if kind == "rt_completeness":
+        return (0, "full console RT") if value >= 0.99 else (10, "drops/masks some RT geometries")
+    if kind == "shader_replacements":
+        return (5, "substitutes custom replacement shaders") if value > 0 else (0, "translated shaders only")
     raise ValueError(kind)
 
 
@@ -471,7 +512,7 @@ def _previous_settings_context(
     if not previous:
         return ""
     rows: list[str] = []
-    for setting in previous[:20]:
+    for setting in previous[:25]:
         row = (
             f"- {setting.kind}: {setting.name} = {setting.shown} at {setting.location} "
             f"({setting.effect})"

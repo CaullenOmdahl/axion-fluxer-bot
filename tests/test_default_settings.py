@@ -51,9 +51,18 @@ class CheckTests(unittest.TestCase):
         self.assertEqual((good[0].points, good[0].judged), (0, False))
 
     def test_prices(self) -> None:
-        for kind, value, points in (("render_scale", 0.67, 0), ("render_scale", 0.58, 10), ("render_scale", 0.5, 20),
-                                    ("mip_skip", 1, 20), ("mip_bias", 1, 20), ("mip_bias", -1, 0), ("mip_bias", 0.05, 0), ("mip_skip", 5, 40),
-                                    ("texture_scale", 0.5, 20), ("ray_tracing", 0, 15), ("frame_generation", 1, 25)):
+        for kind, value, points in (
+            ("render_scale", 0.67, 0), ("render_scale", 0.58, 10), ("render_scale", 0.5, 20),
+            ("mip_skip", 1, 20), ("mip_bias", 1, 20), ("mip_bias", -1, 0), ("mip_bias", 0.05, 0), ("mip_skip", 5, 40),
+            ("texture_scale", 0.5, 20), ("ray_tracing", 0, 15), ("frame_generation", 1, 25),
+            ("dynamic_mip_thinning", 0, 0), ("dynamic_mip_thinning", 2, 20), ("dynamic_mip_thinning", 4, 25),
+            ("console_profile", 1, 0), ("console_profile", 0, 10),
+            ("secondary_mip_bias", 1, 0), ("secondary_mip_bias", 0.5, 5), ("secondary_mip_bias", 0, 15),
+            ("anisotropy_override", 16, 0), ("anisotropy_override", 0, 0), ("anisotropy_override", -1, 10),
+            ("mip_streaming_throttle", 0, 0), ("mip_streaming_throttle", 1, 5),
+            ("rt_completeness", 1, 0), ("rt_completeness", 0, 10),
+            ("shader_replacements", 0, 0), ("shader_replacements", 1, 5),
+        ):
             self.assertEqual(price(kind, float(value))[0], points, (kind, value))
 
 
