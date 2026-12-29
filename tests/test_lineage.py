@@ -7,7 +7,14 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from bot.lineage import analyze_repo_lineage, build_exclusive_family_breakdown, build_lineage_payload, compute_closest_relatives
+from bot.lineage import (
+    analyze_repo_lineage,
+    anchor_to_node,
+    build_exclusive_family_breakdown,
+    build_lineage_payload,
+    compute_closest_relatives,
+    node_path,
+)
 from bot.memory import MemoryStore
 from bot.repo_validator import ValidationReport, _validation_report_to_dict
 from bot.web_dashboard import _INDEX_HTML, _LINEAGE_HTML, _REPORT_HTML, handle_request
@@ -436,6 +443,25 @@ class TestLineageAndComposition(unittest.TestCase):
         self.assertNotIn("vodka", by_id)
         self.assertAlmostEqual(by_id["larp"]["pct"], 90.0, places=1)
         self.assertAlmostEqual(by_id["original"]["pct"], 10.0, places=1)
+
+    def test_revictory_pedigree_under_hyphenn_and_xcl_dev_aliases(self) -> None:
+        """ReVIctory descends from VIctory -> hyphenn, and xcl archive aliases resolve to xcl."""
+        self.assertEqual([n["id"] for n in node_path("revictory")], ["victory", "hyphenn", "revictory"])
+        self.assertEqual(anchor_to_node("", "xcl-dev/xcl"), "xcl")
+        self.assertEqual(anchor_to_node("", "github/xcl-dev--xcl"), "xcl")
+        self.assertEqual(anchor_to_node("", "github/reterrydavis--revictory"), "revictory")
+        lin = analyze_repo_lineage({
+            "repo_key": "github.com/example/revictory-fork",
+            "display_repo": "example/revictory-fork",
+            "novel_pct": 7.8,
+            "overlap_matches": [
+                {"anchor": "ReVIctory", "repo": "ReTerryDavis/ReVIctory", "shared_files": 200, "total_files": 250, "shared_pct": 85.9},
+                {"anchor": "hyphenn", "repo": "fxceless/victory-fork", "shared_files": 140, "total_files": 250, "shared_pct": 52.1},
+                {"anchor": "VIctory", "repo": "Marvisak/VIctory", "shared_files": 60, "total_files": 250, "shared_pct": 21.4},
+            ],
+        })
+        self.assertEqual(lin["parent_node"], "revictory")
+        self.assertEqual([n["label"] for n in lin["path"]], ["VIctory", "hyphenn", "ReVIctory"])
 
 
 if __name__ == "__main__":

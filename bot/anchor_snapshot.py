@@ -26,6 +26,7 @@ SNAPSHOT_HOST = "snapshot"
 _VERSION = 1
 _SLUG_FALLBACKS: dict[str, str] = {
     "larp-more-better/larp-more-better": "larpcity/larp",
+    "xcl-dev/xcl": "ivall/xcl",
 }
 
 

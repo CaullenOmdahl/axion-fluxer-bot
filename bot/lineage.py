@@ -132,10 +132,10 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "victory",
         "label": "ReVIctory",
         "slug": "ReTerryDavis/ReVIctory",
-        "parent": "victory",
-        "depth": 1,
+        "parent": "hyphenn",
+        "depth": 2,
         "color": "#8b5cf6",
-        "aliases": ("revictory", "reterrydavis/revictory"),
+        "aliases": ("revictory", "reterrydavis/revictory", "github/reterrydavis--revictory"),
     },
     {
         "id": "leonida",
@@ -155,7 +155,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "parent": None,
         "depth": 0,
         "color": "#06b6d4",
-        "aliases": ("xcl", "ivall/xcl"),
+        "aliases": ("xcl", "ivall/xcl", "xcl-dev/xcl", "github/xcl-dev--xcl", "gmanka/xcl"),
     },
     {
         "id": "xbox2windows",
