@@ -518,6 +518,7 @@ def _facts_recompute_digest() -> str:
         _PRICE_RULES,
         Path(__file__).with_name("repo_facts.py").read_text("utf-8"),
         Path(__file__).with_name("lineage.py").read_text("utf-8"),
+        Path(__file__).with_name("anchor_snapshot.py").read_text("utf-8"),
         inspect.getsource(_is_overlap_excluded_path),
         inspect.getsource(scan_replacement_assets),
         ",".join(_SHADER_SOURCE_EXTS),
@@ -1985,7 +1986,7 @@ def compute_blob_overlap(
         if not all_src:
             return []
         non_excluded = [row for row in all_src if not _is_overlap_excluded_path(row[0])]
-        src_blobs = non_excluded or all_src
+        src_blobs = repo_facts.dedupe_source_blobs(non_excluded or all_src)
         total_files = len(src_blobs)
         total_bytes = sum(sz for _, _, sz in src_blobs)
         for label, (ref_slug, ref_shas, ref_norm_paths) in ref_trees.items():
@@ -4128,22 +4129,56 @@ class PublicRepoValidator:
         min_pct: float = 5.0,
         problems: set[str] | None = None,
         family_out: list[dict[str, Any]] | None = None,
+        repo_files: Any = None,
     ) -> tuple[list[tuple[str, str, int, int, float]], float | None]:
         """Compute per-anchor line-verified shared LOC% and deduplicated novel code %.
 
+        - Collapses intra-repo duplicate Git blob SHAs so copied subtrees cannot double-count.
+        - Weights files by meaningful non-comment LOC (when `repo_files` is supplied, falling
+          back to `~bytes/45` otherwise).
         - Exact Git blob-SHA matches count as 100% shared without downloading.
-        - Path-matched (or unique-basename moved) files with different SHAs have their top-40
-          largest files fetched in parallel and line-diffed (`line_overlap_ratio`).
-        - Deduplicated novel code % takes the per-file max shared ratio across ALL anchors
-          (preventing double-counting when a repo vendors multiple anchors).
+        - Matches normalized paths (`0.15`), unique `src/<subdir>/...` or `<parent>/<file>` tail
+          paths (`0.20`), unique non-generic basenames (`0.25`), plus anchor-wide distinctive-line
+          corpus matching (`0.30`) for split, merged, or completely renamed files.
+        - Deduplicated novel code % takes the per-file max shared ratio across ALL active anchors.
         """
         all_src = [(p, s, max(1, sz)) for p, s, sz in source_blobs if _is_source_file(p)]
         if not all_src:
             return [], None
-        # Exclude vendored libraries and replacement-shader dumps from the overlap/novelty
-        # denominator unless every source file in the repo falls in an excluded folder.
+        # Exclude vendored libraries, shader files, and replacement-asset dumps from the
+        # overlap/novelty denominator unless every source file falls in an excluded path.
         non_excluded = [row for row in all_src if not _is_overlap_excluded_path(row[0])]
-        src_blobs = non_excluded or all_src
+        deduped_raw = repo_facts.dedupe_source_blobs(non_excluded or all_src)
+
+        # Cache fetched target texts & hashed line counts across multiple reference comparisons.
+        target_text_cache: dict[str, str] = {}
+        target_hash_cache: dict[str, Counter[str]] = {}
+        if repo_files is not None and hasattr(repo_files, "text"):
+            for p, _, _ in deduped_raw:
+                txt = repo_files.text(p)
+                if isinstance(txt, str) and txt:
+                    target_text_cache[p] = txt
+
+        def _hashed_target(path: str) -> Counter[str]:
+            cached = target_hash_cache.get(path)
+            if cached is not None:
+                return cached
+            txt = target_text_cache.get(path, "")
+            if not txt:
+                return Counter()
+            hashed: Counter[str] = Counter()
+            for line, count in clean_line_counts(txt).items():
+                hashed[anchor_snapshot.line_key(line)] += count
+            target_hash_cache[path] = hashed
+            return hashed
+
+        src_blobs: list[tuple[str, str, int]] = []
+        for p, sha, byte_sz in deduped_raw:
+            if p in target_text_cache:
+                loc = sum(_hashed_target(p).values())
+                src_blobs.append((p, sha, repo_facts.loc_weight(loc, byte_sz)))
+            else:
+                src_blobs.append((p, sha, repo_facts.loc_weight(0, byte_sz)))
 
         total_files = len(src_blobs)
         total_bytes = sum(sz for _, _, sz in src_blobs)
@@ -4163,11 +4198,7 @@ class PublicRepoValidator:
                 return ""
 
         # Generic basenames that should NOT be used for moved-file basename fallback
-        generic_names = frozenset({
-            "mod.rs", "lib.rs", "main.rs", "build.rs", "config.rs", "settings.rs",
-            "types.rs", "utils.rs", "util.rs", "error.rs", "errors.rs", "tests.rs",
-            "index.ts", "index.js", "app.rs", "state.rs", "init.py", "__init__.py",
-        })
+        generic_names = repo_facts._GENERIC_BASENAMES
 
         def _unique_basenames(norm_map: dict[str, str]) -> dict[str, str]:
             counts: Counter[str] = Counter()
@@ -4180,8 +4211,6 @@ class PublicRepoValidator:
                 first.setdefault(base, orig)
             return {b: p for b, p in first.items() if counts[b] == 1}
 
-        # Cache fetched target files across multiple reference comparisons
-        target_text_cache: dict[str, str] = {}
         target_shas = {path: sha for path, sha, _ in src_blobs}
         # Deduplicated per-file max shared ratio across all anchors (for Est. Novel Code %)
         best_file_shared: dict[str, float] = {}
@@ -4202,6 +4231,7 @@ class PublicRepoValidator:
         # Collect per-anchor verified file ratios first so families whose repo-wide raw overlap
         # is < `min_pct` (5.0%) are excluded from `best_file_shared` and `per_file_family`.
         anchor_contributions: list[tuple[str, dict[str, float]]] = []
+        facts_dict_bytes = repo_facts.read_dict_bytes(self._facts_dir) if self._facts_dir is not None else b""
 
         for label, (spec, anchor) in anchors.items():
             if anchor.slug.lower() == target_lower:
@@ -4223,31 +4253,52 @@ class PublicRepoValidator:
                 anchor = max(candidates, key=lambda a: sum(1 for _, sha, _ in src_blobs if sha in a.shas))
             ref_slug, ref_shas, ref_norm_map = anchor.slug, anchor.shas, anchor.paths
 
+            uniq_tail = repo_facts.unique_tail_map(list(ref_norm_map.values()), _is_source_file)
             uniq_base = _unique_basenames(ref_norm_map)
+            distinctive: frozenset[str] = frozenset()
+            if isinstance(anchor.source, anchor_snapshot.AnchorSnapshot):
+                distinctive = anchor.source.distinctive_lines()
+            elif self._facts_dir is not None:
+                anc_facts = repo_facts.load_facts(
+                    self._facts_dir, f"github.com/{ref_slug.lower()}", dict_bytes=facts_dict_bytes,
+                )
+                if anc_facts is not None:
+                    distinctive = anc_facts.distinctive_lines()
+
             exact_bytes = 0
             exact_files = 0
-            # (target_path, ref_path, size, is_basename_only)
-            modified: list[tuple[str, str, int, bool]] = []
+            # (target_path, ref_path, weight, min_threshold)
+            modified: list[tuple[str, str, int, float]] = []
+            unmatched_for_corpus: list[tuple[str, int]] = []
             anchor_file_ratios: dict[str, float] = {}
 
             for path, sha, sz in src_blobs:
-                if sha in ref_shas:
+                if sha and sha in ref_shas:
                     exact_bytes += sz
                     exact_files += 1
                     anchor_file_ratios[path] = 1.0
                 else:
                     ref_orig = ref_norm_map.get(_normalize_path(path))
                     if ref_orig:
-                        modified.append((path, ref_orig, sz, False))
+                        modified.append((path, ref_orig, sz, 0.15))
                     else:
-                        ref_base = uniq_base.get(path.rsplit("/", 1)[-1].lower())
-                        if ref_base:
-                            modified.append((path, ref_base, sz, True))
+                        t_tail = repo_facts.tail_match_key(path)
+                        ref_tail = uniq_tail.get(t_tail) if t_tail else None
+                        if ref_tail:
+                            modified.append((path, ref_tail, sz, 0.20))
+                        else:
+                            ref_base = uniq_base.get(path.rsplit("/", 1)[-1].lower())
+                            if ref_base:
+                                modified.append((path, ref_base, sz, 0.25))
+                            elif distinctive:
+                                unmatched_for_corpus.append((path, sz))
 
-            # Sample top 40 largest modified path-matched files in parallel for accurate line diffing
+            # When anchor is an offline AnchorSnapshot and target texts are already in memory,
+            # diff ALL modified files with zero network cost; otherwise sample top 40 largest.
+            full_offline = isinstance(anchor.source, anchor_snapshot.AnchorSnapshot) and bool(repo_files is not None)
             modified.sort(key=lambda x: -x[2])
-            sampled = modified[:40]
-            rest = modified[40:]
+            sampled = modified if full_offline else modified[:40]
+            rest = [] if full_offline else modified[40:]
 
             path_sampled_shared = 0.0
             path_sampled_total = 0
@@ -4261,30 +4312,37 @@ class PublicRepoValidator:
                     t_path: str,
                     r_path: str,
                     sz: int,
-                    is_base: bool,
+                    min_thr: float,
                     anchor: _Anchor = anchor,
                     gate: asyncio.Semaphore = diff_sem,
-                ) -> tuple[str, float, int, bool]:
+                ) -> tuple[str, float, int, float]:
                     async with gate:
                         if t_path not in target_text_cache:
                             target_text_cache[t_path] = await _text(target, target_shas[t_path])
                         t_txt = target_text_cache[t_path]
                         if isinstance(anchor.source, anchor_snapshot.AnchorSnapshot):
-                            hashed: Counter[str] = Counter()
-                            for line, count in clean_line_counts(t_txt).items():
-                                hashed[anchor_snapshot.line_key(line)] += count
-                            return (t_path, _shared_line_ratio(hashed, anchor.source.line_counts(r_path)), sz, is_base)
+                            hashed = _hashed_target(t_path)
+                            return (t_path, _shared_line_ratio(hashed, anchor.source.line_counts(r_path)), sz, min_thr)
                         r_txt = await _text(anchor.source, f"{anchor.commit}:{r_path}")
                     if not t_txt or not r_txt:
-                        return (t_path, 0.0, sz, is_base)
-                    return (t_path, line_overlap_ratio(t_txt, r_txt), sz, is_base)
+                        return (t_path, 0.0, sz, min_thr)
+                    return (t_path, line_overlap_ratio(t_txt, r_txt), sz, min_thr)
 
-                results = await asyncio.gather(*(_pair_ratio(tp, rp, sz, is_b) for tp, rp, sz, is_b in sampled))
-                for t_path, raw_ratio, sz, is_base in results:
-                    # INVARIANT (boilerplate-noise-floor): non-exact-SHA ratio < 0.15 (or < 0.25
-                    # for basename-only matches) is coincidental boilerplate noise, not copied code.
-                    min_ratio = 0.25 if is_base else 0.15
-                    ratio = raw_ratio if raw_ratio >= min_ratio else 0.0
+                results = await asyncio.gather(*(_pair_ratio(tp, rp, sz, thr) for tp, rp, sz, thr in sampled))
+                for t_path, raw_ratio, sz, min_thr in results:
+                    # INVARIANT (boilerplate-noise-floor): non-exact-SHA ratio below threshold
+                    # (0.15 path, 0.20 tail, 0.25 basename) is coincidental boilerplate noise.
+                    ratio = raw_ratio if raw_ratio >= min_thr else 0.0
+                    if distinctive and ratio < 1.0 and t_path in target_text_cache:
+                        hashed = _hashed_target(t_path)
+                        t_loc = sum(hashed.values())
+                        if t_loc >= repo_facts.CORPUS_MIN_TARGET_LINES:
+                            hits = sum(cnt for h, cnt in hashed.items() if h in distinctive)
+                            if hits >= repo_facts.CORPUS_MIN_SHARED_HITS:
+                                c_ratio = hits / t_loc
+                                if c_ratio >= repo_facts.CORPUS_MIN_RATIO and c_ratio > ratio:
+                                    ratio = c_ratio
+                    is_base = min_thr >= 0.25
                     if is_base:
                         base_sampled_shared += ratio * sz
                         base_sampled_total += sz
@@ -4296,7 +4354,7 @@ class PublicRepoValidator:
                         if ratio > anchor_file_ratios.get(t_path, 0.0):
                             anchor_file_ratios[t_path] = ratio
 
-            # Compute extrapolated modified ratios separately for path vs basename matches.
+            # Compute extrapolated modified ratios separately for path/tail vs basename matches.
             avg_path_ratio = (path_sampled_shared / path_sampled_total) if path_sampled_total else 0.0
             avg_base_ratio = (base_sampled_shared / base_sampled_total) if base_sampled_total else 0.0
             if avg_path_ratio < 0.15:
@@ -4305,16 +4363,34 @@ class PublicRepoValidator:
                 avg_base_ratio = 0.0
 
             rest_shared_bytes = 0.0
-            for t_path, _, sz, is_base in rest:
-                extrap = avg_base_ratio if is_base else avg_path_ratio
+            for t_path, _, sz, min_thr in rest:
+                extrap = avg_base_ratio if min_thr >= 0.25 else avg_path_ratio
                 if extrap >= 0.15:
                     shared_mod_files += 1
                     rest_shared_bytes += sz * extrap
                     if extrap > anchor_file_ratios.get(t_path, 0.0):
                         anchor_file_ratios[t_path] = extrap
 
+            corpus_shared_bytes = 0.0
+            if distinctive and unmatched_for_corpus:
+                for t_path, sz in unmatched_for_corpus:
+                    if t_path not in target_text_cache and repo_files is None:
+                        continue
+                    hashed = _hashed_target(t_path)
+                    t_loc = sum(hashed.values())
+                    if t_loc < repo_facts.CORPUS_MIN_TARGET_LINES:
+                        continue
+                    hits = sum(cnt for h, cnt in hashed.items() if h in distinctive)
+                    if hits >= repo_facts.CORPUS_MIN_SHARED_HITS:
+                        c_ratio = hits / t_loc
+                        if c_ratio >= repo_facts.CORPUS_MIN_RATIO:
+                            shared_mod_files += 1
+                            corpus_shared_bytes += sz * c_ratio
+                            if c_ratio > anchor_file_ratios.get(t_path, 0.0):
+                                anchor_file_ratios[t_path] = c_ratio
+
             sampled_shared_bytes = path_sampled_shared + base_sampled_shared
-            total_shared_bytes = exact_bytes + sampled_shared_bytes + rest_shared_bytes
+            total_shared_bytes = exact_bytes + sampled_shared_bytes + rest_shared_bytes + corpus_shared_bytes
             pct = (100.0 * total_shared_bytes) / total_bytes if total_bytes else 0.0
             shared_files = exact_files + shared_mod_files
             if pct >= min_pct:
@@ -4813,12 +4889,18 @@ class PublicRepoValidator:
                             risk_points=0,
                         )
                     )
+            scan = await name_scan.scan_repository(copy, files, extra_names=(display, description))
             if not is_mod:
                 anchors = await self._load_anchors(run, extra_anchors, parent_spec)
                 report.overlap_matches, report.novel_code_pct = await self._compute_line_verified_overlap(
-                    copy, repo, source_blobs, anchors, problems=run.problems, family_out=report.family_breakdown
+                    copy,
+                    repo,
+                    source_blobs,
+                    anchors,
+                    problems=run.problems,
+                    family_out=report.family_breakdown,
+                    repo_files=scan.files,
                 )
-            scan = await name_scan.scan_repository(copy, files, extra_names=(display, description))
         except GitError as exc:
             logger.warning("Reading %s failed: %s", git_url, exc)
             return _failed(f"The repository could not be downloaded from {host}; try again later.")

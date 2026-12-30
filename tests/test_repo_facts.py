@@ -715,3 +715,100 @@ def test_all_shader_files_excluded_from_novel_code_even_outside_replace_dirs(tmp
     assert [m[0] for m in matches] == ["Vodka"]
     assert matches[0][4] == 100.0
     assert novel_pct == 0.0
+
+
+def test_loc_weighting_sha_dedupe_tail_paths_and_corpus_splits(tmp_path: Path) -> None:
+    """Verify all four diffing accuracy upgrades end-to-end:
+    1. Meaningful-LOC weighting ignores giant comment banners that used to skew byte weights.
+    2. Intra-repo exact-SHA deduplication prevents duplicated files/crates from double-counting.
+    3. Unique `src/<subdir>/mod.rs` tail-path matching pairs moved generic basenames across renamed crates.
+    4. Anchor-wide distinctive-line corpus matching catches split & completely renamed modules
+       without false-flagging genuinely original files.
+    """
+    facts_dir = tmp_path / "repo_facts"
+
+    # Build a >=10-file anchor corpus so `distinctive_lines()` activates (min_files=10).
+    anc_blobs: list[tuple[str, str, int]] = []
+    anc_texts: dict[str, str] = {}
+    for idx in range(9):
+        p = f"crates/larp-core/src/mod_{idx}.rs"
+        txt = "\n".join(f"pub fn anc_core_{idx}_step_{k}(x: u64) -> u64 {{ x ^ {idx * 100 + k} }}" for k in range(12))
+        anc_blobs.append((p, f"sha_anc_core_{idx}", len(txt)))
+        anc_texts[p] = txt
+
+    # File A: `crates/larp-gpu/src/render/mod.rs` (generic `mod.rs`, moved to `-pc` crate in target)
+    render_mod_anc = "\n".join(f"pub fn render_pass_dispatch_{k}(cmd: usize) -> usize {{ cmd + {k} }}" for k in range(20))
+    anc_blobs.append(("crates/larp-gpu/src/render/mod.rs", "sha_anc_rmod", len(render_mod_anc)))
+    anc_texts["crates/larp-gpu/src/render/mod.rs"] = render_mod_anc
+
+    # File B: `crates/larp-hle/src/input_big.rs` (40 LOC, split & renamed into 2 completely new paths in target)
+    split_src = [f"pub fn raw_hid_translate_axis_{k}(v: i32) -> i32 {{ (v * 3) - {k} }}" for k in range(40)]
+    split_anc_txt = "\n".join(split_src)
+    anc_blobs.append(("crates/larp-hle/src/input_big.rs", "sha_anc_split", len(split_anc_txt)))
+    anc_texts["crates/larp-hle/src/input_big.rs"] = split_anc_txt
+
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/skuza-oss/vodka",
+        head_sha="v_acc",
+        tree_paths=list(anc_texts),
+        source_blobs=anc_blobs,
+        repo_files=_DummyRepoFiles(anc_texts),
+    )
+
+    # Target repo:
+    # - 20 LOC moved `crates/larp-gpu/src/render/mod.rs` -> `native/crates/tequila-pc/src/render/mod.rs` (modified 3/20 lines -> 85% shared = 17 LOC)
+    render_mod_tgt = "\n".join(
+        [f"pub fn render_pass_dispatch_{k}(cmd: usize) -> usize {{ cmd + {k} }}" for k in range(17)]
+        + [f"pub fn custom_pc_hook_{k}() -> bool {{ true }}" for k in range(3)]
+    )
+    # - 20 LOC + 20 LOC split & completely renamed from `input_big.rs` (100% shared via corpus = 40 LOC)
+    part_one = "\n".join(split_src[:20])
+    part_two = "\n".join(split_src[20:])
+    # - 20 LOC genuinely original file padded with 60 KiB of `//` comments, AND duplicated twice with the same SHA!
+    huge_comment_banner = "\n".join(f"// {'=' * 72} doc line {i}" for i in range(800))
+    orig_logic = "\n".join(f"pub fn brand_new_tequila_view_{k}(w: f32) -> f32 {{ w * 0.5 + {k}.0 }}" for k in range(20))
+    padded_orig = f"{huge_comment_banner}\n{orig_logic}\n"
+
+    tgt_texts = {
+        "native/crates/tequila-pc/src/render/mod.rs": render_mod_tgt,
+        "native/crates/tequila-pc/src/engine/split_a.rs": part_one,
+        "native/crates/tequila-input/src/mnk.rs": part_two,
+        "native/crates/tequila-pc/src/render/views.rs": padded_orig,
+        "crates/dup-copy/src/views_copy.rs": padded_orig,  # duplicate SHA must be collapsed!
+    }
+    tgt_blobs = [
+        ("native/crates/tequila-pc/src/render/mod.rs", "sha_tgt_rmod", len(render_mod_tgt)),
+        ("native/crates/tequila-pc/src/engine/split_a.rs", "sha_tgt_p1", len(part_one)),
+        ("native/crates/tequila-input/src/mnk.rs", "sha_tgt_p2", len(part_two)),
+        ("native/crates/tequila-pc/src/render/views.rs", "sha_dup_orig", len(padded_orig)),
+        ("crates/dup-copy/src/views_copy.rs", "sha_dup_orig", len(padded_orig)),
+    ]
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/example/tequila-like",
+        head_sha="t_acc",
+        tree_paths=list(tgt_texts),
+        source_blobs=tgt_blobs,
+        repo_files=_DummyRepoFiles(tgt_texts),
+    )
+
+    vodka = repo_facts.load_facts(facts_dir, "github.com/skuza-oss/vodka")
+    tgt = repo_facts.load_facts(facts_dir, "github.com/example/tequila-like")
+    assert vodka is not None and tgt is not None
+
+    matches, novel_pct, _breakdown = repo_facts.compute_overlap_from_facts(
+        tgt,
+        [("Vodka", "skuza-oss/vodka", vodka)],
+        target_slug="example/tequila-like",
+    )
+    # Deduplicated total files = 4 (20 + 20 + 20 + 20 = 80 meaningful LOC).
+    # Shared LOC = 17 (tail-matched render/mod.rs) + 20 (split_a.rs) + 20 (mnk.rs) = 57 / 80 = 71.25% shared -> 28.75% novel!
+    # (Under old byte-weighted, path-only rules, the 2x 60 KiB comment-padded files + renamed splits would have scored ~99% novel!)
+    assert len(matches) == 1
+    label, _slug, shared_files, total_files, shared_pct = matches[0]
+    assert label == "Vodka"
+    assert total_files == 4
+    assert shared_files == 3
+    assert abs(shared_pct - 71.25) < 0.5
+    assert novel_pct is not None and abs(novel_pct - 28.75) < 0.5

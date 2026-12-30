@@ -46,6 +46,82 @@ _GENERIC_BASENAMES: frozenset[str] = frozenset({
     "types.rs", "utils.rs", "util.rs", "error.rs", "errors.rs", "tests.rs",
     "index.ts", "index.js", "app.rs", "state.rs", "init.py", "__init__.py",
 })
+_GENERIC_TAIL_PARENTS: frozenset[str] = frozenset({
+    "", "src", "bin", "crates", "apps", "tests", "test", "benches", "examples",
+})
+
+# Corpus distinctive-line matching thresholds (catches file splits, merges, and total renames).
+CORPUS_MAX_DOC_FREQ = 3
+CORPUS_MIN_ANCHOR_FILES = 10
+CORPUS_MIN_TARGET_LINES = 8
+CORPUS_MIN_SHARED_HITS = 6
+CORPUS_MIN_RATIO = 0.30
+_FALLBACK_BYTES_PER_LOC = 45
+
+
+def dedupe_source_blobs(blobs: list[tuple[str, str, int]]) -> list[tuple[str, str, int]]:
+    """Collapse duplicate non-empty Git blob SHAs within a single repo so copied subtrees
+    (e.g. `crates/foo/*` duplicated under `native/crates/foo/*`) never double-count in denominators.
+    Prefers shallower, lexicographically earlier canonical paths.
+    """
+    ordered = sorted(blobs, key=lambda row: (row[0].count("/"), row[0]))
+    seen_shas: set[str] = set()
+    out: list[tuple[str, str, int]] = []
+    for path, sha, sz in ordered:
+        if sha:
+            if sha in seen_shas:
+                continue
+            seen_shas.add(sha)
+        out.append((path, sha, sz))
+    return out
+
+
+def tail_match_key(path: str) -> str | None:
+    """Extract a canonical subpath suffix (`src/<subdir>/...` or `<parent>/<file>`) so modules
+    moved across renamed crates or nested workspaces still pair up (including `<subdir>/mod.rs`),
+    while rejecting ambiguous top-level `src/lib.rs` or `sub_a/main.rs` entrypoints.
+    """
+    clean = path.strip("/").lower()
+    if not clean or "/" not in clean:
+        return None
+    marker = "/src/"
+    idx = clean.find(marker)
+    if idx >= 0:
+        after_src = clean[idx + len(marker) :]
+        if "/" in after_src:
+            return f"src/{after_src}"
+    elif clean.startswith("src/"):
+        after_src = clean[4:]
+        if "/" in after_src:
+            return f"src/{after_src}"
+    parent, base = clean.rsplit("/", 1)
+    parent_seg = parent.rsplit("/", 1)[-1]
+    if parent_seg in _GENERIC_TAIL_PARENTS or base in _GENERIC_BASENAMES:
+        return None
+    return f"{parent_seg}/{base}"
+
+
+def unique_tail_map(paths: list[str] | set[str], is_source_fn: Any) -> dict[str, str]:
+    """Map each unique `tail_match_key(p)` in `paths` to its original path."""
+    counts: Counter[str] = Counter()
+    first: dict[str, str] = {}
+    for orig in paths:
+        base = orig.rsplit("/", 1)[-1].lower()
+        if not is_source_fn(base):
+            continue
+        key = tail_match_key(orig)
+        if not key:
+            continue
+        counts[key] += 1
+        first.setdefault(key, orig)
+    return {k: p for k, p in first.items() if counts[k] == 1}
+
+
+def loc_weight(line_total: int, byte_size: int) -> int:
+    """Meaningful-LOC file weight, falling back to `~bytes/45` only when line counts are absent."""
+    if line_total > 0:
+        return line_total
+    return max(1, round(max(1, byte_size) / _FALLBACK_BYTES_PER_LOC))
 
 
 @dataclass
@@ -58,6 +134,7 @@ class RepoFacts:
     # path -> [blob_sha, size_bytes, encoded_rf3_bytes | joined_16char_line_hashes]
     source_files: dict[str, list[Any]]
     _dict_bytes: bytes = b""
+    _distinctive_cache: frozenset[str] | None = None
 
     def line_counts(self, path: str) -> Counter[str]:
         entry = self.source_files.get(path)
@@ -68,6 +145,34 @@ class RepoFacts:
             return _decode_counts(raw, self._dict_bytes)
         joined = str(raw)
         return Counter(joined[i : i + 16] for i in range(0, len(joined), 16))
+
+    def distinctive_lines(
+        self,
+        *,
+        max_doc_freq: int = CORPUS_MAX_DOC_FREQ,
+        min_files: int = CORPUS_MIN_ANCHOR_FILES,
+    ) -> frozenset[str]:
+        """Return 16-hex-char line digests appearing in `<= max_doc_freq` non-excluded source files."""
+        if self._distinctive_cache is not None:
+            return self._distinctive_cache
+        from .repo_validator import _is_overlap_excluded_path, _is_source_file
+
+        doc_freq: Counter[str] = Counter()
+        counted_files = 0
+        for path in self.source_files:
+            if not _is_source_file(path) or _is_overlap_excluded_path(path):
+                continue
+            counts = self.line_counts(path)
+            if not counts:
+                continue
+            counted_files += 1
+            for digest in counts:
+                doc_freq[digest] += 1
+        if counted_files < min_files:
+            self._distinctive_cache = frozenset()
+        else:
+            self._distinctive_cache = frozenset(h for h, df in doc_freq.items() if df <= max_doc_freq)
+        return self._distinctive_cache
 
     @property
     def shas(self) -> set[str]:
@@ -573,16 +678,23 @@ def compute_overlap_from_facts(
     if not all_src:
         return [], None, []
     non_excluded = [row for row in all_src if not _is_overlap_excluded_path(row[0])]
-    src_blobs = non_excluded or all_src
-    total_bytes = sum(sz for _, _, sz in src_blobs)
+    deduped_raw = dedupe_source_blobs(non_excluded or all_src)
+
+    target_line_cache: dict[str, Counter[str]] = {}
+    src_blobs: list[tuple[str, str, int]] = []
+    for p, sha, byte_sz in deduped_raw:
+        t_counts = facts.line_counts(p)
+        target_line_cache[p] = t_counts
+        src_blobs.append((p, sha, loc_weight(sum(t_counts.values()), byte_sz)))
+
+    total_weight = sum(w for _, _, w in src_blobs)
     total_files = len(src_blobs)
-    if total_bytes <= 0 or total_files <= 0:
+    if total_weight <= 0 or total_files <= 0:
         return [], None, []
 
     target_nid = _lineage.anchor_to_node("", target_slug)
     matches: list[tuple[str, str, int, int, float]] = []
     anchor_contributions: list[tuple[str, dict[str, float]]] = []
-    target_line_cache: dict[str, Counter[str]] = {}
 
     for label, ref_slug, src in anchors:
         if target_slug.lower() == ref_slug.lower():
@@ -604,6 +716,7 @@ def compute_overlap_from_facts(
         ref_norm_map: dict[str, str] = {}
         for rp, _ in ref_pairs:
             ref_norm_map.setdefault(_normalize_path(rp), rp)
+        uniq_tail = unique_tail_map(list(ref_norm_map.values()), _is_source_file)
         base_counts: Counter[str] = Counter()
         base_first: dict[str, str] = {}
         for orig in ref_norm_map.values():
@@ -613,45 +726,60 @@ def compute_overlap_from_facts(
             base_counts[base] += 1
             base_first.setdefault(base, orig)
         uniq_base = {b: p for b, p in base_first.items() if base_counts[b] == 1}
+        distinctive = src.distinctive_lines() if hasattr(src, "distinctive_lines") else frozenset()
 
-        exact_bytes = 0
+        exact_weight = 0
         exact_files = 0
-        shared_mod_bytes = 0.0
+        shared_mod_weight = 0.0
         shared_mod_files = 0
         anchor_file_ratios: dict[str, float] = {}
 
-        for path, sha, sz in src_blobs:
-            if sha in ref_shas:
-                exact_bytes += sz
+        for path, sha, weight in src_blobs:
+            if sha and sha in ref_shas:
+                exact_weight += weight
                 exact_files += 1
                 anchor_file_ratios[path] = 1.0
                 continue
+            t_counts = target_line_cache.get(path) or Counter()
+            t_loc = sum(t_counts.values())
+            if not t_loc:
+                continue
+
+            best_ratio = 0.0
             ref_orig = ref_norm_map.get(_normalize_path(path))
-            is_base = False
+            min_ratio = 0.15
+            if not ref_orig:
+                t_tail = tail_match_key(path)
+                if t_tail:
+                    ref_orig = uniq_tail.get(t_tail)
+                    min_ratio = 0.20
             if not ref_orig:
                 ref_orig = uniq_base.get(path.rsplit("/", 1)[-1].lower())
-                is_base = True
-            if not ref_orig:
-                continue
-            t_counts = target_line_cache.get(path)
-            if t_counts is None:
-                t_counts = facts.line_counts(path)
-                target_line_cache[path] = t_counts
-            if not t_counts:
-                continue
-            r_counts = src.line_counts(ref_orig)
-            if not r_counts:
-                continue
-            raw_ratio = _shared_line_ratio(t_counts, r_counts)
-            min_ratio = 0.25 if is_base else 0.15
-            if raw_ratio >= min_ratio:
-                shared_mod_files += 1
-                shared_mod_bytes += sz * raw_ratio
-                if raw_ratio > anchor_file_ratios.get(path, 0.0):
-                    anchor_file_ratios[path] = raw_ratio
+                min_ratio = 0.25
 
-        total_shared_bytes = exact_bytes + shared_mod_bytes
-        pct = (100.0 * total_shared_bytes) / total_bytes
+            if ref_orig:
+                r_counts = src.line_counts(ref_orig)
+                if r_counts:
+                    paired = _shared_line_ratio(t_counts, r_counts)
+                    if paired >= min_ratio:
+                        best_ratio = paired
+
+            # Corpus fallback/upgrade for renamed, split, or merged files across arbitrary paths.
+            if distinctive and best_ratio < 1.0 and t_loc >= CORPUS_MIN_TARGET_LINES:
+                hits = sum(cnt for h, cnt in t_counts.items() if h in distinctive)
+                if hits >= CORPUS_MIN_SHARED_HITS:
+                    corpus_ratio = hits / t_loc
+                    if corpus_ratio >= CORPUS_MIN_RATIO and corpus_ratio > best_ratio:
+                        best_ratio = corpus_ratio
+
+            if best_ratio > 0.0:
+                shared_mod_files += 1
+                shared_mod_weight += weight * best_ratio
+                if best_ratio > anchor_file_ratios.get(path, 0.0):
+                    anchor_file_ratios[path] = best_ratio
+
+        total_shared_weight = exact_weight + shared_mod_weight
+        pct = (100.0 * total_shared_weight) / total_weight
         if pct >= min_pct:
             matches.append((label, ref_slug, exact_files + shared_mod_files, total_files, pct))
         if anchor_file_ratios:
@@ -669,7 +797,7 @@ def compute_overlap_from_facts(
     active_fams = {
         core_fid
         for core_fid, fmap in fam_per_file.items()
-        if (100.0 * sum(sz * fmap.get(p, 0.0) for p, _, sz in src_blobs) / total_bytes) >= min_pct
+        if (100.0 * sum(w * fmap.get(p, 0.0) for p, _, w in src_blobs) / total_weight) >= min_pct
     }
 
     best_file_shared: dict[str, float] = {}
@@ -686,8 +814,8 @@ def compute_overlap_from_facts(
                 pf[fam_id] = ratio
 
     matches.sort(key=lambda item: (-item[4], item[0]))
-    union_shared_bytes = sum(sz * best_file_shared.get(p, 0.0) for p, _, sz in src_blobs)
-    novel_pct = max(0.0, min(100.0, 100.0 * (1.0 - (union_shared_bytes / total_bytes))))
+    union_shared_weight = sum(w * best_file_shared.get(p, 0.0) for p, _, w in src_blobs)
+    novel_pct = max(0.0, min(100.0, 100.0 * (1.0 - (union_shared_weight / total_weight))))
     breakdown = _lineage.build_exclusive_family_breakdown(
         src_blobs,
         best_file_shared,

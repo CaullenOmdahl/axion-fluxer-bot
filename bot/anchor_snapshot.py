@@ -48,6 +48,7 @@ class AnchorSnapshot:
         self.slug: str = data["slug"]
         self.commit: str = data["commit"]
         self._files: dict[str, list] = data["files"]  # path -> [blob sha, joined line hashes]
+        self._distinctive_cache: frozenset[str] | None = None
 
     @property
     def shas(self) -> set[str]:
@@ -64,6 +65,34 @@ class AnchorSnapshot:
     def line_counts(self, path: str) -> Counter[str]:
         joined = self._files.get(path, ["", ""])[1]
         return Counter(joined[i : i + 16] for i in range(0, len(joined), 16))
+
+    def distinctive_lines(self, *, max_doc_freq: int = 3, min_files: int = 10) -> frozenset[str]:
+        """Return 16-hex-char line digests appearing in `<= max_doc_freq` non-excluded source files.
+
+        INVARIANT (corpus-distinctiveness-gate): requires at least `min_files` non-excluded source
+        files in the snapshot so document frequency `<= max_doc_freq` filters out common language
+        imports/boilerplate while catching renamed, split, or merged modules across arbitrary paths.
+        """
+        if self._distinctive_cache is not None:
+            return self._distinctive_cache
+        from .repo_validator import _is_overlap_excluded_path, _is_source_file
+
+        doc_freq: Counter[str] = Counter()
+        counted_files = 0
+        for path, entry in self._files.items():
+            if not _is_source_file(path) or _is_overlap_excluded_path(path):
+                continue
+            joined = entry[1] if len(entry) > 1 else ""
+            if not joined:
+                continue
+            counted_files += 1
+            for digest in {joined[i : i + 16] for i in range(0, len(joined), 16)}:
+                doc_freq[digest] += 1
+        if counted_files < min_files:
+            self._distinctive_cache = frozenset()
+        else:
+            self._distinctive_cache = frozenset(h for h, df in doc_freq.items() if df <= max_doc_freq)
+        return self._distinctive_cache
 
 
 def load(slug: str) -> AnchorSnapshot | None:
