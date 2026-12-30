@@ -337,10 +337,6 @@ def ingest_snapshot_v2_file(store: ProvenanceStore, path: Path) -> int:
             if bid_row is not None:
                 bid = int(bid_row[0])
                 p.executemany(
-                    "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, 0, ?, ?)",
-                    [(fp_ver, u64_to_i64(sp.hash64), bid) for sp in unpack_spans(raw_bytes)],
-                )
-                p.executemany(
                     "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, 1, ?, ?)",
                     [(fp_ver, u64_to_i64(sp.hash64), bid) for sp in unpack_spans(norm_bytes)],
                 )

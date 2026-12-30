@@ -344,22 +344,52 @@ class ProvenanceStore:
         self._mem_conn.commit()
 
         self._prov_conn = _connect(provenance_db_path, read_only=False)
-        # Self-healing schema migration from pre-v2 (non-blob_id) kgram_index / blobs layout.
+        # Self-healing schema/fp_version migration during shadow rollout:
+        # if `kgram_index` lacks `blob_id` OR `fp_version < FP_VERSION` while <= 5 heads exist,
+        # cleanly recreate and VACUUM so old pre-v3 bloated rows don't waste `/data` space.
         existing_kgram_cols = {
             str(r[1]) for r in self._prov_conn.execute("PRAGMA table_info(kgram_index)").fetchall()
         }
-        if existing_kgram_cols and "blob_id" not in existing_kgram_cols:
-            logger.warning("Migrating legacy provenance schema (pre-blob_id) to fp_version=%s", FP_VERSION)
+        stored_fp = 0
+        try:
+            fp_row = self._prov_conn.execute(
+                "SELECT value FROM provenance_meta WHERE key = 'fp_version'"
+            ).fetchone()
+            stored_fp = int(fp_row[0]) if fp_row else 0
+        except sqlite3.OperationalError:
+            stored_fp = 0
+        head_count = 0
+        try:
+            hc_row = self._prov_conn.execute("SELECT COUNT(*) FROM repo_commit_heads").fetchone()
+            head_count = int(hc_row[0]) if hc_row else 0
+        except sqlite3.OperationalError:
+            head_count = 0
+        if (existing_kgram_cols and "blob_id" not in existing_kgram_cols) or (
+            0 < stored_fp < FP_VERSION and head_count <= 5
+        ):
+            logger.warning(
+                "Migrating provenance store (stored_fp=%s -> fp_version=%s, heads=%s)",
+                stored_fp, FP_VERSION, head_count,
+            )
             self._prov_conn.executescript(
                 """
                 DROP TABLE IF EXISTS kgram_index;
                 DROP TABLE IF EXISTS blobs;
+                DROP TABLE IF EXISTS blob_occurrences;
+                DROP TABLE IF EXISTS repo_commit_heads;
+                DROP TABLE IF EXISTS commits;
+                DROP TABLE IF EXISTS repo_commits;
+                DROP TABLE IF EXISTS commit_tree_paths;
                 DROP TABLE IF EXISTS idf_clusters;
                 DROP TABLE IF EXISTS idf_stoplist;
                 DROP TABLE IF EXISTS provenance_edges;
                 DROP TABLE IF EXISTS materialized_builds;
                 DROP TABLE IF EXISTS materialized_lineage;
                 """
+            )
+            self._prov_conn.execute("VACUUM")
+            self._prov_conn.execute(
+                "INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('corpus_seq', '0')"
             )
             self._prov_conn.execute(
                 "INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('fp_version', ?)",

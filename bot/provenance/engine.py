@@ -549,30 +549,26 @@ def compute_provenance_for_repo(
             _upgrade_ev(rid, "blob_exact")
             _record_upper(rid, obs, push_ts, o_algo, c_sha)
 
-    # 2. Inverted `kgram_index` lookup per target file -> colinear match surviving candidate `blob_id`s ONCE!
+    # 2. Inverted `kgram_index` lookup (channel 1 `norm` superset) -> colinear match surviving `blob_id`s ONCE!
     def _query_kgram_candidates(
         p: sqlite3.Connection,
-        raw_hashes: list[int],
         norm_hashes: list[int],
     ) -> dict[tuple[str, str], tuple[list[WinnowSpan], list[WinnowSpan], list[tuple[str, str, int, int | None]]]]:
         cand_counts: Counter[int] = Counter()
-        for ch, hlist in ((0, raw_hashes), (1, norm_hashes)):
-            if not hlist:
-                continue
-            for i in range(0, len(hlist), 400):
-                chunk = hlist[i : i + 400]
-                q = ",".join("?" * len(chunk))
-                rows = p.execute(
-                    f"""
-                    SELECT blob_id, COUNT(*) AS cnt
-                    FROM kgram_index
-                    WHERE fp_version = ? AND channel = ? AND hash64 IN ({q})
-                    GROUP BY blob_id
-                    """,
-                    [FP_VERSION, ch, *chunk],
-                ).fetchall()
-                for bid, cnt in rows:
-                    cand_counts[int(bid)] += int(cnt)
+        for i in range(0, len(norm_hashes), 400):
+            chunk = norm_hashes[i : i + 400]
+            q = ",".join("?" * len(chunk))
+            rows = p.execute(
+                f"""
+                SELECT blob_id, COUNT(*) AS cnt
+                FROM kgram_index
+                WHERE fp_version = ? AND channel = 1 AND hash64 IN ({q})
+                GROUP BY blob_id
+                """,
+                [FP_VERSION, *chunk],
+            ).fetchall()
+            for bid, cnt in rows:
+                cand_counts[int(bid)] += int(cnt)
 
         survivors = [bid for bid, cnt in cand_counts.items() if cnt >= MIN_CONTIGUOUS_RUN_M]
         if not survivors:
@@ -613,11 +609,10 @@ def compute_provenance_for_repo(
         t_tok = tf["token_count"]
         t_raw = tf["raw_spans"]
         t_norm = tf["norm_spans"]
-        raw_q = list({u64_to_i64(s.hash64) for s in t_raw if s.hash64 not in raw_stoplist})
         norm_q = list({u64_to_i64(s.hash64) for s in t_norm if s.hash64 not in norm_stoplist})
-        if not raw_q and not norm_q:
+        if not norm_q:
             continue
-        cands = store.run_read_provenance(lambda p, rq=raw_q, nq=norm_q: _query_kgram_candidates(p, rq, nq))
+        cands = store.run_read_provenance(lambda p, nq=norm_q: _query_kgram_candidates(p, nq))
         for (o_algo, bsha), (r_raw, r_norm, active_occs) in cands.items():
             # Content-addressed: match target file against candidate `blob_sha` ONCE, then fan out to all repos holding it!
             raw_iv = match_colinear_spans(t_raw, r_raw, stoplist=raw_stoplist)

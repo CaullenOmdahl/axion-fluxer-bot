@@ -90,13 +90,27 @@ def i64_to_u64(val: int) -> int:
 
 
 _ZLIB_MAGIC = b"Z"
+_WINNOW_COMPACT_MAGIC = b"W"
+_WINNOW_STRUCT = struct.Struct("<QI")
 
 
-def pack_spans(spans: Sequence[WinnowSpan]) -> bytes:
-    """Pack `WinnowSpan` list into zlib-compressed little-endian `<QII` binary BLOB."""
+def pack_spans(spans: Sequence[WinnowSpan], *, fixed_k: int | None = None) -> bytes:
+    """Pack `WinnowSpan` list into zlib-compressed binary BLOB.
+
+    When `fixed_k` is provided (or all spans have `end_token - start_token == KGRAM_K`),
+    omits redundant `end_token` (`<QI`, 12 bytes/span instead of 16 bytes/span).
+    """
     if not spans:
         return b""
     ordered = sorted(spans, key=lambda s: (s.start_token, s.end_token, s.hash64))
+    k_val = fixed_k if fixed_k is not None else KGRAM_K
+    if all((s.end_token - s.start_token) == k_val for s in ordered) and k_val == KGRAM_K:
+        buf = bytearray(len(ordered) * _WINNOW_STRUCT.size)
+        offset = 0
+        for s in ordered:
+            _WINNOW_STRUCT.pack_into(buf, offset, s.hash64, s.start_token)
+            offset += _WINNOW_STRUCT.size
+        return _WINNOW_COMPACT_MAGIC + zlib.compress(bytes(buf), level=6)
     buf = bytearray(len(ordered) * _SPAN_STRUCT.size)
     offset = 0
     for s in ordered:
@@ -106,10 +120,13 @@ def pack_spans(spans: Sequence[WinnowSpan]) -> bytes:
 
 
 def unpack_spans(blob: bytes | memoryview) -> list[WinnowSpan]:
-    """Unpack zlib-compressed (or legacy raw) `<QII` binary BLOB back into `WinnowSpan` list."""
+    """Unpack compact `<QI` (`b'W'`), zlib `<QII` (`b'Z'`), or legacy raw `<QII` BLOB back into `WinnowSpan` list."""
     if not blob:
         return []
     raw = bytes(blob)
+    if raw[:1] == _WINNOW_COMPACT_MAGIC:
+        unpacked = zlib.decompress(raw[1:])
+        return [WinnowSpan(h64, st, st + KGRAM_K) for h64, st in _WINNOW_STRUCT.iter_unpack(unpacked)]
     if raw[:1] == _ZLIB_MAGIC:
         raw = zlib.decompress(raw[1:])
     out: list[WinnowSpan] = []

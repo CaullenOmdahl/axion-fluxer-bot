@@ -191,12 +191,14 @@ def ingest_repository_snapshot(
             ).fetchall()
             sha_to_id = {str(r[0]): int(r[1]) for r in id_rows}
             kgram_batch: list[tuple[int, int, int, int]] = []
-            for row_tuple, raw_h, norm_h in _chunk:
+            for row_tuple, _raw_h, norm_h in _chunk:
                 bid = sha_to_id.get(str(row_tuple[1]))
                 if bid is None:
                     continue
-                for h64 in raw_h:
-                    kgram_batch.append((FP_VERSION, 0, h64, bid))
+                # INVARIANT (norm-superset-index): `norm` is a deterministic coarsening of `raw`,
+                # so every `raw` match is guaranteed to match on `norm` too. Indexing channel 1
+                # (`norm`) alone cuts `kgram_index` size in half with zero recall loss while Phase B
+                # still scores both `raw_winnow_spans` and `norm_winnow_spans` on surviving candidates.
                 for h64 in norm_h:
                     kgram_batch.append((FP_VERSION, 1, h64, bid))
             if kgram_batch:

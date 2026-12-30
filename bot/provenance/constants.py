@@ -12,8 +12,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-# --- Fingerprint Schema & Winnowing Constants (`fp_version = 2`) ---
-FP_VERSION: int = 2
+# --- Fingerprint Schema & Winnowing Constants (`fp_version = 3`) ---
+FP_VERSION: int = 3
 SCANNER_VERSION: int = 1
 KGRAM_K: int = 13               # Token k-gram width [i, i + 13)
 WINNOW_W: int = 16              # Rightmost-minimum window; guarantees match for >= 28-token runs (K + W - 1), ~11.7% density
