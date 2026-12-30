@@ -520,3 +520,22 @@ def test_raw_channel_catches_copied_string_and_u32_tables_despite_norm_collapse(
         assert rep.novel_pct < 20.0
     finally:
         store.close()
+
+
+def test_fp_version_migration_commits_before_wal_checkpoint(tmp_path: Path) -> None:
+    """Regression: reopening a DB with stored fp_version < FP_VERSION must commit before wal_checkpoint(TRUNCATE)."""
+    mem = str(tmp_path / "mem.db")
+    prov = str(tmp_path / "prov.db")
+    store = ProvenanceStore(mem, prov)
+    with store._write_lock:
+        store._prov_conn.execute("INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('fp_version', '1')")
+        store._prov_conn.commit()
+    store.close()
+
+    # Reopen should cleanly migrate without `OperationalError: database table is locked`
+    store2 = ProvenanceStore(mem, prov)
+    try:
+        row = store2._prov_conn.execute("SELECT value FROM provenance_meta WHERE key = 'fp_version'").fetchone()
+        assert row is not None and int(row[0]) == FP_VERSION
+    finally:
+        store2.close()

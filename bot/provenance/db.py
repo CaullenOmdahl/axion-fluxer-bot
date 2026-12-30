@@ -401,6 +401,7 @@ class ProvenanceStore:
                 "INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('fp_version', ?)",
                 (str(FP_VERSION),),
             )
+            self._prov_conn.commit()
             self._prov_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         elif needs_fp_bump:
             logger.warning(
@@ -413,6 +414,7 @@ class ProvenanceStore:
                 "INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('fp_version', ?)",
                 (str(FP_VERSION),),
             )
+            self._prov_conn.commit()
             self._prov_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self._prov_conn.executescript(_PROVENANCE_DDL)
         self._prov_conn.execute(
