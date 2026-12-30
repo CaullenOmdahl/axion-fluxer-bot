@@ -596,10 +596,18 @@ async def read_defaults(
         return found
     # INVARIANT: no penalty is published unless a second, separate look agrees that it is in force.
     second = await _investigate(repo, _recheck_prompt(repo, lowered), files, deepseek, RECHECK_ROUNDS, RECHECK_SECONDS)
-    checked = {s.kind: s for s in reversed(second or [])}
+    # Key by `(kind, name)` first so multi-entry kinds like `effect_scale` never overwrite each other.
+    checked_by_pair: dict[tuple[str, str], DefaultSetting] = {}
+    checked_by_kind: dict[str, DefaultSetting] = {}
+    for item in reversed(second or []):
+        checked_by_pair[(item.kind, item.name)] = item
+        checked_by_kind[item.kind] = item
     final = [
-        s if not s.points else checked.get(s.kind) or replace(
-            s, points=0, judged=False, unsettled=True, effect="possibly lowered, could not be confirmed")
+        s if not s.points else (
+            checked_by_pair.get((s.kind, s.name))
+            or checked_by_kind.get(s.kind)
+            or replace(s, points=0, judged=False, unsettled=True, effect="possibly lowered, could not be confirmed")
+        )
         for s in found
     ]
     return sorted(final, key=lambda s: (-s.points, s.kind))

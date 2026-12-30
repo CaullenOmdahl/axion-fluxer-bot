@@ -28,6 +28,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .lineage import analyze_repo_lineage, build_lineage_payload, compute_closest_relatives
+from .net_guard import BoundedRateLimiter, extract_client_ip
 from .repo_ledger import canonical_key_from_parts, canonical_repo_identity, is_dmca_takedown_error
 from .repo_merger import review_merge_candidates
 from .repo_validator import _validation_report_from_dict, parse_validate_args
@@ -685,7 +686,7 @@ class SubmissionManager:
         self._sem: asyncio.Semaphore | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
         self._active_by_repo: dict[str, str] = {}
-        self._ip_last_submit: dict[str, float] = {}
+        self._ip_last_submit = BoundedRateLimiter(rate_limit_secs, max_entries=10_000)
         self._tasks: set[asyncio.Task[None]] = set()
 
     def _prune_old_jobs(self, now: float | None = None) -> None:
@@ -759,19 +760,16 @@ class SubmissionManager:
             if existing.get("status") in ("queued", "running"):
                 return (202, "Accepted", self._public_job(existing), {})
 
-        # Per-IP rate limit (1 new scan per 60s per IP).
+        # Per-IP rate limit (1 new scan per 60s per IP, bounded TTL+LRU store).
         ip_key = (client_ip or "unknown").strip() or "unknown"
-        prev_ts = self._ip_last_submit.get(ip_key)
-        if prev_ts is not None:
-            elapsed = ts - prev_ts
-            if elapsed < self.rate_limit_secs:
-                retry_after = max(1, int(self.rate_limit_secs - elapsed) + 1)
-                return (
-                    429,
-                    "Too Many Requests",
-                    {"error": f"Rate limit: please wait {retry_after}s before submitting another repository.", "retry_after": retry_after},
-                    {"Retry-After": str(retry_after)},
-                )
+        retry_after = self._ip_last_submit.retry_after(ip_key, now=ts)
+        if retry_after is not None:
+            return (
+                429,
+                "Too Many Requests",
+                {"error": f"Rate limit: please wait {retry_after}s before submitting another repository.", "retry_after": retry_after},
+                {"Retry-After": str(retry_after)},
+            )
 
         active_count = sum(1 for j in self._jobs.values() if j.get("status") in ("queued", "running"))
         if active_count >= _SUBMIT_MAX_PENDING_JOBS:
@@ -782,7 +780,7 @@ class SubmissionManager:
                 {"Retry-After": "30"},
             )
 
-        self._ip_last_submit[ip_key] = ts
+        self._ip_last_submit.record(ip_key, now=ts)
         job_id = secrets.token_hex(8)
         job: dict[str, Any] = {
             "id": job_id,
@@ -1053,7 +1051,7 @@ class DisputeManager:
         self.deepseek = deepseek
         self.rate_limit_secs = rate_limit_secs
         self.recheck_cooldown_secs = recheck_cooldown_secs
-        self._ip_last_dispute: dict[str, float] = {}
+        self._ip_last_dispute = BoundedRateLimiter(rate_limit_secs, max_entries=10_000)
         self._tasks: set[asyncio.Task[None]] = set()
 
     @staticmethod
@@ -1091,9 +1089,13 @@ class DisputeManager:
         if not isinstance(raw_repo, str) or not raw_repo.strip() or len(raw_repo) > 512:
             return (400, "Bad Request", {"error": "Missing or invalid repo_key."}, {})
 
-        entry = self.memory.get_ledger_entry(raw_repo.strip().lower())
+        raw_stripped = raw_repo.strip()
+        # Preserve exact-case Radicle Base58 RIDs before falling back to lowercased lookup.
+        entry = self.memory.get_ledger_entry(raw_stripped)
         if entry is None:
-            ident = canonical_repo_identity(raw_repo.strip())
+            entry = self.memory.get_ledger_entry(raw_stripped.lower())
+        if entry is None:
+            ident = canonical_repo_identity(raw_stripped)
             if ident is not None:
                 entry = self.memory.get_ledger_entry(ident[0])
         if entry is None:
@@ -1141,17 +1143,14 @@ class DisputeManager:
         ip_key = (client_ip or "unknown").strip() or "unknown"
         ip_hash = hashlib.sha256(f"dispute:{ip_key}".encode("utf-8")).hexdigest()[:32]
 
-        prev_ts = self._ip_last_dispute.get(ip_key)
-        if prev_ts is not None:
-            elapsed = ts - prev_ts
-            if elapsed < self.rate_limit_secs:
-                retry_after = max(1, int(self.rate_limit_secs - elapsed) + 1)
-                return (
-                    429,
-                    "Too Many Requests",
-                    {"error": f"Please wait {retry_after}s before submitting another dispute.", "retry_after": retry_after},
-                    {"Retry-After": str(retry_after)},
-                )
+        retry_after = self._ip_last_dispute.retry_after(ip_key, now=ts)
+        if retry_after is not None:
+            return (
+                429,
+                "Too Many Requests",
+                {"error": f"Please wait {retry_after}s before submitting another dispute.", "retry_after": retry_after},
+                {"Retry-After": str(retry_after)},
+            )
 
         if self.memory.has_open_dispute(entry.repo_key, ip_hash):
             return (
@@ -1165,7 +1164,7 @@ class DisputeManager:
         last_recheck = self.memory.last_dispute_recheck_at(entry.repo_key)
         cooldown_ready = last_recheck == 0 or (ts - last_recheck) >= self.recheck_cooldown_secs
 
-        self._ip_last_dispute[ip_key] = ts
+        self._ip_last_dispute.record(ip_key, now=ts)
         dispute_id = self.memory.create_dispute(
             repo_key=entry.repo_key,
             display_repo=str(getattr(entry, "display_repo", "") or entry.repo_key),
@@ -1487,9 +1486,10 @@ async def start_web_dashboard(
                     )
                 else:
                     xff = _request_header(raw, "x-forwarded-for")
+                    cf_ip = _request_header(raw, "cf-connecting-ip")
                     peer = writer.get_extra_info("peername")
                     peer_ip = str(peer[0]) if isinstance(peer, (tuple, list)) and peer else "127.0.0.1"
-                    client_ip = xff.split(",")[0].strip() if xff else peer_ip
+                    client_ip = extract_client_ip(peer_ip, x_forwarded_for=xff, cf_connecting_ip=cf_ip)
                     try:
                         resp = handle_request(
                             memory,
@@ -2542,7 +2542,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         if (c.os.macos === "native") compatParts.push('<span class="compat-it"><span class="dot-ind t-PASS"></span>macOS Metal</span>');
       }
       if (sp.wave32) compatParts.push('<span class="compat-it"><span class="dot-ind t-NOVEL"></span>Wave32</span>');
-      if (sp.wave64_only || (sp.wave64 && !sp.wave32)) compatParts.push('<span class="compat-it iffy"><span class="dot-ind t-WARN"></span>Wave64-only (AMD)</span>');
+      if (sp.wave64_only) compatParts.push('<span class="compat-it iffy"><span class="dot-ind t-WARN"></span>Wave64-only (AMD)</span>');
       else if (sp.wave64) compatParts.push('<span class="compat-it"><span class="dot-ind t-NOVEL"></span>Wave64</span>');
       if (sp.intel_explicit) compatParts.push('<span class="compat-it"><span class="dot-ind t-PASS"></span>Intel Arc</span>');
       if (sp.amd_spv_ext_only) compatParts.push('<span class="compat-it iffy"><span class="dot-ind t-WARN"></span>AMD-only SPIR-V</span>');
@@ -3496,7 +3496,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
           const apiChips = (comp.apis || []).map((a) => `<span class="chip">${esc(a)}</span>`).join("");
           const pipeChips = [
             sp.wave32 ? '<span class="compat-entry t-PASS"><span class="dot-ind" aria-hidden="true"></span><span>Wave32 lowering</span></span>' : "",
-            (sp.wave64_only || (sp.wave64 && !sp.wave32))
+            sp.wave64_only
               ? '<span class="compat-entry t-WARN"><span class="dot-ind half" aria-hidden="true"></span><span>Wave64-only (no Wave32 lowering)</span></span>'
               : (sp.wave64 ? '<span class="compat-entry t-PASS"><span class="dot-ind" aria-hidden="true"></span><span>Wave64 / RDNA</span></span>' : ""),
             sp.intel_explicit ? '<span class="compat-entry t-PASS"><span class="dot-ind" aria-hidden="true"></span><span>Intel Arc explicit</span></span>' : "",

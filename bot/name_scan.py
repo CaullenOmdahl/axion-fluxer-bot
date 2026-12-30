@@ -63,10 +63,38 @@ class NameScan:
         self.locations.extend(name for name in names if name and GAME_NAME_RE.search(name))
 
 
+_MANIFEST_AND_CONFIG_EXTS = frozenset({
+    ".toml", ".json", ".ini", ".cfg", ".yaml", ".yml", ".sh", ".ps1", ".bat", ".cmd", ".cmake",
+})
+_RUNTIME_SOURCE_EXTS = frozenset({
+    ".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl",
+    ".cs", ".py", ".ts", ".tsx", ".js", ".jsx", ".slint", ".go", ".zig", ".swift", ".m", ".mm", ".lua",
+})
+
+
+def _priority_key(file: RepoFile) -> tuple[int, int, str]:
+    """Order manifests/configs (P0) and runtime source (P1) before docs/assets/data (P2).
+
+    // INVARIANT (priority-blob-reading): prevents lexicographically early bloat (e.g. `00_data/`)
+    // from exhausting `RepoFiles`' 80 MiB cap and evicting `crates/` or `src/` from security,
+    // compatibility, default-settings, and `RepoFacts` scans.
+    """
+    low = file.path.lower()
+    base = low.rsplit("/", 1)[-1]
+    dot = base.rfind(".")
+    ext = base[dot:] if dot >= 0 else ""
+    if ext in _MANIFEST_AND_CONFIG_EXTS or base in ("cmakelists.txt", "makefile"):
+        return (0, low.count("/"), low)
+    if ext in _RUNTIME_SOURCE_EXTS:
+        in_core = 0 if low.startswith(("crates/", "src/", "apps/")) else 1
+        return (1 + in_core, low.count("/"), low)
+    return (3, low.count("/"), low)
+
+
 def _read_files(repo: GitRepo, files: list[RepoFile], scan: NameScan) -> None:
     wanted: list[RepoFile] = []
     total = 0
-    for file in files:
+    for file in sorted(files, key=_priority_key):
         total += file.size
         if file.size > MAX_TEXT_BYTES or total > MAX_TOTAL_BYTES:
             scan.complete = False

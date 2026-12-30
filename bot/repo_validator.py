@@ -32,7 +32,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
-from . import anchor_snapshot, default_settings, name_scan, platform_compat, repo_facts, source_resolver
+from . import anchor_snapshot, default_settings, name_scan, net_guard, platform_compat, repo_facts, source_resolver
 from .deepseek import DeepSeekClient
 from .fluxer_client import split_message
 from .git_source import GitError, GitRepo, RepoFile, default_branch as remote_default_branch, find_commit, private_access, remote_refs
@@ -2258,7 +2258,7 @@ def _compat_summary_text(report: ValidationReport) -> str:
     pipe_tags: list[str] = []
     if sp.get("wave32"):
         pipe_tags.append("Wave32")
-    if sp.get("wave64_only") or (sp.get("wave64") and not sp.get("wave32")):
+    if sp.get("wave64_only"):
         pipe_tags.append("Wave64-only (no Wave32)")
     elif sp.get("wave64"):
         pipe_tags.append("Wave64")
@@ -2762,7 +2762,8 @@ class PublicRepoValidator:
     ) -> ValidationReport:
         """Add the name scan, whole-repo trust/compatibility audit, and AI parts, then store the result."""
         apply_name_scan(report, scan)
-        apply_whole_repo_audit(report, scan, file_contents, tree_paths)
+        # Offload whole-repo regex/compat audit off the asyncio event loop (matches backfill path).
+        await asyncio.to_thread(apply_whole_repo_audit, report, scan, file_contents, tree_paths)
         saved = run.saved
         settings_files = _digest(*sorted(scan.files.files))
         reuse = None
@@ -2808,7 +2809,8 @@ class PublicRepoValidator:
             from .repo_ledger import canonical_key_from_parts
 
             rk_facts, _, _, _ = canonical_key_from_parts(host or report.host, report.repo or repo, report.url)
-            repo_facts.save_facts(
+            await asyncio.to_thread(
+                repo_facts.save_facts,
                 self._facts_dir,
                 repo_key=rk_facts,
                 head_sha=run.head_sha,
@@ -4375,8 +4377,13 @@ class PublicRepoValidator:
             if isinstance(anchor.source, anchor_snapshot.AnchorSnapshot):
                 distinctive = anchor.source.distinctive_lines()
             elif self._facts_dir is not None:
+                from .repo_ledger import canonical_key_from_parts
+
+                anc_host = _git_source(spec)[0]
+                anc_host_netloc = urlsplit(anc_host).netloc.lower() if "://" in anc_host else "github.com"
+                anc_key, _, _, _ = canonical_key_from_parts(anc_host_netloc, ref_slug, "")
                 anc_facts = repo_facts.load_facts(
-                    self._facts_dir, f"github.com/{ref_slug.lower()}", dict_bytes=facts_dict_bytes,
+                    self._facts_dir, anc_key, dict_bytes=facts_dict_bytes,
                 )
                 if anc_facts is not None:
                     distinctive = anc_facts.distinctive_lines()
@@ -4707,6 +4714,15 @@ class PublicRepoValidator:
                     slug = slug[:-4]
         is_github = host == "github.com"
 
+        # INVARIANT (primary-ssrf-guard): validate non-GitHub hosts against the unified public-IP guard
+        # before issuing any outbound HTTP or git request (blocks localhost, RFC1918, CGNAT, NAT64).
+        if not is_github and not await net_guard.async_is_safe_public_host(host, allowed_ports=(443,)):
+            return ValidationReport(
+                repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                host=host,
+                error=f"Refused non-public or unresolvable host `{host}`.",
+            )
+
         token = self._own_token if is_github and slug.lower() in self._own_repos else ""
         headers = {
             "Accept": "application/vnd.github+json" if is_github else "application/json",
@@ -4717,14 +4733,23 @@ class PublicRepoValidator:
             if is_github
             else f"https://{host}/api/v1/repos/{slug}"
         )
-        async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
-            # Follow 301/302 redirects on unauthenticated lookups so renamed/DMCA-blocked
-            # GitHub repos resolve to their final 200/451 response. Never follow redirects with `own_token`.
-            meta_resp = await client.get(api_repo_url, follow_redirects=True)
+        async with httpx.AsyncClient(timeout=15.0, headers=headers, follow_redirects=False) as client:
+            # Follow at most 2 redirects on unauthenticated lookups with per-hop SSRF validation so
+            # renamed/DMCA-blocked repos resolve safely. Never follow redirects with `own_token`.
+            try:
+                meta_resp = await net_guard.safe_http_get(
+                    client, api_repo_url, max_redirects=2, allowed_schemes=("https",), allowed_ports=(443,),
+                )
+            except ValueError as exc:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host,
+                    error=str(exc),
+                )
             # Not needed once the repository is public, so the token is tried only after the plain
             # request was refused (404: GitHub's answer for a private one; 403/429: request limit).
             if token and meta_resp.status_code in (403, 404, 429):
-                meta_resp = await client.get(api_repo_url, headers={"Authorization": f"Bearer {token}"})
+                meta_resp = await client.get(api_repo_url, headers={"Authorization": f"Bearer {token}"}, follow_redirects=False)
             # Transparent fallback for self-hosted GitLab instances on arbitrary domains
             # when Forgejo/Gitea `/api/v1/repos/` returns 404.
             if meta_resp.status_code == 404 and not is_github:
@@ -5087,16 +5112,33 @@ class PublicRepoValidator:
         // headers, and rejects any project whose visibility is not `public`.
         """
         repo_url = f"https://{host}/{slug}"
+        if not await net_guard.async_is_safe_public_host(host, allowed_ports=(443,)):
+            return ValidationReport(
+                repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                host=host, url=repo_url,
+                error=f"Refused non-public or unresolvable host `{host}`.",
+            )
         encoded_slug = quote(slug, safe="")
         headers = {
             "Accept": "application/json",
             "User-Agent": "axion-fluxer-bot-validator/1.0",
         }
-        async with httpx.AsyncClient(timeout=15.0, headers=headers, follow_redirects=True) as client:
-            meta_resp = await client.get(
-                f"https://{host}/api/v4/projects/{encoded_slug}",
-                params={"license": "true"},
-            )
+        async with httpx.AsyncClient(timeout=15.0, headers=headers, follow_redirects=False) as client:
+            try:
+                meta_resp = await net_guard.safe_http_get(
+                    client,
+                    f"https://{host}/api/v4/projects/{encoded_slug}",
+                    max_redirects=2,
+                    allowed_schemes=("https",),
+                    allowed_ports=(443,),
+                    params={"license": "true"},
+                )
+            except ValueError as exc:
+                return ValidationReport(
+                    repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                    host=host, url=repo_url,
+                    error=str(exc),
+                )
             if meta_resp.status_code == 404:
                 return ValidationReport(
                     repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
@@ -5199,6 +5241,18 @@ class PublicRepoValidator:
         `iris.radicle.xyz`, etc.) on HTTP 404 or seed connection error.
         """
         candidates = self._radicle_seed_candidates(seed_host) if allow_seed_fallback else [seed_host.lower()]
+        # INVARIANT (primary-ssrf-guard): filter Radicle seed hosts through the public-IP guard.
+        safe_candidates = [
+            c for c in candidates
+            if await net_guard.async_is_safe_public_host(c, allowed_ports=(443,))
+        ]
+        if not safe_candidates:
+            return ValidationReport(
+                repo=rid, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,
+                host=seed_host.lower(),
+                error=f"Refused non-public or unresolvable Radicle seed `{seed_host}`.",
+            )
+        candidates = safe_candidates
         headers = {
             "Accept": "application/json",
             "User-Agent": "axion-fluxer-bot-validator/1.0",
@@ -5206,12 +5260,18 @@ class PublicRepoValidator:
         meta_resp: httpx.Response | None = None
         resolved_seed = candidates[0]
         tried_seeds: list[str] = []
-        async with httpx.AsyncClient(timeout=15.0, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=15.0, headers=headers, follow_redirects=False) as client:
             for cand_seed in candidates:
                 tried_seeds.append(cand_seed)
                 try:
-                    resp = await client.get(f"https://{cand_seed}/api/v1/repos/{rid}")
-                except httpx.HTTPError as exc:
+                    resp = await net_guard.safe_http_get(
+                        client,
+                        f"https://{cand_seed}/api/v1/repos/{rid}",
+                        max_redirects=2,
+                        allowed_schemes=("https",),
+                        allowed_ports=(443,),
+                    )
+                except (httpx.HTTPError, ValueError) as exc:
                     logger.debug("Radicle seed probe failed on %s for %s: %s", cand_seed, rid, exc)
                     if len(candidates) == 1:
                         explorer_url = f"https://radicle.network/nodes/{cand_seed}/{rid}"

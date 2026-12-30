@@ -480,22 +480,10 @@ class ToolContext:
 
 
 def _is_safe_public_url(url: str) -> bool:
-    """SSRF guard: allow only public http(s) hosts, blocking loopback/private/link-local IPs."""
-    try:
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return False
-        host = parsed.hostname.lower()
-        if host in ("localhost",) or host.endswith(".local") or host.endswith(".internal"):
-            return False
-        infos = socket.getaddrinfo(host, None)
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
-                return False
-        return True
-    except Exception:
-        return False
+    """SSRF guard: allow only public http(s) hosts on standard ports (blocks CGNAT/NAT64/private IPs)."""
+    from .net_guard import is_safe_public_url
+
+    return is_safe_public_url(url, allowed_schemes=("http", "https"), allowed_ports=(80, 443))
 
 
 class ToolExecutor:

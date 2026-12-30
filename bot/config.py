@@ -66,6 +66,8 @@ class Config:
     # Persistence (mount a Railway volume at /data for durability across deploys)
     strike_db_path: str = "/tmp/axion-bot-strikes.db"
     memory_db_path: str = "/tmp/axion-bot-memory.db"
+    provenance_db_path: str = "/tmp/axion-bot-provenance.db"
+    snapshot_v2_dir: str = "/tmp/axion-anchor-snapshots-v2"
 
     # Hourly AI replies for a contributor; other tiers are set in main.AI_REPLIES_PER_HOUR
     helpdesk_max_per_hour: int = 12
@@ -75,6 +77,31 @@ class Config:
         token = os.environ.get("FLUXER_BOT_TOKEN", "").strip()
         if not token:
             raise RuntimeError("FLUXER_BOT_TOKEN environment variable is required")
+
+        require_persistent = bool(
+            os.environ.get("RAILWAY_ENVIRONMENT", "").strip()
+            or os.environ.get("REQUIRE_PERSISTENT_DATA", "").strip() in ("1", "true", "TRUE", "yes")
+        )
+        default_dir = "/data" if (require_persistent or os.path.isdir("/data")) else "/tmp"
+        strike_db = os.environ.get("STRIKE_DB_PATH", f"{default_dir}/axion-strikes.db" if default_dir == "/data" else "/tmp/axion-bot-strikes.db").strip()
+        memory_db = os.environ.get("MEMORY_DB_PATH", f"{default_dir}/axion-memory.db" if default_dir == "/data" else "/tmp/axion-bot-memory.db").strip()
+        provenance_db = os.environ.get("PROVENANCE_DB_PATH", f"{default_dir}/axion-provenance.db" if default_dir == "/data" else "/tmp/axion-bot-provenance.db").strip()
+        snapshot_v2 = os.environ.get("SNAPSHOT_V2_DIR", f"{default_dir}/anchor_snapshots_v2" if default_dir == "/data" else "/tmp/axion-anchor-snapshots-v2").strip()
+
+        # INVARIANT (persistent-data-guard): in production (Railway / REQUIRE_PERSISTENT_DATA=1),
+        # fail closed if any durable DB or snapshot v2 path resolves under ephemeral `/tmp`.
+        if require_persistent:
+            for env_name, raw_path in (
+                ("STRIKE_DB_PATH", strike_db),
+                ("MEMORY_DB_PATH", memory_db),
+                ("PROVENANCE_DB_PATH", provenance_db),
+                ("SNAPSHOT_V2_DIR", snapshot_v2),
+            ):
+                resolved = os.path.realpath(raw_path)
+                if resolved == "/tmp" or resolved.startswith("/tmp/"):
+                    raise RuntimeError(
+                        f"{env_name}={raw_path!r} resolves under ephemeral /tmp while persistent data is required"
+                    )
 
         return cls(
             fluxer_bot_token=token,
@@ -103,7 +130,9 @@ class Config:
             deepseek_api_key=os.environ.get("DEEPSEEK_API_KEY", "").strip(),
             deepseek_base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.commandcode.ai/provider/v1").rstrip("/"),
             deepseek_model=os.environ.get("DEEPSEEK_MODEL", "deepseek/deepseek-v4.1-flash").strip(),
-            strike_db_path=os.environ.get("STRIKE_DB_PATH", "/tmp/axion-bot-strikes.db").strip(),
-            memory_db_path=os.environ.get("MEMORY_DB_PATH", "/tmp/axion-bot-memory.db").strip(),
+            strike_db_path=strike_db,
+            memory_db_path=memory_db,
+            provenance_db_path=provenance_db,
+            snapshot_v2_dir=snapshot_v2,
             helpdesk_max_per_hour=int(os.environ.get("HELPDESK_MAX_PER_HOUR", "12")),
         )

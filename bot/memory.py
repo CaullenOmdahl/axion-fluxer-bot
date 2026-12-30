@@ -44,7 +44,12 @@ class MemoryStore:
         parent = os.path.dirname(db_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        self._conn = sqlite3.connect(db_path)
+        self._conn = sqlite3.connect(db_path, timeout=5.0)
+        # INVARIANT (sqlite-wal-durability): enable WAL + busy_timeout so concurrent readers
+        # and Railway restarts never fail with `database is locked` or corrupt the rollback journal.
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS memories (

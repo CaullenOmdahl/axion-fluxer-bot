@@ -445,11 +445,15 @@ async def review_merge_candidates(
     if not candidates:
         return []
 
+    # Track live relocation graph across the loop so 3-way merges (`A->B`, `B->C`) cannot create cycles.
+    live_relocations = relocations_map
     results: list[dict[str, Any]] = []
     reviewed = 0
     for cand in candidates:
         if reviewed >= max_pairs:
             break
+        if _is_already_linked(live_relocations, str(cand.entry_a.repo_key), str(cand.entry_b.repo_key)):
+            continue
         state_a = _entry_state_sig(cand.entry_a)
         state_b = _entry_state_sig(cand.entry_b)
         cached_dec = memory.get_merge_decision(cand.pair_key)
@@ -492,6 +496,17 @@ async def review_merge_candidates(
             merged_entry = (
                 cand.entry_b if canon_entry is cand.entry_a else cand.entry_a
             )
+            # INVARIANT (backbone-merge-protection): when both entries have the same active/inactive
+            # lifecycle status, never merge a canonical backbone node into a non-canonical mirror.
+            from .lineage import own_backbone_node
+
+            canon_active = str(getattr(canon_entry, "status", "") or "").lower() == "active"
+            merged_active = str(getattr(merged_entry, "status", "") or "").lower() == "active"
+            if canon_active == merged_active:
+                canon_bb = own_backbone_node(canon_entry.display_repo, host=canon_entry.host, repo_key=canon_entry.repo_key)
+                merged_bb = own_backbone_node(merged_entry.display_repo, host=merged_entry.host, repo_key=merged_entry.repo_key)
+                if merged_bb is not None and canon_bb is None:
+                    canon_entry, merged_entry = merged_entry, canon_entry
             kind_label = decision.merge_kind.replace("_", " ")
             if str(getattr(merged_entry, "status", "") or "").lower() == "dmca_removed" and "dmca" not in kind_label:
                 kind_label = f"dmca {kind_label}"
@@ -508,6 +523,7 @@ async def review_merge_candidates(
                 reason=link_reason,
                 added_by="ai-merge",
             )
+            live_relocations = memory.list_relocations_map()
             logger.info(
                 "AI-approved merge (%s, %s): %s -> %s (%s)",
                 cand.match_kind,

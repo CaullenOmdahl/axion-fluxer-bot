@@ -298,19 +298,31 @@ def _norm_slug(value: str) -> str:
 
 
 def anchor_to_node(label: str, repo_slug: str = "") -> str | None:
-    """Resolve an anchor label or `owner/repo` slug to a backbone node ID, or None.
+    """Resolve an anchor `owner/repo` slug or label to a backbone node ID, or None.
 
-    Checks an explicit `label` first so historical cached matches labeled `"Larp"` stay mapped
-    to `"larp"` even after `"Larp-More-Better"` split into its own child node `"lmb"`.
+    // INVARIANT (slug-before-label): prevents an arbitrary custom anchor labeled e.g. `"Larp"`
+    // from hijacking the canonical backbone node when `repo_slug` is a non-backbone repository,
+    // while preserving historical cached matches labeled `"Larp"` whose `repo_slug` is a
+    // same-family backbone node (e.g. `"larp-more-better/larp-more-better"`).
     """
-    lbl = (label or "").strip().lower()
-    if lbl and lbl in _ALIAS_TO_NODE:
-        return _ALIAS_TO_NODE[lbl]
-    m = _RAD_RID_RE.search(f"{label} {repo_slug}")
+    m = _RAD_RID_RE.search(f"{repo_slug} {label}")
     rad_cand = f"rad:{m.group(1).lower()}" if m else ""
-    for candidate in (_norm_slug(repo_slug), rad_cand):
+    slug_norm = _norm_slug(repo_slug)
+    slug_nid: str | None = None
+    for candidate in (slug_norm, rad_cand):
         if candidate and candidate in _ALIAS_TO_NODE:
-            return _ALIAS_TO_NODE[candidate]
+            slug_nid = _ALIAS_TO_NODE[candidate]
+            break
+
+    lbl = (label or "").strip().lower()
+    lbl_nid = _ALIAS_TO_NODE.get(lbl) if lbl else None
+    if slug_nid is not None:
+        # Preserve historical same-family label mapping (e.g. label "Larp" on lmb slug).
+        if lbl_nid is not None and NODE_BY_ID[lbl_nid]["family"] == NODE_BY_ID[slug_nid]["family"]:
+            return lbl_nid
+        return slug_nid
+    if lbl_nid is not None and not slug_norm:
+        return lbl_nid
     return None
 
 
@@ -719,37 +731,24 @@ def _fallback_composition(
 
 
 def is_descendant_of(candidate_id: str, ancestor_id: str) -> bool:
-    """Return True if `candidate_id` is a downstream descendant of `ancestor_id`."""
-    cur: str | None = candidate_id
-    seen: set[str] = set()
-    while cur and cur in NODE_BY_ID and cur not in seen:
-        seen.add(cur)
-        parent = NODE_BY_ID[cur]["parent"]
-        if parent == ancestor_id:
-            return True
-        cur = parent
-    return False
+    """Return True if `candidate_id` descends from `ancestor_id` via `parent` or `merged_ancestors`."""
+    if not candidate_id or not ancestor_id or candidate_id not in NODE_BY_ID:
+        return False
+    return ancestor_id in _allowed_same_family_ancestors(candidate_id)
 
 
 def _lca(u: str | None, v: str | None) -> str | None:
-    """Return the lowest common ancestor backbone node of `u` and `v`, or None if disjoint."""
+    """Return the deepest common ancestor backbone node of `u` and `v` (honoring `merged_ancestors`)."""
     if not u or not v or u not in NODE_BY_ID or v not in NODE_BY_ID:
         return None
     if NODE_BY_ID[u]["family"] != NODE_BY_ID[v]["family"]:
         return None
-    ancestors: set[str] = set()
-    cur: str | None = u
-    while cur and cur in NODE_BY_ID and cur not in ancestors:
-        ancestors.add(cur)
-        cur = NODE_BY_ID[cur]["parent"]
-    cur = v
-    seen: set[str] = set()
-    while cur and cur in NODE_BY_ID and cur not in seen:
-        if cur in ancestors:
-            return cur
-        seen.add(cur)
-        cur = NODE_BY_ID[cur]["parent"]
-    return None
+    anc_u = {u} | _allowed_same_family_ancestors(u)
+    anc_v = {v} | _allowed_same_family_ancestors(v)
+    common = anc_u & anc_v
+    if not common:
+        return None
+    return max(common, key=lambda nid: (int(NODE_BY_ID[nid]["depth"]), nid))
 
 
 def _enrich_composition(
@@ -1052,7 +1051,11 @@ def compute_closest_relatives(
     """
     t_key = str(target.get("repo_key") or "").lower()
     t_slug = _norm_slug(str(target.get("display_repo") or target.get("repo_key") or ""))
-    t_own = anchor_to_node("", t_slug)
+    t_own = own_backbone_node(
+        t_slug,
+        host=str(target.get("host") or ""),
+        repo_key=str(target.get("repo_key") or ""),
+    )
     t_lin = target.get("lineage") or analyze_repo_lineage(target)
     t_fam = str(t_lin.get("primary_family") or "independent")
     t_parent = t_lin.get("parent_node")
@@ -1155,7 +1158,11 @@ def compute_closest_relatives(
             continue
 
         o_slug = _norm_slug(str(other.get("display_repo") or other.get("repo_key") or ""))
-        o_own = anchor_to_node("", o_slug)
+        o_own = own_backbone_node(
+            o_slug,
+            host=str(other.get("host") or ""),
+            repo_key=str(other.get("repo_key") or ""),
+        )
         o_lin = other.get("lineage") or analyze_repo_lineage(other)
         o_fam = str(o_lin.get("primary_family") or "independent")
         o_parent = o_lin.get("parent_node")

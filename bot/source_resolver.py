@@ -37,6 +37,7 @@ from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 
+from . import net_guard as _net_guard
 from .git_source import GitError, RepoFile
 
 logger = logging.getLogger("axion.source_resolver")
@@ -174,65 +175,23 @@ def is_gitlab_host(host: str) -> bool:
 
 
 def _ip_is_public(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """True only for globally routable public IPs (rejects loopback, RFC1918, link-local, metadata)."""
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    return not (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_reserved
-        or addr.is_unspecified
-    )
+    """True only for globally routable public IPs (rejects loopback, RFC1918, CGNAT, link-local, metadata)."""
+    return _net_guard.is_public_ip(addr)
 
 
 def is_safe_public_host(host: str) -> bool:
     """Verify `host` resolves exclusively to public IPs before issuing any outbound request.
 
-    // INVARIANT (ssrf-guard): blocks localhost, `.local`/`.internal`, RFC1918, link-local
-    // (`169.254.169.254`), loopback, and unresolvable hosts so untrusted README links or
-    // release redirect URLs can never probe internal Railway/host services.
+    // INVARIANT (ssrf-guard): delegates to `net_guard.is_safe_public_host` so localhost,
+    // `.local`/`.internal`, RFC1918, RFC6598 CGNAT (`100.64.0.0/10`), NAT64/6to4-wrapped
+    // internal IPs, link-local (`169.254.169.254`), loopback, and unresolvable hosts are blocked.
     """
-    raw = (host or "").strip().lower()
-    if not raw:
-        return False
-    # Handle `[::1]:8080` or `host:port`
-    if raw.startswith("["):
-        hostname = raw.split("]", 1)[0].lstrip("[")
-    else:
-        hostname = raw.split(":", 1)[0]
-    if not hostname or hostname in ("localhost", "localhost.localdomain") or hostname.endswith((".local", ".internal")):
-        return False
-    # Direct IP literal check first (no DNS needed).
-    try:
-        return _ip_is_public(ipaddress.ip_address(hostname))
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            return False
-        try:
-            if not _ip_is_public(ipaddress.ip_address(sockaddr[0])):
-                return False
-        except ValueError:
-            return False
-    return True
+    return _net_guard.is_safe_public_host(host, allowed_ports=(80, 443))
 
 
 def is_safe_public_url(url: str) -> bool:
-    """Verify `url` uses http/https and targets a safe public host."""
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return False
-    return is_safe_public_host(parsed.netloc)
+    """Verify `url` uses http/https on standard ports and targets a safe public host."""
+    return _net_guard.is_safe_public_url(url, allowed_schemes=("http", "https"), allowed_ports=(80, 443))
 
 
 def is_source_archive_name(name: str) -> bool:
@@ -512,7 +471,7 @@ async def find_release_source_asset(
     and Gitea/Forgejo (`/api/v1/repos/{slug}/releases`).
     """
     host_l = host.lower()
-    if not is_safe_public_host(host_l):
+    if not await asyncio.to_thread(is_safe_public_host, host_l):
         return None
     is_gh = host_l == "github.com"
     is_gl = is_gitlab_host(host_l) if gitlab is None else gitlab
@@ -533,9 +492,18 @@ async def find_release_source_asset(
 
     owns_client = client is None
     if client is None:
-        client = httpx.AsyncClient(timeout=_HTTP_TIMEOUT, headers=headers, follow_redirects=True)
+        client = httpx.AsyncClient(timeout=_HTTP_TIMEOUT, headers=headers, follow_redirects=False)
     try:
-        resp = await client.get(api_url, params=params, headers=headers)
+        # INVARIANT (per-hop-ssrf): never auto-follow redirects on untrusted release APIs.
+        resp = await _net_guard.safe_http_get(
+            client,
+            api_url,
+            max_redirects=2,
+            allowed_schemes=("http", "https"),
+            allowed_ports=(80, 443),
+            params=params,
+            headers=headers,
+        )
         if resp.status_code != 200:
             return None
         try:
@@ -605,31 +573,38 @@ async def download_release_archive(
     *,
     client: httpx.AsyncClient | None = None,
 ) -> ArchiveSource:
-    """Stream-download a release source archive with SSRF and size-cap enforcement."""
-    if not is_safe_public_url(asset.download_url):
+    """Stream-download a release source archive with per-hop SSRF and size-cap enforcement."""
+    if not await asyncio.to_thread(is_safe_public_url, asset.download_url):
         raise GitError(f"Refused non-public archive URL for {asset.label}")
 
     owns_client = client is None
     headers = {"User-Agent": _USER_AGENT}
     if client is None:
-        client = httpx.AsyncClient(timeout=_DOWNLOAD_TIMEOUT, headers=headers, follow_redirects=True)
+        client = httpx.AsyncClient(timeout=_DOWNLOAD_TIMEOUT, headers=headers, follow_redirects=False)
     try:
-        buf = bytearray()
-        async with client.stream("GET", asset.download_url, headers=headers) as resp:
-            # Verify final redirected URL is also a safe public host.
-            final_url = str(resp.url)
-            if not is_safe_public_url(final_url):
+        current_url = asset.download_url
+        for _hop in range(4):
+            if not await asyncio.to_thread(is_safe_public_url, current_url):
                 raise GitError(f"Refused redirect to non-public host for {asset.label}")
-            if resp.status_code != 200:
-                raise GitError(f"Archive download returned HTTP {resp.status_code} for {asset.label}")
-            content_len = resp.headers.get("content-length")
-            if content_len and content_len.isdigit() and int(content_len) > MAX_ARCHIVE_BYTES:
-                raise GitError(f"Archive {asset.name} exceeds {MAX_ARCHIVE_BYTES // (1024 * 1024)} MiB limit.")
-            async for chunk in resp.aiter_bytes(chunk_size=65_536):
-                buf.extend(chunk)
-                if len(buf) > MAX_ARCHIVE_BYTES:
-                    raise GitError(f"Archive {asset.name} exceeded {MAX_ARCHIVE_BYTES // (1024 * 1024)} MiB during download.")
-        return await asyncio.to_thread(ArchiveSource.from_bytes, asset.download_url, asset.name, bytes(buf))
+            buf = bytearray()
+            async with client.stream("GET", current_url, headers=headers, follow_redirects=False) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location", "").strip()
+                    if not location:
+                        raise GitError(f"Archive download redirect missing Location for {asset.label}")
+                    current_url = urljoin(current_url, location)
+                    continue
+                if resp.status_code != 200:
+                    raise GitError(f"Archive download returned HTTP {resp.status_code} for {asset.label}")
+                content_len = resp.headers.get("content-length")
+                if content_len and content_len.isdigit() and int(content_len) > MAX_ARCHIVE_BYTES:
+                    raise GitError(f"Archive {asset.name} exceeds {MAX_ARCHIVE_BYTES // (1024 * 1024)} MiB limit.")
+                async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                    buf.extend(chunk)
+                    if len(buf) > MAX_ARCHIVE_BYTES:
+                        raise GitError(f"Archive {asset.name} exceeded {MAX_ARCHIVE_BYTES // (1024 * 1024)} MiB during download.")
+            return await asyncio.to_thread(ArchiveSource.from_bytes, asset.download_url, asset.name, bytes(buf))
+        raise GitError(f"Archive download exceeded max redirects for {asset.label}")
     finally:
         if owns_client:
             await client.aclose()

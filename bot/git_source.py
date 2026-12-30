@@ -36,6 +36,7 @@ _RELEASE_RE = re.compile(r"\b(?:v?\d+\.\d+(?:\.\d+)?|release)\b", re.IGNORECASE)
 _GIT = (
     "git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
     "-c", "http.userAgent=axion-fluxer-bot-validator/1.0", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30",
+    "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
 )
 
 
@@ -70,6 +71,7 @@ def _env() -> dict[str, str]:
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "LC_ALL": "C",
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https",
+        "GIT_NO_REPLACE_OBJECTS": "1",
     }
     access = _ACCESS.get()
     if access:
@@ -173,7 +175,9 @@ class GitRepo:
         for row in filter(None, out.decode("utf-8", "replace").split("\0")):
             meta, path = row.split("\t", 1)
             _mode, kind, sha, size = meta.split()
-            if kind == "blob":
+            # INVARIANT (no-symlink-blobs): Git stores symlinks as `mode == 120000, kind == blob`.
+            # Skip symlinks so symlink target strings are never indexed as regular source files.
+            if kind == "blob" and _mode != "120000":
                 found.append(RepoFile(path, sha, int(size)))
         return found
 
@@ -182,14 +186,19 @@ class GitRepo:
         out = await _git("cat-file", "blob", name, folder=self._folder)
         return out[:limit].decode("utf-8", "replace")
 
-    def read_many(self, files: Iterable[RepoFile]) -> Iterator[tuple[RepoFile, bytes]]:
-        """Contents of many files through one git process. Blocking: call it from a worker thread."""
-        with subprocess.Popen(
+    def read_many(self, files: Iterable[RepoFile], *, timeout_seconds: float = FETCH_SECONDS) -> Iterator[tuple[RepoFile, bytes]]:
+        """Contents of many files through one git process with a hard deadline + killpg. Blocking: call from a worker thread."""
+        deadline = time.monotonic() + max(5.0, float(timeout_seconds))
+        process = subprocess.Popen(
             [*_GIT, "--git-dir", str(self._folder), "cat-file", "--batch"], env=_env(),
+            start_new_session=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        ) as process:
+        )
+        try:
             assert process.stdin and process.stdout
             for file in files:
+                if time.monotonic() > deadline:
+                    raise GitError(f"git cat-file --batch exceeded {timeout_seconds:g} s")
                 process.stdin.write(file.sha.encode() + b"\n")
                 process.stdin.flush()
                 header = process.stdout.readline().split()  # `<sha> blob <size>`
@@ -201,6 +210,17 @@ class GitRepo:
                     raise GitError(f"could not read all of {file.path}")
                 yield file, data
             process.stdin.close()
+            process.wait(timeout=max(1.0, deadline - time.monotonic()))
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    process.kill()
+                try:
+                    process.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
 
     async def older_versions(self, commit: str) -> list[str]:
         """Up to 3 earlier versions: newest release tags, else release commits, else spaced commits."""
