@@ -941,3 +941,103 @@ def test_runnable_code_only_strips_tests_comments_locales_and_rescues_containmen
     assert matches[0][0] == "Darner"
     assert abs(matches[0][4] - 10.0) < 0.2
     assert novel_pct is not None and abs(novel_pct - 90.0) < 0.2
+
+
+def test_larp_vs_lmb_vs_cross_host_continuation_and_strict_dag_ancestors(tmp_path: Path) -> None:
+    """Ensure `larpcity/larp`, `larp-more-better`, and `git.larpcity.xyz/larpcity/larp` cannot all
+    report >90% novel code, and sibling backbone branches never contaminate each other.
+    """
+    from bot import lineage
+
+    facts_dir = tmp_path / "repo_facts"
+    victory_code = "\n".join(f"pub fn vic_root_{i}(a: u32) -> u32 {{ a + {i} }}" for i in range(10))
+    larp_layer = "\n".join(f"pub fn larp_engine_{i}(b: u64) -> u64 {{ b * {i + 1} }}" for i in range(90))
+    lmb_delta = "\n".join(f"pub fn lmb_guard_{i}(c: usize) -> usize {{ c ^ {i} }}" for i in range(30))
+    xyz_delta = "\n".join(f"pub fn xyz_cont_{i}(d: usize) -> usize {{ d + {i * 3} }}" for i in range(20))
+
+    # 1. VIctory (root: 10 LOC in `src/vic.rs`)
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/marvisak/victory",
+        head_sha="v0",
+        tree_paths=["src/vic.rs"],
+        source_blobs=[("src/vic.rs", "sha_vic", len(victory_code))],
+        repo_files=_DummyRepoFiles({"src/vic.rs": victory_code}),
+    )
+    # 2. LarpCity (depth 1 on github.com: 10 VIctory + 90 Larp = 100 LOC -> 90% novel)
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/larpcity/larp",
+        head_sha="lc1",
+        tree_paths=["src/vic.rs", "src/larp_engine.rs"],
+        source_blobs=[
+            ("src/vic.rs", "sha_vic", len(victory_code)),
+            ("src/larp_engine.rs", "sha_lc", len(larp_layer)),
+        ],
+        repo_files=_DummyRepoFiles({"src/vic.rs": victory_code, "src/larp_engine.rs": larp_layer}),
+    )
+    # 3. Larp-More-Better (depth 2 under Larp: 100 Larp + 30 LMB = 130 LOC -> 30/130 = 23.1% novel!)
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/larp-more-better/larp-more-better",
+        head_sha="lmb1",
+        tree_paths=["src/vic.rs", "src/larp_engine.rs", "src/lmb_guard.rs"],
+        source_blobs=[
+            ("src/vic.rs", "sha_vic", len(victory_code)),
+            ("src/larp_engine.rs", "sha_lc", len(larp_layer)),
+            ("src/lmb_guard.rs", "sha_lmb", len(lmb_delta)),
+        ],
+        repo_files=_DummyRepoFiles({
+            "src/vic.rs": victory_code,
+            "src/larp_engine.rs": larp_layer,
+            "src/lmb_guard.rs": lmb_delta,
+        }),
+    )
+    # 4. Cross-host continuation `git.larpcity.xyz/larpcity/larp` (100 Larp + 20 delta = 120 LOC -> 16.7% novel!)
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="git.larpcity.xyz/larpcity/larp",
+        head_sha="xyz1",
+        tree_paths=["src/vic.rs", "src/larp_engine.rs", "src/xyz_cont.rs"],
+        source_blobs=[
+            ("src/vic.rs", "sha_vic", len(victory_code)),
+            ("src/larp_engine.rs", "sha_lc", len(larp_layer)),
+            ("src/xyz_cont.rs", "sha_xyz", len(xyz_delta)),
+        ],
+        repo_files=_DummyRepoFiles({
+            "src/vic.rs": victory_code,
+            "src/larp_engine.rs": larp_layer,
+            "src/xyz_cont.rs": xyz_delta,
+        }),
+    )
+
+    f_vic = repo_facts.load_facts(facts_dir, "github.com/marvisak/victory")
+    f_larp = repo_facts.load_facts(facts_dir, "github.com/larpcity/larp")
+    f_lmb = repo_facts.load_facts(facts_dir, "github.com/larp-more-better/larp-more-better")
+    f_xyz = repo_facts.load_facts(facts_dir, "git.larpcity.xyz/larpcity/larp")
+    assert f_vic and f_larp and f_lmb and f_xyz
+
+    anchors = [
+        ("VIctory", "Marvisak/VIctory", f_vic),
+        ("Larp", "larpcity/larp", f_larp),
+        ("Larp-More-Better", "larp-more-better/larp-more-better", f_lmb),
+    ]
+
+    # Canonical LarpCity compares ONLY against its strict ancestor VIctory (never downstream LMB) -> 90.0% novel.
+    m_larp, nov_larp, _ = repo_facts.compute_overlap_from_facts(f_larp, anchors, target_slug="larpcity/larp")
+    assert nov_larp is not None and abs(nov_larp - 90.0) < 0.2
+    assert all(m[0] != "Larp-More-Better" for m in m_larp)
+
+    # Larp-More-Better compares against LarpCity -> ~23.1% novel (NOT >90%!).
+    m_lmb, nov_lmb, _ = repo_facts.compute_overlap_from_facts(
+        f_lmb, anchors, target_slug="larp-more-better/larp-more-better"
+    )
+    assert nov_lmb is not None and nov_lmb < 25.0
+    assert any(m[0] == "Larp" and m[4] > 75.0 for m in m_lmb)
+
+    # Cross-host `git.larpcity.xyz/larpcity/larp` is NOT canonical github.com/larpcity/larp -> ~16.7% novel!
+    assert lineage.own_backbone_node("larpcity/larp", host="git.larpcity.xyz") is None
+    assert lineage.own_backbone_node("larpcity/larp", host="github.com") == "larp"
+    m_xyz, nov_xyz, _ = repo_facts.compute_overlap_from_facts(f_xyz, anchors, target_slug="larpcity/larp")
+    assert nov_xyz is not None and nov_xyz < 20.0
+    assert any(m[0] == "Larp" and m[4] > 80.0 for m in m_xyz)

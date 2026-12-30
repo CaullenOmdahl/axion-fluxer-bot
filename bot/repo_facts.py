@@ -699,15 +699,17 @@ def compute_overlap_from_facts(
     if total_weight <= 0 or total_files <= 0:
         return [], None, []
 
-    target_nid = _lineage.anchor_to_node("", target_slug)
+    target_nid = _lineage.own_backbone_node(target_slug, repo_key=facts.repo_key)
     matches: list[tuple[str, str, int, int, float]] = []
     anchor_contributions: list[tuple[str, dict[str, float]]] = []
 
     for label, ref_slug, src in anchors:
-        if target_slug.lower() == ref_slug.lower():
+        if target_slug.lower() == ref_slug.lower() and not (
+            target_nid is None and _lineage.anchor_to_node(label, ref_slug) is not None
+        ):
             continue
         anc_nid = _lineage.anchor_to_node(label, ref_slug)
-        if target_nid and anc_nid and (anc_nid == target_nid or _lineage.is_descendant_of(anc_nid, target_nid)):
+        if _lineage.should_skip_anchor_for_target(target_nid, anc_nid):
             continue
         fam_id = anc_nid or _lineage.anchor_to_family(label, ref_slug)
 

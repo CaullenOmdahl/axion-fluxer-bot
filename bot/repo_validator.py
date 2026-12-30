@@ -384,16 +384,18 @@ _MAX_FILE_BYTES = 16_384
 REFERENCE_REPOS: tuple[tuple[str, str], ...] = (
     ("VIctory", "Marvisak/VIctory"),
     ("hyphenn", "fxceless/victory-fork"),
-    ("Larp", "larp-more-better/larp-more-better"),
+    ("Larp", "larpcity/larp"),
+    ("Larp-More-Better", "larp-more-better/larp-more-better"),
     ("Vodka", "skuza-oss/vodka"),
-    ("Vodka Continued", "https://git.gtahub.st/clemesbot1/vodka-continued"),
     ("Hustler (CoinTosser)", "https://git.gtahub.st/skodar/CoinTosser"),
+    ("Vodka Continued", "https://git.gtahub.st/clemesbot1/vodka-continued"),
     ("Darner", "https://git.gtahub.st/TrustNo1/Darner"),
     ("LarpSandwich Native", "https://git.gtahub.st/LarpSandwich/LarpSandwich_Native"),
     ("Leonida", "ItsNotRexed/Leonida"),
     ("xcl", "ivall/xcl"),
     ("Xbox2Windows", "R0Y00/Xbox2Windows"),
     ("TuxBox", "brcly/TuxBox"),
+    ("PengVIn", "https://oak.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b"),
 )
 
 # Finished results are kept in the volume-backed SQLite store. A commit never changes, so nothing
@@ -3173,7 +3175,6 @@ class PublicRepoValidator:
         if extra_anchors:
             anchor_specs.extend(extra_anchors)
         anchor_specs.extend([
-            ("LarpCity", "larpcity/larp"),
             ("ReVIctory", "ReTerryDavis/ReVIctory"),
             ("Kelvaroq (Archive Rust)", "stellarr-studio/kelvaroq"),
         ])
@@ -3258,6 +3259,17 @@ class PublicRepoValidator:
             expected_sha=head_sha or "",
             dict_bytes=shared_dict_bytes,
         )
+        overlap_facts = facts
+        if overlap_facts is None:
+            snap = self._snapshot(report.repo or repo)
+            if snap is not None and (not head_sha or not snap.commit or head_sha.lower() == snap.commit.lower()):
+                sf = {p: [s, max(1, len(j) * 3), j] for p, (s, j) in snap._files.items()}
+                overlap_facts = repo_facts.RepoFacts(
+                    repo_key=rk,
+                    head_sha=snap.commit,
+                    tree_paths=list(sf),
+                    source_files=sf,
+                )
 
         changed = False
         # 1. Tree-level deterministic rules (LICENSE + replacement assets)
@@ -3300,8 +3312,8 @@ class PublicRepoValidator:
                         )
                 changed = True
 
-        # 3. Exact line-verified overlap, novelty, and family breakdown (non-mod repos with facts)
-        if facts is not None and not report.is_mod and offline_anchors:
+        # 3. Exact line-verified overlap, novelty, and family breakdown (non-mod repos with facts or snapshot)
+        if overlap_facts is not None and not report.is_mod and offline_anchors:
             row_anchors = offline_anchors
             if report.parent_spec:
                 p_host, p_slug = _parse_anchor_spec(report.parent_spec)
@@ -3310,7 +3322,7 @@ class PublicRepoValidator:
                     if p_src is not None:
                         row_anchors = [*offline_anchors, (f"Upstream ({p_slug})", p_slug, p_src)]
             new_matches, new_novel, new_breakdown = repo_facts.compute_overlap_from_facts(
-                facts,
+                overlap_facts,
                 row_anchors,
                 target_slug=report.repo or repo,
             )
@@ -3327,7 +3339,7 @@ class PublicRepoValidator:
         if changed:
             data["report"] = _validation_report_to_dict(report)
         data["price_rules"] = _PRICE_RULES
-        if facts is not None:
+        if overlap_facts is not None:
             data["facts_recompute_rules"] = rules_sig
         return changed, json.dumps(data, ensure_ascii=False, separators=(",", ":")), report, rk
 
@@ -4320,19 +4332,21 @@ class PublicRepoValidator:
             if ratio > slot.get(fam_id, 0.0):
                 slot[fam_id] = ratio
 
-        target_nid = _lineage.anchor_to_node("", target_slug)
+        target_nid = _lineage.own_backbone_node(target_slug, repo_key=str(getattr(target, "url", "") or ""))
         # Collect per-anchor verified file ratios first so families whose repo-wide raw overlap
         # is < `min_pct` (5.0%) are excluded from `best_file_shared` and `per_file_family`.
         anchor_contributions: list[tuple[str, dict[str, float]]] = []
         facts_dict_bytes = repo_facts.read_dict_bytes(self._facts_dir) if self._facts_dir is not None else b""
 
         for label, (spec, anchor) in anchors.items():
-            if anchor.slug.lower() == target_lower:
+            if anchor.slug.lower() == target_lower and not (
+                target_nid is None and _lineage.anchor_to_node(label, anchor.slug) is not None
+            ):
                 continue
             anc_nid = _lineage.anchor_to_node(label, anchor.slug)
-            # INVARIANT (no-descendant-attribution): never compare a backbone node against itself
-            # or any downstream descendant (e.g. VIctory must not inherit from Vodka).
-            if target_nid and anc_nid and (anc_nid == target_nid or _lineage.is_descendant_of(anc_nid, target_nid)):
+            # INVARIANT (strict-ancestor-only): within a backbone node's own Core family, never
+            # compare against itself, its descendants, or later/sibling branches.
+            if _lineage.should_skip_anchor_for_target(target_nid, anc_nid):
                 continue
             fam_id = anc_nid or _lineage.anchor_to_family(label, anchor.slug)
 

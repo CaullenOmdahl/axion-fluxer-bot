@@ -61,6 +61,13 @@ CORE_FAMILIES: tuple[dict[str, Any], ...] = (
         "description": "Independent Rust runtime lineage (stellarr-studio/kelvaroq)",
     },
     {
+        "id": "pengvin",
+        "label": "PengVIn",
+        "root_slug": "rad:z2k8fticzsezb5pf9ydfk2ghy3v3b",
+        "color": "#14b8a6",
+        "description": "Independent PengVIn Rust runtime lineage (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b)",
+    },
+    {
         "id": "independent",
         "label": "Independent / Clean-Room",
         "root_slug": "",
@@ -82,6 +89,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "victory",
         "label": "VIctory",
         "slug": "Marvisak/VIctory",
+        "host": "github.com",
         "parent": None,
         "depth": 0,
         "color": "#3b82f6",
@@ -92,6 +100,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "victory",
         "label": "hyphenn",
         "slug": "fxceless/victory-fork",
+        "host": "github.com",
         "parent": "victory",
         "depth": 1,
         "color": "#0284c7",
@@ -101,47 +110,63 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "id": "larp",
         "family": "victory",
         "label": "Larp",
-        "slug": "larp-more-better/larp-more-better",
+        "slug": "larpcity/larp",
+        "host": "github.com",
         "parent": "victory",
         "depth": 1,
         "color": "#6366f1",
-        "aliases": ("larp", "larpcity", "larpcity/larp", "larp-more-better/larp-more-better"),
+        "aliases": ("larp", "larpcity", "larpcity/larp"),
+    },
+    {
+        "id": "lmb",
+        "family": "victory",
+        "label": "Larp-More-Better",
+        "slug": "larp-more-better/larp-more-better",
+        "host": "github.com",
+        "parent": "larp",
+        "depth": 2,
+        "color": "#818cf8",
+        "aliases": ("lmb", "larp-more-better", "larp-more-better/larp-more-better"),
     },
     {
         "id": "vodka",
         "family": "victory",
         "label": "Vodka",
         "slug": "skuza-oss/vodka",
+        "host": "github.com",
         "parent": "larp",
         "depth": 2,
         "color": "#0ea5e9",
         "aliases": ("vodka", "skuza-oss/vodka"),
     },
     {
-        "id": "vodka_continued",
-        "family": "victory",
-        "label": "Vodka Continued",
-        "slug": "clemesbot1/vodka-continued",
-        "parent": "vodka",
-        "depth": 3,
-        "color": "#38bdf8",
-        "aliases": ("vodka continued", "vodka-continued", "clemesbot1/vodka-continued"),
-    },
-    {
         "id": "cointosser",
         "family": "victory",
         "label": "Hustler (CoinTosser)",
         "slug": "skodar/CoinTosser",
+        "host": "git.gtahub.st",
         "parent": "vodka",
         "depth": 3,
         "color": "#14b8a6",
         "aliases": ("hustler", "hustler (cointosser)", "cointosser", "skodar/cointosser"),
     },
     {
+        "id": "vodka_continued",
+        "family": "victory",
+        "label": "Vodka Continued",
+        "slug": "clemesbot1/vodka-continued",
+        "host": "git.gtahub.st",
+        "parent": "cointosser",
+        "depth": 4,
+        "color": "#38bdf8",
+        "aliases": ("vodka continued", "vodka-continued", "clemesbot1/vodka-continued"),
+    },
+    {
         "id": "darner",
         "family": "victory",
         "label": "Darner",
         "slug": "TrustNo1/Darner",
+        "host": "git.gtahub.st",
         "parent": "cointosser",
         "depth": 4,
         "color": "#10b981",
@@ -152,6 +177,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "victory",
         "label": "LarpSandwich Native",
         "slug": "LarpSandwich/LarpSandwich_Native",
+        "host": "git.gtahub.st",
         "parent": "cointosser",
         "depth": 4,
         "color": "#2dd4bf",
@@ -167,6 +193,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "victory",
         "label": "Kelvaroq",
         "slug": "fablinoo/kelvaroq",
+        "host": "github.com",
         "parent": "larp",
         "depth": 2,
         "color": "#f97316",
@@ -177,6 +204,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "victory",
         "label": "ReVIctory",
         "slug": "ReTerryDavis/ReVIctory",
+        "host": "github.com",
         "parent": "hyphenn",
         "depth": 2,
         "color": "#8b5cf6",
@@ -187,6 +215,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "leonida",
         "label": "Leonida",
         "slug": "ItsNotRexed/Leonida",
+        "host": "github.com",
         "parent": None,
         "depth": 0,
         "color": "#a855f7",
@@ -197,6 +226,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "xcl",
         "label": "xcl",
         "slug": "ivall/xcl",
+        "host": "github.com",
         "parent": None,
         "depth": 0,
         "color": "#06b6d4",
@@ -207,6 +237,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "xbox2windows",
         "label": "Xbox2Windows",
         "slug": "R0Y00/Xbox2Windows",
+        "host": "github.com",
         "parent": None,
         "depth": 0,
         "color": "#f59e0b",
@@ -217,6 +248,7 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "tuxbox",
         "label": "TuxBox",
         "slug": "brcly/TuxBox",
+        "host": "github.com",
         "parent": None,
         "depth": 0,
         "color": "#ec4899",
@@ -227,10 +259,26 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "family": "kelvaroq",
         "label": "Kelvaroq (Archive Rust)",
         "slug": "stellarr-studio/kelvaroq",
+        "host": "github.com",
         "parent": None,
         "depth": 0,
         "color": "#d97706",
         "aliases": ("stellarr-studio/kelvaroq",),
+    },
+    {
+        "id": "pengvin",
+        "family": "pengvin",
+        "label": "PengVIn",
+        "slug": "rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+        "host": "oak.radicle.garden",
+        "parent": None,
+        "depth": 0,
+        "color": "#14b8a6",
+        "aliases": (
+            "pengvin",
+            "rad:z2k8fticzsezb5pf9ydfk2ghy3v3b",
+            "pengvin (rad:z2k8fticzsezb5pf9ydfk2ghy3v3b)",
+        ),
     },
 )
 
@@ -255,11 +303,63 @@ def _norm_slug(value: str) -> str:
 
 
 def anchor_to_node(label: str, repo_slug: str = "") -> str | None:
-    """Resolve an anchor label or `owner/repo` slug to a backbone node ID, or None."""
-    for candidate in (_norm_slug(repo_slug), (label or "").strip().lower()):
+    """Resolve an anchor label or `owner/repo` slug to a backbone node ID, or None.
+
+    Checks an explicit `label` first so historical cached matches labeled `"Larp"` stay mapped
+    to `"larp"` even after `"Larp-More-Better"` split into its own child node `"lmb"`.
+    """
+    lbl = (label or "").strip().lower()
+    if lbl and lbl in _ALIAS_TO_NODE:
+        return _ALIAS_TO_NODE[lbl]
+    m = _RAD_RID_RE.search(f"{label} {repo_slug}")
+    rad_cand = f"rad:{m.group(1).lower()}" if m else ""
+    for candidate in (_norm_slug(repo_slug), rad_cand):
         if candidate and candidate in _ALIAS_TO_NODE:
             return _ALIAS_TO_NODE[candidate]
     return None
+
+
+def _extract_host(value: str) -> str:
+    s = (value or "").strip().lower()
+    for prefix in ("https://", "http://", "radicle://"):
+        if s.startswith(prefix):
+            s = s[len(prefix) :]
+    parts = s.strip("/").split("/")
+    if len(parts) >= 2 and ("." in parts[0] or ":" in parts[0]) and not parts[0].startswith("rad:"):
+        return parts[0]
+    return ""
+
+
+def own_backbone_node(repo_slug: str, *, host: str = "", repo_key: str = "") -> str | None:
+    """Return a backbone node ID ONLY when the target repository IS that canonical upstream
+    (matching its canonical host, e.g. `github.com/larpcity/larp`, so a later continuation on
+    another host like `git.larpcity.xyz/larpcity/larp` is still diffed against `Larp`).
+    """
+    nid = anchor_to_node("", repo_slug or repo_key)
+    if nid is None:
+        return None
+    if "rad:" in f"{repo_slug} {repo_key}".lower():
+        return nid
+    eff_host = (host or _extract_host(repo_key) or _extract_host(repo_slug)).strip().lower()
+    canon_host = str(NODE_BY_ID[nid].get("host") or "").strip().lower()
+    if eff_host and canon_host and eff_host != canon_host:
+        return None
+    return nid
+
+
+def should_skip_anchor_for_target(target_nid: str | None, anc_nid: str | None) -> bool:
+    """True when `target_nid` is a canonical backbone node and `anc_nid` is NOT a strict ancestor
+    within the same Core family (prevents self, descendant, and sibling/later branch loops).
+    """
+    if not target_nid or not anc_nid:
+        return False
+    if target_nid == anc_nid or is_descendant_of(anc_nid, target_nid):
+        return True
+    t_node = NODE_BY_ID.get(target_nid)
+    a_node = NODE_BY_ID.get(anc_nid)
+    if t_node and a_node and t_node["family"] == a_node["family"]:
+        return not is_descendant_of(target_nid, anc_nid)
+    return False
 
 
 def anchor_to_family(label: str, repo_slug: str = "") -> str:
@@ -640,24 +740,44 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
         raw_breakdown = []
 
     verdict_u = str(item.get("verdict") or "").upper()
-    own_node_id = anchor_to_node("", repo_slug)
+    status_l = str(item.get("status") or "").lower()
+    if verdict_u == "UNVALIDATED" and status_l != "dmca_removed" and not overlap_matches and not raw_breakdown:
+        return {
+            "primary_family": "unvalidated",
+            "primary_family_label": "Unvalidated",
+            "primary_family_color": OTHER_COLOR,
+            "parent_node": None,
+            "parent_label": "Unvalidated",
+            "parent_pct": None,
+            "is_core_root": False,
+            "is_backbone_self": False,
+            "path": [],
+            "horizontal_ports": [],
+            "composition": [],
+            "exact_breakdown": False,
+        }
+    own_node_id = own_backbone_node(
+        str(item.get("display_repo") or repo_slug),
+        host=str(item.get("host") or ""),
+        repo_key=str(item.get("repo_key") or ""),
+    )
 
-    # Generalize backbone self-placement to ALL known backbone nodes (both Core Roots and
-    # intermediate branch heads like hyphenn, Larp, Vodka, fablinoo/kelvaroq, ReVIctory).
+    # Generalize backbone self-placement to ALL canonical backbone nodes (both Core Roots and
+    # intermediate branch heads like hyphenn, Larp, Larp-More-Better, Vodka, Darner, ReVIctory).
     if own_node_id is not None:
         fam_id = NODE_BY_ID[own_node_id]["family"]
         fam_label, fam_color = family_meta(fam_id)
         is_core_root = NODE_BY_ID[own_node_id]["parent"] is None
         path_nodes = node_path(own_node_id)
 
-        # INVARIANT (no-descendant-attribution): never attribute a backbone node's code to
-        # itself or its own downstream descendants.
+        # INVARIANT (strict-ancestor-only): within a backbone node's own Core family, never
+        # attribute its code to itself, its descendants, or later/sibling branches.
         non_desc_matches = [
             m
             for m in overlap_matches
-            if not (
-                (nid := anchor_to_node(str(m.get("anchor") or ""), str(m.get("repo") or ""))) is not None
-                and (nid == own_node_id or is_descendant_of(nid, own_node_id))
+            if not should_skip_anchor_for_target(
+                own_node_id,
+                anchor_to_node(str(m.get("anchor") or ""), str(m.get("repo") or "")),
             )
         ]
         filtered_breakdown = [
@@ -665,7 +785,7 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
             for s in raw_breakdown
             if not (
                 (sid := str(s.get("id") or "")) in NODE_BY_ID
-                and (sid == own_node_id or is_descendant_of(sid, own_node_id))
+                and should_skip_anchor_for_target(own_node_id, sid)
             )
         ]
 

@@ -37,7 +37,7 @@ def line_key(line: str) -> str:
 
 def _norm_snapshot_slug(slug: str) -> str:
     s = (slug or "").strip().rstrip("/").removesuffix(".git")
-    for prefix in ("https://", "http://"):
+    for prefix in ("https://", "http://", "radicle://"):
         if s.lower().startswith(prefix):
             s = s[len(prefix) :]
             if "/" in s:
@@ -47,7 +47,8 @@ def _norm_snapshot_slug(slug: str) -> str:
 
 
 def _file_for(slug: str) -> Path:
-    return SNAPSHOT_DIR / (_norm_snapshot_slug(slug).lower().replace("/", "__") + ".json.gz")
+    norm = _norm_snapshot_slug(slug).lower().replace("/", "__").replace(":", "__")
+    return SNAPSHOT_DIR / (norm + ".json.gz")
 
 
 class AnchorSnapshot:
