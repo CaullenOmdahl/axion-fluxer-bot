@@ -165,6 +165,24 @@ class MemoryStore:
             )
             """
         )
+        # Cached AI merge/keep-separate decisions for same-name / same-developer repo pairs.
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS repo_merge_decisions (
+                pair_key TEXT PRIMARY KEY,
+                repo_a TEXT NOT NULL,
+                repo_b TEXT NOT NULL,
+                sha_a TEXT NOT NULL DEFAULT '',
+                sha_b TEXT NOT NULL DEFAULT '',
+                match_kind TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                canonical_key TEXT NOT NULL DEFAULT '',
+                merged_key TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                decided_at INTEGER NOT NULL
+            )
+            """
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -719,6 +737,106 @@ class MemoryStore:
             ).fetchall()
         return [self._row_to_ledger(r) for r in rows]
 
+    def purge_nonexistent_ledger_entries(self) -> list[str]:
+        """Remove unvalidated nonexistent/unreachable/private stub rows from `repo_ledger`.
+
+        INVARIANT (reject-nonexistent-only-accept-dmca): repositories that never existed or were
+        never successfully validated must not sit in the ledger unless they are `dmca_removed`.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT repo_key FROM repo_ledger
+            WHERE status IN ('unreachable', 'private')
+              AND validation_count = 0
+              AND last_validated_at = 0
+            """
+        ).fetchall()
+        keys = [str(r[0]) for r in rows if r and r[0]]
+        if not keys:
+            return []
+        placeholders = ",".join("?" for _ in keys)
+        self._conn.execute(f"DELETE FROM repo_ledger WHERE repo_key IN ({placeholders})", keys)
+        self._conn.execute(
+            f"DELETE FROM repo_relocations WHERE from_repo_key IN ({placeholders}) OR to_repo_key IN ({placeholders})",
+            [*keys, *keys],
+        )
+        self._conn.commit()
+        return keys
+
+    def get_merge_decision(self, pair_key: str) -> dict[str, Any] | None:
+        """Return a cached AI merge decision for `pair_key`, or `None`."""
+        row = self._conn.execute(
+            """
+            SELECT pair_key, repo_a, repo_b, sha_a, sha_b, match_kind,
+                   decision, canonical_key, merged_key, reason, decided_at
+            FROM repo_merge_decisions WHERE pair_key = ?
+            """,
+            ((pair_key or "").strip().lower(),),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "pair_key": str(row[0]),
+            "repo_a": str(row[1]),
+            "repo_b": str(row[2]),
+            "sha_a": str(row[3]),
+            "sha_b": str(row[4]),
+            "match_kind": str(row[5]),
+            "decision": str(row[6]),
+            "canonical_key": str(row[7]),
+            "merged_key": str(row[8]),
+            "reason": str(row[9]),
+            "decided_at": int(row[10]),
+        }
+
+    def save_merge_decision(
+        self,
+        *,
+        pair_key: str,
+        repo_a: str,
+        repo_b: str,
+        sha_a: str,
+        sha_b: str,
+        match_kind: str,
+        decision: str,
+        canonical_key: str = "",
+        merged_key: str = "",
+        reason: str = "",
+    ) -> None:
+        """Persist an AI merge / keep-separate decision for one repo pair."""
+        now = int(time.time())
+        self._conn.execute(
+            """
+            INSERT INTO repo_merge_decisions (
+                pair_key, repo_a, repo_b, sha_a, sha_b, match_kind,
+                decision, canonical_key, merged_key, reason, decided_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(pair_key) DO UPDATE SET
+                sha_a = excluded.sha_a,
+                sha_b = excluded.sha_b,
+                match_kind = excluded.match_kind,
+                decision = excluded.decision,
+                canonical_key = excluded.canonical_key,
+                merged_key = excluded.merged_key,
+                reason = excluded.reason,
+                decided_at = excluded.decided_at
+            """,
+            (
+                (pair_key or "").strip().lower(),
+                self._norm_repo_key(repo_a),
+                self._norm_repo_key(repo_b),
+                sha_a,
+                sha_b,
+                match_kind,
+                decision,
+                self._norm_repo_key(canonical_key) if canonical_key else "",
+                self._norm_repo_key(merged_key) if merged_key else "",
+                reason[:500],
+                now,
+            ),
+        )
+        self._conn.commit()
+
     def link_repo_relocation(
         self,
         *,
@@ -735,7 +853,11 @@ class MemoryStore:
     ) -> None:
         """Record a directed cross-repo relocation edge and ensure both repos exist in `repo_ledger`."""
         now = int(time.time())
-        old_status = "dmca_removed" if "dmca" in reason.lower() else "relocated"
+        existing_from = self.get_ledger_entry(from_key)
+        is_dmca = "dmca" in reason.lower() or (
+            existing_from is not None and str(getattr(existing_from, "status", "")).lower() == "dmca_removed"
+        )
+        old_status = "dmca_removed" if is_dmca else "relocated"
         self.set_ledger_status(
             repo_key=from_key, display_repo=from_display, host=from_host, url=from_url,
             status=old_status, notes=f"Relocated to {to_key} ({reason})",

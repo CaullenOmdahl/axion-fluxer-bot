@@ -48,9 +48,11 @@ from bot.repo_ledger import (
     canonical_repo_identity,
     format_ledger_entry_embed,
     format_ledger_list_embed,
+    is_dmca_takedown_error,
     normalize_status,
     parse_ledger_command,
 )
+from bot.repo_merger import review_merge_candidates
 from bot.repo_validator import (
     MAX_CUSTOM_ANCHORS,
     REFERENCE_REPOS,
@@ -1073,11 +1075,23 @@ class AxionBot:
         preds, succs = self.memory.get_repo_lineage(repo_key)
         if report.error:
             existing_entry = self.memory.get_ledger_entry(repo_key)
-            if existing_entry and existing_entry.status == "active" and "not found" in report.error.lower():
+            if is_dmca_takedown_error(report.error):
+                # INVARIANT (reject-nonexistent-only-accept-dmca): confirmed DMCA/HTTP 451 takedowns
+                # are accepted into the ledger as `dmca_removed`; nonexistent 404/private repos are rejected.
                 self.memory.set_ledger_status(
-                    repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
-                    status="unreachable",
+                    repo_key=repo_key,
+                    display_repo=display_repo,
+                    host=norm_host,
+                    url=norm_url,
+                    status="dmca_removed",
+                    notes="Repository unavailable due to a DMCA / legal takedown (HTTP 451).",
                 )
+            elif existing_entry and existing_entry.status == "active" and "not found" in report.error.lower():
+                if existing_entry.validation_count > 0:
+                    self.memory.set_ledger_status(
+                        repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
+                        status="unreachable",
+                    )
             if succs:
                 rel_lines = ", ".join(
                     f"`{e.to_repo_key}` ({e.reason})" for e, _ in succs[:3]
@@ -1117,6 +1131,16 @@ class AxionBot:
             await self.fluxer.send_message(channel_id, "", embeds=[card], reply_to_message_id=reply_to_message_id)
         for part in below:
             await self.fluxer.send_message(channel_id, "", embeds=[part])
+        if not report.error or is_dmca_takedown_error(report.error):
+            try:
+                await review_merge_candidates(
+                    self.memory,
+                    self.deepseek,
+                    only_repo_key=repo_key,
+                    facts_dir=getattr(self.validator, "_facts_dir", None),
+                )
+            except Exception:
+                logger.exception("AI merge review failed after validating %s", repo_key)
         if not report.error:
             self.enqueue_missing_upstreams(upstream_specs_from_report(report))
 
@@ -1173,7 +1197,7 @@ class AxionBot:
         self._upstream_worker_task = loop.create_task(self._upstream_queue_worker(), name="upstream-validation-queue")
 
     async def _process_queued_upstream(self, spec: str) -> None:
-        """Validate one queued upstream repo silently and record DMCA/unreachable status if gone."""
+        """Validate one queued upstream repo silently; accept DMCA (HTTP 451) and reject nonexistent repos."""
         from . import anchor_snapshot
 
         extra_anchors = self.memory.list_anchors()
@@ -1190,6 +1214,16 @@ class AxionBot:
                 "Queued upstream validation done for %s: verdict=%s dmca=%d source=%d",
                 spec, report.overall_status, report.dmca_risk_score, report.source_files,
             )
+            rk, _, _, _ = canonical_key_from_parts(report.host, report.repo or spec, report.url)
+            try:
+                await review_merge_candidates(
+                    self.memory,
+                    self.deepseek,
+                    only_repo_key=rk,
+                    facts_dir=getattr(self.validator, "_facts_dir", None),
+                )
+            except Exception:
+                logger.exception("AI merge review failed for queued upstream %s", rk)
             self.enqueue_missing_upstreams(upstream_specs_from_report(report))
             return
 
@@ -1197,28 +1231,28 @@ class AxionBot:
         if ident is None:
             return
         repo_key, display_repo, norm_host, norm_url = ident
-        err_l = report.error.lower()
         has_snapshot = anchor_snapshot.load(display_repo) is not None
         snap_note = " (anchor snapshot archived for lineage comparison)" if has_snapshot else ""
-        if "451" in err_l or "dmca" in err_l or "legal takedown" in err_l:
+        # INVARIANT (reject-nonexistent-only-accept-dmca): only confirmed DMCA/HTTP 451 takedowns
+        # are recorded as unavailable ledger entries. Nonexistent/404/private repos are rejected.
+        if is_dmca_takedown_error(report.error):
             self.memory.set_ledger_status(
                 repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
                 status="dmca_removed",
                 notes=f"Upstream repo removed via DMCA / HTTP 451{snap_note}.",
             )
             logger.info("Queued upstream %s marked dmca_removed%s", repo_key, snap_note)
-        elif "private" in err_l and "not found" not in err_l:
-            self.memory.set_ledger_status(
-                repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
-                status="private",
-                notes=f"Upstream repo is private{snap_note}.",
-            )
-        elif "not found" in err_l:
-            self.memory.set_ledger_status(
-                repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
-                status="unreachable",
-                notes=f"Upstream repo not found / unreachable{snap_note}.",
-            )
+            try:
+                await review_merge_candidates(
+                    self.memory,
+                    self.deepseek,
+                    only_repo_key=repo_key,
+                    facts_dir=getattr(self.validator, "_facts_dir", None),
+                )
+            except Exception:
+                logger.exception("AI merge review failed for dmca upstream %s", repo_key)
+        else:
+            logger.info("Rejected nonexistent/unavailable queued upstream %s: %s", repo_key, report.error)
 
     async def _upstream_queue_worker(self) -> None:
         """Drain `_upstream_queue` sequentially in the background with gentle pacing."""
@@ -1239,6 +1273,19 @@ class AxionBot:
 
     def queue_all_known_upstreams(self) -> list[str]:
         """Collect all built-in `REFERENCE_REPOS`, custom anchors, and cached upstream links, and queue any not yet run."""
+        from .lineage import BACKBONE_NODES
+
+        known_host_specs: dict[str, str] = {}
+        for _label, ref_spec in REFERENCE_REPOS:
+            ident = canonical_repo_identity(ref_spec)
+            if ident:
+                known_host_specs[ident[1].lower()] = ref_spec
+        for node in BACKBONE_NODES:
+            slug = str(node.get("slug") or "").strip()
+            host = str(node.get("host") or "").strip().lower()
+            if slug and host and host != "github.com" and "rad:" not in slug.lower():
+                known_host_specs.setdefault(slug.lower(), f"https://{host}/{slug}")
+
         specs: list[str] = [slug for _label, slug in REFERENCE_REPOS]
         specs.extend(slug for _label, slug in self.memory.list_anchors())
         for _host, _repo, _branch, _sha, payload, _stored_at in self.memory.iter_validation_cache_rows():
@@ -1252,7 +1299,10 @@ class AxionBot:
                     specs.append(parent)
                 for m in rep.get("overlap_matches") or []:
                     if isinstance(m, list) and len(m) >= 2 and m[1]:
-                        specs.append(str(m[1]))
+                        raw_ref = str(m[1]).strip()
+                        # Preserve canonical non-GitHub hosts (e.g. git.gtahub.st/TrustNo1/Darner)
+                        # so bare overlap slugs never turn into nonexistent github.com/* probes.
+                        specs.append(known_host_specs.get(raw_ref.lower(), raw_ref))
             except Exception:
                 continue
         return self.enqueue_missing_upstreams(specs)
@@ -1294,11 +1344,22 @@ class AxionBot:
         except Exception:
             logger.exception("resume_pending_validations failed")
         finally:
+            purged = self.memory.purge_nonexistent_ledger_entries()
+            if purged:
+                logger.info("Purged %d nonexistent/unvalidated ledger stub(s): %s", len(purged), ", ".join(purged))
             self._seed_local_reports()
             self.validator.backfill_offline_cache_metadata()
             self.validator.reprice_cached_fidelity()
             self.validator.repair_custom_license_warnings()
             await self.validator.recompute_all_from_facts_async()
+            try:
+                await review_merge_candidates(
+                    self.memory,
+                    self.deepseek,
+                    facts_dir=getattr(self.validator, "_facts_dir", None),
+                )
+            except Exception:
+                logger.exception("Startup AI merge candidate review failed")
             await self.validator.repair_failed_deep_summaries(self.deepseek)
             await self.validator.backfill_active_repo_metadata()
             await self.backfill_missing_anchors()

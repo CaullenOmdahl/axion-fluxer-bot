@@ -8,7 +8,7 @@ Published publicly for full transparency into how **`Axion Validator` (`!validat
 
 Served directly by `bot/web_dashboard.py`:
 
-- **`/`** — Searchable, multi-column sortable build ledger with OS, GPU vendor, graphics API, and verdict filters, automatic cross-host same-slug mirror collapsing, preserved snapshot reports for archived or `dmca_removed` repositories, and a public submission box with live FIFO queue-position tracking (`/api/submit/status`).
+- **`/`** — Searchable, multi-column sortable build ledger with OS, GPU vendor, graphics API, and verdict filters, automatic cross-host same-slug mirror collapsing, **AI-approved duplicate/relocation merging** (`bot/repo_merger.py`) for repositories sharing an exact name or developer, **nonexistent-repo rejection** (accepting unavailable repositories only when confirmed `dmca_removed` / HTTP 451), preserved snapshot reports for archived or `dmca_removed` repositories, and a public submission box with live FIFO queue-position tracking (`/api/submit/status`).
 - **`/report/<repo>`** — Canonical per-build audit report showing line-quoted launch settings, DMCA/license/trust findings, release provenance, `v5` OS/GPU compatibility matrix, and an interactive `v3` codebase composition donut.
 - **`/lineage`** — Interactive ecosystem genealogy tree spanning Core Families, Partial overlap builds, and Independent / Clean-Room repositories.
 - **`/compare`** — Side-by-side Project A vs Project B diff view comparing scores, OS/GPU compatibility, all 18 canonical launch settings (with a diff-only toggle), and lineage composition.

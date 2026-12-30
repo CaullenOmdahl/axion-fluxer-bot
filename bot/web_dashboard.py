@@ -28,7 +28,8 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .lineage import analyze_repo_lineage, build_lineage_payload, compute_closest_relatives
-from .repo_ledger import canonical_key_from_parts, canonical_repo_identity
+from .repo_ledger import canonical_key_from_parts, canonical_repo_identity, is_dmca_takedown_error
+from .repo_merger import review_merge_candidates
 from .repo_validator import _validation_report_from_dict, parse_validate_args
 
 logger = logging.getLogger("axion.web_dashboard")
@@ -327,18 +328,36 @@ def build_dashboard_payload(
         item["mirrors"] = []
         items.append(item)
 
-    # Fold `mirror`-linked and `relocated` (e.g. GitHub org transfer / rename) repos into
-    # their canonical target when the target is present in the ledger.
+    # Fold `mirror`-linked, `ai-merged`, and `relocated` (e.g. GitHub org transfer / rename)
+    # repos into their canonical target when the target is present in the ledger.
     by_key = {item["repo_key"]: item for item in items}
     collapsed_keys: set[str] = set()
     for item in items:
         for edge in item.get("relocations_out") or []:
             reason_l = str(edge.get("reason") or "").lower()
             is_mirror = "mirror" in reason_l
+            is_merged = "merge" in reason_l
             is_relocated = item.get("status") == "relocated" or "transfer" in reason_l or "rename" in reason_l
-            if not (is_mirror or is_relocated):
+            if not (is_mirror or is_merged or is_relocated):
                 continue
             target_key = str(edge.get("to_repo_key") or "")
+            # Follow transitive collapse chains (cycle-safe) so A -> B -> C attaches A to C.
+            seen_chain = {item["repo_key"]}
+            while target_key in by_key and target_key not in seen_chain:
+                seen_chain.add(target_key)
+                nxt_edges = by_key[target_key].get("relocations_out") or []
+                nxt = next(
+                    (
+                        str(e2.get("to_repo_key") or "")
+                        for e2 in nxt_edges
+                        if any(tok in str(e2.get("reason") or "").lower() for tok in ("mirror", "merge", "transfer", "rename"))
+                    ),
+                    "",
+                )
+                if nxt and nxt in by_key and nxt not in seen_chain:
+                    target_key = nxt
+                else:
+                    break
             target = by_key.get(target_key)
             if target is not None and target_key != item["repo_key"]:
                 mirror_ref = {
@@ -346,6 +365,7 @@ def build_dashboard_payload(
                     "display_repo": item["display_repo"],
                     "host": item["host"],
                     "url": item["url"],
+                    "status": item["status"],
                 }
                 if all(m["repo_key"] != mirror_ref["repo_key"] for m in target["mirrors"]):
                     target["mirrors"].append(mirror_ref)
@@ -792,12 +812,60 @@ class SubmissionManager:
                     extra_anchors=self.memory.list_anchors(),
                 )
                 if getattr(report, "error", ""):
-                    job["status"] = "error"
-                    job["error"] = str(report.error)
+                    err_text = str(report.error)
+                    if is_dmca_takedown_error(err_text):
+                        # INVARIANT (reject-nonexistent-only-accept-dmca): accept HTTP 451 / DMCA-removed
+                        # repositories into `repo_ledger`; reject nonexistent/404/private repositories.
+                        ident = canonical_repo_identity(repo_spec)
+                        if ident is not None:
+                            rk, disp, norm_h, norm_u = ident
+                        else:
+                            rk, disp, norm_h, norm_u = canonical_key_from_parts(
+                                getattr(report, "host", ""), getattr(report, "repo", "") or repo_spec, getattr(report, "url", "")
+                            )
+                        self.memory.set_ledger_status(
+                            repo_key=rk,
+                            display_repo=disp,
+                            host=norm_h,
+                            url=norm_u,
+                            status="dmca_removed",
+                            notes="Repository unavailable due to a DMCA / legal takedown (HTTP 451).",
+                        )
+                        try:
+                            await review_merge_candidates(
+                                self.memory,
+                                self.deepseek,
+                                only_repo_key=rk,
+                                facts_dir=getattr(self.validator, "_facts_dir", None),
+                            )
+                        except Exception:
+                            logger.exception("AI merge review failed after DMCA submit %s", rk)
+                        job["status"] = "done"
+                        job["repo_key"] = rk
+                        job["report_url"] = _report_path(rk)
+                        job["verdict"] = "FAIL"
+                    else:
+                        job["status"] = "error"
+                        if "not found" in err_text.lower():
+                            job["error"] = (
+                                "Repository not found or unavailable. Only existing public repositories "
+                                "and DMCA-removed repositories (HTTP 451) are accepted."
+                            )
+                        else:
+                            job["error"] = err_text
                 else:
                     repo_key, _disp, _host, _url = canonical_key_from_parts(
                         getattr(report, "host", ""), getattr(report, "repo", "") or repo_spec, getattr(report, "url", "")
                     )
+                    try:
+                        await review_merge_candidates(
+                            self.memory,
+                            self.deepseek,
+                            only_repo_key=repo_key,
+                            facts_dir=getattr(self.validator, "_facts_dir", None),
+                        )
+                    except Exception:
+                        logger.exception("AI merge review failed after web submit %s", repo_key)
                     job["status"] = "done"
                     job["repo_key"] = repo_key
                     job["report_url"] = _report_path(repo_key)

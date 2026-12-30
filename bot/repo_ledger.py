@@ -96,6 +96,19 @@ def normalize_status(raw: str) -> str:
     return _STATUS_ALIASES.get((raw or "").strip().lower(), "")
 
 
+def is_dmca_takedown_error(error: str) -> bool:
+    """Return True iff a validation error reports an HTTP 451 / DMCA legal takedown.
+
+    INVARIANT (reject-nonexistent-only-accept-dmca): nonexistent/404/private repositories are
+    rejected and never inserted into `repo_ledger`; ONLY confirmed DMCA takedowns are accepted as
+    unavailable `dmca_removed` entries.
+    """
+    err_l = (error or "").strip().lower()
+    if not err_l:
+        return False
+    return "451" in err_l or "dmca" in err_l or "legal takedown" in err_l
+
+
 def canonical_repo_identity(raw_spec: str) -> tuple[str, str, str, str] | None:
     """Normalize any GitHub/GitLab/Forgejo/Radicle repo spec into `(repo_key, display_repo, host, url)`.
 
