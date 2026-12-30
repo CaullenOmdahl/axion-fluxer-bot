@@ -344,12 +344,33 @@ class ProvenanceStore:
         self._mem_conn.commit()
 
         self._prov_conn = _connect(provenance_db_path, read_only=False)
+        # Self-healing schema migration from pre-v2 (non-blob_id) kgram_index / blobs layout.
+        existing_kgram_cols = {
+            str(r[1]) for r in self._prov_conn.execute("PRAGMA table_info(kgram_index)").fetchall()
+        }
+        if existing_kgram_cols and "blob_id" not in existing_kgram_cols:
+            logger.warning("Migrating legacy provenance schema (pre-blob_id) to fp_version=%s", FP_VERSION)
+            self._prov_conn.executescript(
+                """
+                DROP TABLE IF EXISTS kgram_index;
+                DROP TABLE IF EXISTS blobs;
+                DROP TABLE IF EXISTS idf_clusters;
+                DROP TABLE IF EXISTS idf_stoplist;
+                DROP TABLE IF EXISTS provenance_edges;
+                DROP TABLE IF EXISTS materialized_builds;
+                DROP TABLE IF EXISTS materialized_lineage;
+                """
+            )
+            self._prov_conn.execute(
+                "INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('fp_version', ?)",
+                (str(FP_VERSION),),
+            )
         self._prov_conn.executescript(_PROVENANCE_DDL)
         self._prov_conn.execute(
             "INSERT OR IGNORE INTO provenance_meta(key, value) VALUES ('corpus_seq', '0')"
         )
         self._prov_conn.execute(
-            "INSERT OR IGNORE INTO provenance_meta(key, value) VALUES ('fp_version', ?)",
+            "INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('fp_version', ?)",
             (str(FP_VERSION),),
         )
         self._prov_conn.commit()
