@@ -128,8 +128,7 @@ def ingest_repository_snapshot(
     # INVARIANT (path-independent-blob-fp): always fingerprint any source-extension blob regardless
     # of whether its first-seen path is under `vendor/` or `src/`. Denominator eligibility is
     # evaluated per-occurrence in `engine.py` via `is_denom_source_path(bo.path)`.
-    new_blob_rows: list[tuple[Any, ...]] = []
-    new_kgram_rows: list[tuple[Any, ...]] = []
+    new_blob_entries: list[tuple[tuple[Any, ...], set[int], set[int]]] = []
     fingerprinted_shas: set[str] = set()
 
     for fpath in sorted(path_to_sha.keys(), key=lambda p: (p.count("/"), p)):
@@ -139,25 +138,77 @@ def ingest_repository_snapshot(
         raw = path_to_raw[fpath]
         byte_len = len(raw)
         if not _has_source_ext(fpath) or byte_len > MAX_BLOB_BYTES or b"\x00" in raw[:8192]:
-            new_blob_rows.append((eff_algo, bsha, FP_VERSION, byte_len, "other", 0, 0, b"", b"", b""))
+            new_blob_entries.append((
+                (eff_algo, bsha, FP_VERSION, byte_len, "other", 0, 0, b"", b"", b""),
+                set(),
+                set(),
+            ))
             fingerprinted_shas.add(bsha)
             continue
         fp = fingerprint_source(raw.decode("utf-8", "replace"), fpath)
         raw_packed = pack_spans(fp.raw_spans)
         norm_packed = pack_spans(fp.norm_spans)
         line_packed = pack_spans(fp.line_spans)
-        new_blob_rows.append((
-            eff_algo, bsha, FP_VERSION, byte_len, fp.lang, 1, fp.token_count,
-            raw_packed, norm_packed, line_packed,
+        raw_hashes = {u64_to_i64(sp.hash64) for sp in fp.raw_spans}
+        norm_hashes = {u64_to_i64(sp.hash64) for sp in fp.norm_spans}
+        new_blob_entries.append((
+            (
+                eff_algo, bsha, FP_VERSION, byte_len, fp.lang, 1, fp.token_count,
+                raw_packed, norm_packed, line_packed,
+            ),
+            raw_hashes,
+            norm_hashes,
         ))
-        for sp in fp.raw_spans:
-            new_kgram_rows.append((FP_VERSION, 0, u64_to_i64(sp.hash64), eff_algo, bsha))
-        for sp in fp.norm_spans:
-            new_kgram_rows.append((FP_VERSION, 1, u64_to_i64(sp.hash64), eff_algo, bsha))
         fingerprinted_shas.add(bsha)
 
     packed_paths = zlib.compress(json.dumps(sorted(files.keys()), separators=(",", ":")).encode("utf-8"), level=6)
     denom_shas = {bsha for fpath, bsha in path_to_sha.items() if is_denom_source_path(fpath)}
+
+    # 1. Chunked content-addressed `blobs` + compact integer `blob_id` `kgram_index` writes.
+    # INVARIANT (bounded-wal-disk-safety): never write an entire monorepo's k-grams in one WAL
+    # transaction (which can balloon `-wal` on a 500 MB volume). Because `blobs` and `kgram_index`
+    # are content-addressed and idempotent (`INSERT OR IGNORE`), committing 200 blobs per chunk
+    # keeps WAL bounded and runs `ensure_free_disk` before every chunk.
+    _BLOB_CHUNK_SIZE = 200
+    for chunk_start in range(0, len(new_blob_entries), _BLOB_CHUNK_SIZE):
+        chunk = new_blob_entries[chunk_start : chunk_start + _BLOB_CHUNK_SIZE]
+
+        def _blob_chunk_tx(_m: sqlite3.Connection, p: sqlite3.Connection, _chunk=chunk) -> None:
+            p.executemany(
+                """
+                INSERT OR IGNORE INTO blobs(
+                    oid_algo, blob_sha, fp_version, byte_len, lang, is_denom_source,
+                    token_count, raw_winnow_spans, norm_winnow_spans, line_spans
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [entry[0] for entry in _chunk],
+            )
+            shas = [str(entry[0][1]) for entry in _chunk]
+            q = ",".join("?" * len(shas))
+            id_rows = p.execute(
+                f"SELECT blob_sha, blob_id FROM blobs WHERE oid_algo = ? AND fp_version = ? AND blob_sha IN ({q})",
+                [eff_algo, FP_VERSION, *shas],
+            ).fetchall()
+            sha_to_id = {str(r[0]): int(r[1]) for r in id_rows}
+            kgram_batch: list[tuple[int, int, int, int]] = []
+            for row_tuple, raw_h, norm_h in _chunk:
+                bid = sha_to_id.get(str(row_tuple[1]))
+                if bid is None:
+                    continue
+                for h64 in raw_h:
+                    kgram_batch.append((FP_VERSION, 0, h64, bid))
+                for h64 in norm_h:
+                    kgram_batch.append((FP_VERSION, 1, h64, bid))
+            if kgram_batch:
+                p.executemany(
+                    "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, ?, ?, ?)",
+                    kgram_batch,
+                )
+
+        store.run_write(_blob_chunk_tx)
+        if len(new_blob_entries) > _BLOB_CHUNK_SIZE:
+            with store._write_lock:
+                store._prov_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
 
     def _tx(m: sqlite3.Connection, p: sqlite3.Connection) -> int:
         # 0. Durable repo_registry + repo_endpoints + witness_receipts in memory.db
@@ -208,17 +259,7 @@ def ingest_repository_snapshot(
                 (repo_id, eff_algo, eff_head, ts, host_push_ts, "host_push_api" if host_push_ts else "live_fetch"),
             )
 
-        # 1. Blobs + commit_tree_paths
-        if new_blob_rows:
-            p.executemany(
-                """
-                INSERT OR IGNORE INTO blobs(
-                    oid_algo, blob_sha, fp_version, byte_len, lang, is_denom_source,
-                    token_count, raw_winnow_spans, norm_winnow_spans, line_spans
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                new_blob_rows,
-            )
+        # 1. commit_tree_paths (blobs + kgram_index already committed in bounded chunks above)
         p.execute(
             "INSERT OR REPLACE INTO commit_tree_paths(repo_id, oid_algo, commit_sha, paths_zjson) VALUES (?, ?, ?, ?)",
             (repo_id, eff_algo, eff_head, packed_paths),
@@ -318,14 +359,7 @@ def ingest_repository_snapshot(
             ),
         )
 
-        # 4. Disposable kgram_index
-        if new_kgram_rows:
-            p.executemany(
-                "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, oid_algo, blob_sha) VALUES (?, ?, ?, ?, ?)",
-                new_kgram_rows,
-            )
-
-        # 5. Bump corpus_seq atomically
+        # 4. Bump corpus_seq atomically
         row = p.execute("SELECT value FROM provenance_meta WHERE key = 'corpus_seq'").fetchone()
         nxt = (int(row[0]) if row else 0) + 1
         p.execute("INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('corpus_seq', ?)", (str(nxt),))
@@ -344,10 +378,13 @@ def ingest_repository_snapshot(
         return total_toks
 
     denom_tokens = store.run_write(_tx)
+    if len(new_blob_entries) >= 100:
+        with store._write_lock:
+            store._prov_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return IngestResult(
         repo_id=repo_id,
         commit_sha=eff_head,
         total_blobs=len(path_to_sha),
-        new_blobs_fingerprinted=len(new_blob_rows),
+        new_blobs_fingerprinted=len(new_blob_entries),
         denom_tokens=denom_tokens,
     )

@@ -47,6 +47,8 @@ _PRAGMAS = (
     "PRAGMA busy_timeout = 5000",
     "PRAGMA temp_store = MEMORY",
     "PRAGMA cache_size = -32768",
+    "PRAGMA wal_autocheckpoint = 1000",
+    "PRAGMA journal_size_limit = 16777216",
 )
 
 _MEMORY_EXTENSIONS_DDL = """
@@ -179,6 +181,7 @@ CREATE TABLE IF NOT EXISTS commit_tree_paths (
 );
 
 CREATE TABLE IF NOT EXISTS blobs (
+    blob_id           INTEGER PRIMARY KEY AUTOINCREMENT,
     oid_algo          TEXT NOT NULL DEFAULT 'sha1',
     blob_sha          TEXT NOT NULL,
     fp_version        INTEGER NOT NULL,
@@ -189,7 +192,7 @@ CREATE TABLE IF NOT EXISTS blobs (
     raw_winnow_spans  BLOB NOT NULL,
     norm_winnow_spans BLOB NOT NULL,
     line_spans        BLOB NOT NULL,
-    PRIMARY KEY (oid_algo, blob_sha, fp_version)
+    UNIQUE (oid_algo, blob_sha, fp_version)
 );
 
 CREATE TABLE IF NOT EXISTS blob_scan_findings (
@@ -221,9 +224,8 @@ CREATE TABLE IF NOT EXISTS kgram_index (
     fp_version  INTEGER NOT NULL,
     channel     INTEGER NOT NULL CHECK (channel IN (0, 1)),
     hash64      INTEGER NOT NULL,
-    oid_algo    TEXT NOT NULL,
-    blob_sha    TEXT NOT NULL,
-    PRIMARY KEY (fp_version, channel, hash64, oid_algo, blob_sha)
+    blob_id     INTEGER NOT NULL,
+    PRIMARY KEY (fp_version, channel, hash64, blob_id)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS idf_clusters (

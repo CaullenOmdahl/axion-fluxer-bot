@@ -12,12 +12,12 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-# --- Fingerprint Schema & Winnowing Constants (`fp_version = 1`) ---
-FP_VERSION: int = 1
+# --- Fingerprint Schema & Winnowing Constants (`fp_version = 2`) ---
+FP_VERSION: int = 2
 SCANNER_VERSION: int = 1
 KGRAM_K: int = 13               # Token k-gram width [i, i + 13)
-WINNOW_W: int = 8               # Rightmost-minimum window; guarantees match for >= 20-token runs (K + W - 1)
-SMALL_FILE_MIN_TOKENS: int = 13 # 13..19 tokens emit 1 global min k-gram; 1..12 match via blob_exact only
+WINNOW_W: int = 16              # Rightmost-minimum window; guarantees match for >= 28-token runs (K + W - 1), ~11.7% density
+SMALL_FILE_MIN_TOKENS: int = 13 # 13..27 tokens emit 1 global min k-gram; 1..12 match via blob_exact only
 
 # Cluster-scoped IDF stoplist (v6 high-fraction threshold; prevents squashed re-upload self-stoplisting)
 IDF_CLUSTER_FRACTION: float = 0.60
@@ -26,7 +26,7 @@ IDF_MAX_INTRA_REPO_BLOBS: int = 32
 
 # Colinear contiguous-run matching thresholds
 MIN_CONTIGUOUS_RUN_M: int = 3
-MAX_RUN_GAP_TOKENS: int = 24
+MAX_RUN_GAP_TOKENS: int = 32
 MIN_MATCH_SPAN_TOKENS: int = 28
 
 # Legacy v1 `line_multiset` fallback thresholds (for DMCA-removed snapshots without surviving clones)

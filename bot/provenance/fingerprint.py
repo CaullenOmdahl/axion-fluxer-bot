@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import re
 import struct
+import zlib
 from collections import Counter
 from dataclasses import dataclass
 from typing import Iterable, Sequence
@@ -88,8 +89,11 @@ def i64_to_u64(val: int) -> int:
     return val + (1 << 64) if val < 0 else val
 
 
+_ZLIB_MAGIC = b"Z"
+
+
 def pack_spans(spans: Sequence[WinnowSpan]) -> bytes:
-    """Pack `WinnowSpan` list into compact little-endian `<QII` binary BLOB (16 bytes/span)."""
+    """Pack `WinnowSpan` list into zlib-compressed little-endian `<QII` binary BLOB."""
     if not spans:
         return b""
     ordered = sorted(spans, key=lambda s: (s.start_token, s.end_token, s.hash64))
@@ -98,15 +102,18 @@ def pack_spans(spans: Sequence[WinnowSpan]) -> bytes:
     for s in ordered:
         _SPAN_STRUCT.pack_into(buf, offset, s.hash64, s.start_token, s.end_token)
         offset += _SPAN_STRUCT.size
-    return bytes(buf)
+    return _ZLIB_MAGIC + zlib.compress(bytes(buf), level=6)
 
 
 def unpack_spans(blob: bytes | memoryview) -> list[WinnowSpan]:
-    """Unpack `<QII` binary BLOB back into `WinnowSpan` list."""
+    """Unpack zlib-compressed (or legacy raw) `<QII` binary BLOB back into `WinnowSpan` list."""
     if not blob:
         return []
+    raw = bytes(blob)
+    if raw[:1] == _ZLIB_MAGIC:
+        raw = zlib.decompress(raw[1:])
     out: list[WinnowSpan] = []
-    for h64, st, en in _SPAN_STRUCT.iter_unpack(blob):
+    for h64, st, en in _SPAN_STRUCT.iter_unpack(raw):
         out.append(WinnowSpan(h64, st, en))
     return out
 

@@ -285,8 +285,10 @@ def freeze_phase_a_idf_clusters(
             INSERT OR IGNORE INTO idf_stoplist(idf_cluster_epoch, channel, hash64, cluster_df, reason)
             SELECT ?, ki.channel, ki.hash64, COUNT(DISTINCT ic.cluster_id) AS cdf, 'cross_cluster_df'
             FROM kgram_index ki
+            JOIN blobs b
+              ON b.blob_id = ki.blob_id
             JOIN blob_occurrences bo
-              ON bo.oid_algo = ki.oid_algo AND bo.blob_sha = ki.blob_sha AND bo.trust_tier IN (0, 1)
+              ON bo.oid_algo = b.oid_algo AND bo.blob_sha = b.blob_sha AND bo.trust_tier IN (0, 1)
             JOIN idf_clusters ic
               ON ic.idf_cluster_epoch = ? AND ic.repo_id = bo.repo_id
             WHERE ki.fp_version = ?
@@ -301,11 +303,13 @@ def freeze_phase_a_idf_clusters(
             INSERT OR IGNORE INTO idf_stoplist(idf_cluster_epoch, channel, hash64, cluster_df, reason)
             SELECT ?, ki.channel, ki.hash64, 1, 'intra_repo_boilerplate'
             FROM kgram_index ki
+            JOIN blobs b
+              ON b.blob_id = ki.blob_id
             JOIN blob_occurrences bo
-              ON bo.oid_algo = ki.oid_algo AND bo.blob_sha = ki.blob_sha AND bo.trust_tier IN (0, 1)
+              ON bo.oid_algo = b.oid_algo AND bo.blob_sha = b.blob_sha AND bo.trust_tier IN (0, 1)
             WHERE ki.fp_version = ?
             GROUP BY bo.repo_id, ki.channel, ki.hash64
-            HAVING COUNT(DISTINCT ki.blob_sha) > ?
+            HAVING COUNT(DISTINCT ki.blob_id) > ?
             """,
             (epoch, FP_VERSION, IDF_MAX_INTRA_REPO_BLOBS),
         )
@@ -545,13 +549,13 @@ def compute_provenance_for_repo(
             _upgrade_ev(rid, "blob_exact")
             _record_upper(rid, obs, push_ts, o_algo, c_sha)
 
-    # 2. Inverted `kgram_index` lookup per target file -> colinear match surviving candidate `blob_sha`s ONCE!
+    # 2. Inverted `kgram_index` lookup per target file -> colinear match surviving candidate `blob_id`s ONCE!
     def _query_kgram_candidates(
         p: sqlite3.Connection,
         raw_hashes: list[int],
         norm_hashes: list[int],
     ) -> dict[tuple[str, str], tuple[list[WinnowSpan], list[WinnowSpan], list[tuple[str, str, int, int | None]]]]:
-        cand_counts: Counter[tuple[str, str]] = Counter()
+        cand_counts: Counter[int] = Counter()
         for ch, hlist in ((0, raw_hashes), (1, norm_hashes)):
             if not hlist:
                 continue
@@ -560,28 +564,29 @@ def compute_provenance_for_repo(
                 q = ",".join("?" * len(chunk))
                 rows = p.execute(
                     f"""
-                    SELECT oid_algo, blob_sha, COUNT(*) AS cnt
+                    SELECT blob_id, COUNT(*) AS cnt
                     FROM kgram_index
                     WHERE fp_version = ? AND channel = ? AND hash64 IN ({q})
-                    GROUP BY oid_algo, blob_sha
+                    GROUP BY blob_id
                     """,
                     [FP_VERSION, ch, *chunk],
                 ).fetchall()
-                for o_algo, bsha, cnt in rows:
-                    cand_counts[(str(o_algo), str(bsha))] += int(cnt)
+                for bid, cnt in rows:
+                    cand_counts[int(bid)] += int(cnt)
 
-        survivors = [k for k, cnt in cand_counts.items() if cnt >= MIN_CONTIGUOUS_RUN_M]
+        survivors = [bid for bid, cnt in cand_counts.items() if cnt >= MIN_CONTIGUOUS_RUN_M]
         if not survivors:
             return {}
 
         result: dict[tuple[str, str], tuple[list[WinnowSpan], list[WinnowSpan], list[tuple[str, str, int, int | None]]]] = {}
-        for o_algo, bsha in survivors:
+        for bid in survivors:
             brow = p.execute(
-                "SELECT raw_winnow_spans, norm_winnow_spans FROM blobs WHERE oid_algo = ? AND blob_sha = ? AND fp_version = ?",
-                (o_algo, bsha, FP_VERSION),
+                "SELECT oid_algo, blob_sha, raw_winnow_spans, norm_winnow_spans FROM blobs WHERE blob_id = ? AND fp_version = ?",
+                (bid, FP_VERSION),
             ).fetchone()
             if brow is None:
                 continue
+            o_algo, bsha = str(brow[0]), str(brow[1])
             occs = p.execute(
                 """
                 SELECT repo_id, commit_sha, observed_at, host_push_ts
@@ -597,8 +602,8 @@ def compute_provenance_for_repo(
             ]
             if active_occs:
                 result[(o_algo, bsha)] = (
-                    unpack_spans(brow[0]),
-                    unpack_spans(brow[1]),
+                    unpack_spans(brow[2]),
+                    unpack_spans(brow[3]),
                     active_occs,
                 )
         return result

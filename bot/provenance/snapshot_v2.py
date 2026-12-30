@@ -330,15 +330,19 @@ def ingest_snapshot_v2_file(store: ProvenanceStore, path: Path) -> int:
                 """,
                 (oid_algo, bsha, fp_ver, int(b["byte_len"]), str(b["lang"]), int(b["token_count"]), raw_bytes, norm_bytes, line_bytes),
             )
-            for sp in unpack_spans(raw_bytes):
-                p.execute(
-                    "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, oid_algo, blob_sha) VALUES (?, 0, ?, ?, ?)",
-                    (fp_ver, u64_to_i64(sp.hash64), oid_algo, bsha),
+            bid_row = p.execute(
+                "SELECT blob_id FROM blobs WHERE oid_algo = ? AND blob_sha = ? AND fp_version = ?",
+                (oid_algo, bsha, fp_ver),
+            ).fetchone()
+            if bid_row is not None:
+                bid = int(bid_row[0])
+                p.executemany(
+                    "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, 0, ?, ?)",
+                    [(fp_ver, u64_to_i64(sp.hash64), bid) for sp in unpack_spans(raw_bytes)],
                 )
-            for sp in unpack_spans(norm_bytes):
-                p.execute(
-                    "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, oid_algo, blob_sha) VALUES (?, 1, ?, ?, ?)",
-                    (fp_ver, u64_to_i64(sp.hash64), oid_algo, bsha),
+                p.executemany(
+                    "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, 1, ?, ?)",
+                    [(fp_ver, u64_to_i64(sp.hash64), bid) for sp in unpack_spans(norm_bytes)],
                 )
 
         # 2. Commits + blob_occurrences
