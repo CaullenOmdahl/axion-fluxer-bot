@@ -641,3 +641,77 @@ def test_replacement_shader_dumps_excluded_from_lineage_overlap(tmp_path: Path) 
     })
     assert lin["parent_node"] == "vodka"
     assert [n["label"] for n in lin["path"]] == ["VIctory", "Larp", "Vodka"]
+
+
+def test_all_shader_files_excluded_from_novel_code_even_outside_replace_dirs(tmp_path: Path) -> None:
+    """Generated/dumped shaders in arbitrary dirs (e.g. `shaders/native/`, `shaders/native-replace/`)
+    must never inflate novel-code % or dilute engine lineage, and `shaders/native-replace/` must
+    still trigger the replacement-shader parity rule.
+    """
+    from bot.repo_validator import _is_overlap_excluded_path, scan_replacement_assets
+
+    facts_dir = tmp_path / "repo_facts"
+    rs_host = "\n".join(f"pub fn vodka_host_fn_{i}(v: u64) -> u64 {{ v + {i} }}" for i in range(25))
+    big_hlsl = "\n".join(f"float4 dumped_op_{i}(float4 p) {{ return p + {i}.0; }}" for i in range(200))
+    big_glsl = "\n".join(f"vec4 glsl_op_{i}(vec4 p) {{ return p * {i}.0; }}" for i in range(100))
+    big_wgsl = "\n".join(f"fn wgsl_op_{i}(p: vec4<f32>) -> vec4<f32> {{ return p; }}" for i in range(100))
+
+    assert _is_overlap_excluded_path("shaders/native/9a33a94e28209a2f.compute.hlsl")
+    assert _is_overlap_excluded_path("shaders/native-replace/1250dc0656b3c091.compute.hlsl")
+    assert _is_overlap_excluded_path("render/pass.wgsl")
+    assert _is_overlap_excluded_path("gpu/blit.glsl")
+    assert not _is_overlap_excluded_path("crates/larp-gpu/src/host.rs")
+
+    rep = scan_replacement_assets([
+        "shaders/native-replace/1250dc0656b3c091.compute.hlsl",
+        "shaders/native/9a33a94e28209a2f.compute.hlsl",
+        "crates/larp-gpu/src/host.rs",
+    ])
+    assert rep == [("shaders/native-replace/1250dc0656b3c091.compute.hlsl", ".hlsl")]
+
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/skuza-oss/vodka",
+        head_sha="v1",
+        tree_paths=["crates/larp-gpu/src/host.rs"],
+        source_blobs=[("crates/larp-gpu/src/host.rs", "sha_v_host", len(rs_host))],
+        repo_files=_DummyRepoFiles({"crates/larp-gpu/src/host.rs": rs_host}),
+    )
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/example/shader-heavy-fork",
+        head_sha="t1",
+        tree_paths=[
+            "crates/larp-gpu/src/host.rs",
+            "shaders/native/9a33a94e28209a2f.compute.hlsl",
+            "shaders/native-replace/1250dc0656b3c091.compute.hlsl",
+            "gpu/blit.glsl",
+            "render/pass.wgsl",
+        ],
+        source_blobs=[
+            ("crates/larp-gpu/src/host.rs", "sha_v_host", len(rs_host)),
+            ("shaders/native/9a33a94e28209a2f.compute.hlsl", "sha_h1", len(big_hlsl)),
+            ("shaders/native-replace/1250dc0656b3c091.compute.hlsl", "sha_h2", len(big_hlsl)),
+            ("gpu/blit.glsl", "sha_g1", len(big_glsl)),
+            ("render/pass.wgsl", "sha_w1", len(big_wgsl)),
+        ],
+        repo_files=_DummyRepoFiles({
+            "crates/larp-gpu/src/host.rs": rs_host,
+            "shaders/native/9a33a94e28209a2f.compute.hlsl": big_hlsl,
+            "shaders/native-replace/1250dc0656b3c091.compute.hlsl": big_hlsl,
+            "gpu/blit.glsl": big_glsl,
+            "render/pass.wgsl": big_wgsl,
+        }),
+    )
+    vodka = repo_facts.load_facts(facts_dir, "github.com/skuza-oss/vodka")
+    tgt = repo_facts.load_facts(facts_dir, "github.com/example/shader-heavy-fork")
+    assert vodka is not None and tgt is not None
+
+    matches, novel_pct, _breakdown = repo_facts.compute_overlap_from_facts(
+        tgt,
+        [("Vodka", "skuza-oss/vodka", vodka)],
+        target_slug="example/shader-heavy-fork",
+    )
+    assert [m[0] for m in matches] == ["Vodka"]
+    assert matches[0][4] == 100.0
+    assert novel_pct == 0.0

@@ -426,16 +426,23 @@ _VENDORED_DIR_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Shader source extensions excluded by default from engine code-lineage & unique-code %
+# denominators so decompiled/generated shader dumps (e.g. `shaders/native/*.hlsl`,
+# `shaders/native-replace/*.hlsl`) never inflate novel-code % or incentivize shipping dumps.
+_SHADER_SOURCE_EXTS: tuple[str, ...] = (
+    ".hlsl", ".glsl", ".wgsl", ".metal", ".comp", ".vert", ".frag", ".slang",
+)
+
 # Canonical replacement-shader/asset directory patterns and extensions (shared by live audits
 # and offline `RepoFacts` recomputation).
 _REPLACEMENT_ASSET_DIR_RE = re.compile(
-    r"(?:^|/)(?:shader[-_]?replace(?:ments?)?|shaders/replace(?:ments?)?|"
+    r"(?:^|/)(?:shader[-_]?replace(?:ments?)?|shaders/(?:native[-_])?replace(?:ments?)?|"
     r"asset[-_]?replace(?:ments?)?|texture[-_]?replace(?:ments?)?|"
     r"replacement[-_]?assets?|replacements|override[-_]?assets?|custom[-_]?shaders?)/",
     re.IGNORECASE,
 )
 _REPLACEMENT_OVERLAP_DIR_RE = re.compile(
-    r"(?:^|/)(?:shader[-_]?replace(?:ments?)?|shaders/(?:replace(?:ments?)?|disabled)|"
+    r"(?:^|/)(?:shader[-_]?replace(?:ments?)?|shaders/(?:(?:native[-_])?replace(?:ments?)?|disabled)|"
     r"asset[-_]?replace(?:ments?)?|texture[-_]?replace(?:ments?)?|"
     r"replacement[-_]?assets?|replacements|override[-_]?assets?|custom[-_]?shaders?)/",
     re.IGNORECASE,
@@ -456,10 +463,16 @@ def _is_vendored_path(path: str) -> bool:
 
 
 def _is_overlap_excluded_path(path: str) -> bool:
-    # INVARIANT (engine-only-lineage): exclude vendored third-party libraries AND multi-MB
-    # replacement-shader/asset dumps (e.g. `shaders/replace/*.hlsl`, penalized separately under
-    # parity) from code-lineage overlap so generated asset dumps never hijack engine pedigree.
-    return bool(_VENDORED_DIR_RE.search(path) or _REPLACEMENT_OVERLAP_DIR_RE.search(path))
+    # INVARIANT (engine-only-lineage): exclude vendored third-party libraries, shader source files
+    # (`.hlsl`/`.glsl`/`.wgsl`/etc. — frequently generated/decompiled dumps rather than handwritten
+    # engine code), and replacement-asset dumps from code-lineage overlap & unique-code % so
+    # generated shader trees never inflate novelty or hijack engine pedigree.
+    lower = path.lower()
+    return bool(
+        _VENDORED_DIR_RE.search(path)
+        or _REPLACEMENT_OVERLAP_DIR_RE.search(path)
+        or lower.endswith(_SHADER_SOURCE_EXTS)
+    )
 
 
 def scan_replacement_assets(tree_paths: Iterable[str]) -> list[tuple[str, str]]:
@@ -507,6 +520,9 @@ def _facts_recompute_digest() -> str:
         Path(__file__).with_name("lineage.py").read_text("utf-8"),
         inspect.getsource(_is_overlap_excluded_path),
         inspect.getsource(scan_replacement_assets),
+        ",".join(_SHADER_SOURCE_EXTS),
+        _REPLACEMENT_OVERLAP_DIR_RE.pattern,
+        _REPLACEMENT_ASSET_DIR_RE.pattern,
     ]
     snap_dir = Path(__file__).with_name("anchor_snapshots")
     if snap_dir.is_dir():
