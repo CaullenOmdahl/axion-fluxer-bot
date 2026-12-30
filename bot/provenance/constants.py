@@ -1,7 +1,8 @@
-"""Locked `fp_version = 1` constants, synthetic-commit guards, and Tier 0 curated priors.
+"""Locked `fp_version = 4` constants, synthetic-commit guards, and Tier 0 curated priors.
 
 // INVARIANT (v6-spec-constants): any change to lexer rules, normalization sets, `KGRAM_K`,
-// or `WINNOW_W` MUST bump `FP_VERSION` so `kgram_index` never compares incompatible fingerprints.
+// `WINNOW_W`, or winnow tie-breaking MUST bump `FP_VERSION` so `kgram_index` never compares
+// incompatible fingerprints.
 """
 
 from __future__ import annotations
@@ -12,12 +13,12 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-# --- Fingerprint Schema & Winnowing Constants (`fp_version = 3`) ---
-FP_VERSION: int = 3
+# --- Fingerprint Schema & Winnowing Constants (`fp_version = 4`) ---
+FP_VERSION: int = 4
 SCANNER_VERSION: int = 1
 KGRAM_K: int = 13               # Token k-gram width [i, i + 13)
-WINNOW_W: int = 16              # Rightmost-minimum window; guarantees match for >= 28-token runs (K + W - 1), ~11.7% density
-SMALL_FILE_MIN_TOKENS: int = 13 # 13..27 tokens emit 1 global min k-gram; 1..12 match via blob_exact only
+WINNOW_W: int = 16              # Robust winnowing window; guarantees match for >= 28-token runs (K + W - 1), ~11.7% density
+SMALL_FILE_MIN_TOKENS: int = 13 # 13..28 tokens emit 1 global min k-gram; 1..12 match via blob_exact only
 
 # Cluster-scoped IDF stoplist (v6 high-fraction threshold; prevents squashed re-upload self-stoplisting)
 IDF_CLUSTER_FRACTION: float = 0.60

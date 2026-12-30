@@ -344,9 +344,10 @@ class ProvenanceStore:
         self._mem_conn.commit()
 
         self._prov_conn = _connect(provenance_db_path, read_only=False)
-        # Self-healing schema/fp_version migration during shadow rollout:
-        # if `kgram_index` lacks `blob_id` OR `fp_version < FP_VERSION` while <= 5 heads exist,
-        # cleanly recreate and VACUUM so old pre-v3 bloated rows don't waste `/data` space.
+        # Self-healing schema/fp_version migration:
+        # INVARIANT (never-drop-durable-at-scale): ONLY wipe durable tables during early shadow
+        # rollout (`head_count <= 5`). Once `head_count > 5`, NEVER drop durable ingestion tables;
+        # only prune disposable `kgram_index` rows from older `fp_version`s + `idf_stoplist`.
         existing_kgram_cols = {
             str(r[1]) for r in self._prov_conn.execute("PRAGMA table_info(kgram_index)").fetchall()
         }
@@ -364,11 +365,12 @@ class ProvenanceStore:
             head_count = int(hc_row[0]) if hc_row else 0
         except sqlite3.OperationalError:
             head_count = 0
-        if (existing_kgram_cols and "blob_id" not in existing_kgram_cols) or (
-            0 < stored_fp < FP_VERSION and head_count <= 5
-        ):
+
+        needs_schema_upgrade = bool(existing_kgram_cols and "blob_id" not in existing_kgram_cols)
+        needs_fp_bump = 0 < stored_fp < FP_VERSION
+        if (needs_schema_upgrade or needs_fp_bump) and head_count <= 5:
             logger.warning(
-                "Migrating provenance store (stored_fp=%s -> fp_version=%s, heads=%s)",
+                "Migrating early shadow provenance store (stored_fp=%s -> fp_version=%s, heads=%s)",
                 stored_fp, FP_VERSION, head_count,
             )
             self._prov_conn.executescript(
@@ -387,7 +389,11 @@ class ProvenanceStore:
                 DROP TABLE IF EXISTS materialized_lineage;
                 """
             )
-            self._prov_conn.execute("VACUUM")
+            try:
+                ensure_free_disk(provenance_db_path)
+                self._prov_conn.execute("VACUUM")
+            except OSError as exc:
+                logger.warning("Skipping VACUUM during provenance migration due to low disk: %s", exc)
             self._prov_conn.execute(
                 "INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('corpus_seq', '0')"
             )
@@ -395,6 +401,19 @@ class ProvenanceStore:
                 "INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('fp_version', ?)",
                 (str(FP_VERSION),),
             )
+            self._prov_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        elif needs_fp_bump:
+            logger.warning(
+                "Pruning disposable kgram_index/idf_stoplist on fp_version bump (%s -> %s, heads=%s; durable tables preserved)",
+                stored_fp, FP_VERSION, head_count,
+            )
+            self._prov_conn.execute("DELETE FROM kgram_index WHERE fp_version != ?", (FP_VERSION,))
+            self._prov_conn.execute("DELETE FROM idf_stoplist")
+            self._prov_conn.execute(
+                "INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('fp_version', ?)",
+                (str(FP_VERSION),),
+            )
+            self._prov_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self._prov_conn.executescript(_PROVENANCE_DDL)
         self._prov_conn.execute(
             "INSERT OR IGNORE INTO provenance_meta(key, value) VALUES ('corpus_seq', '0')"

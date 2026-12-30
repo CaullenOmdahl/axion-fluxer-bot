@@ -314,33 +314,61 @@ def ingest_snapshot_v2_file(store: ProvenanceStore, path: Path) -> int:
     all_paths = [b["path"] for b in data.get("source_blobs", [])] + [b[0] for b in data.get("other_blobs", [])]
     store.store_commit_tree_paths(repo_id=repo_id, oid_algo=oid_algo, commit_sha=head_commit, tree_paths=all_paths)
 
-    def _tx(_m: sqlite3.Connection, p: sqlite3.Connection) -> int:
-        # 1. Blobs + kgram_index
-        for b in data.get("source_blobs", []):
-            bsha = str(b["blob_sha"])
-            raw_bytes = base64.b64decode(b.get("raw_winnow_b64") or "")
-            norm_bytes = base64.b64decode(b.get("norm_winnow_b64") or "")
-            line_bytes = base64.b64decode(b.get("line_spans_b64") or "")
-            p.execute(
-                """
-                INSERT OR IGNORE INTO blobs(
-                    oid_algo, blob_sha, fp_version, byte_len, lang, is_denom_source,
-                    token_count, raw_winnow_spans, norm_winnow_spans, line_spans
-                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-                """,
-                (oid_algo, bsha, fp_ver, int(b["byte_len"]), str(b["lang"]), int(b["token_count"]), raw_bytes, norm_bytes, line_bytes),
-            )
-            bid_row = p.execute(
-                "SELECT blob_id FROM blobs WHERE oid_algo = ? AND blob_sha = ? AND fp_version = ?",
-                (oid_algo, bsha, fp_ver),
-            ).fetchone()
-            if bid_row is not None:
-                bid = int(bid_row[0])
-                p.executemany(
-                    "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, 1, ?, ?)",
-                    [(fp_ver, u64_to_i64(sp.hash64), bid) for sp in unpack_spans(norm_bytes)],
-                )
+    # 1. Chunked content-addressed blobs + dual-channel kgram_index (only when fp_ver == FP_VERSION)
+    source_blobs = list(data.get("source_blobs", []))
+    _CHUNK_SIZE = 200
+    chunks_written = 0
+    try:
+        for i in range(0, len(source_blobs), _CHUNK_SIZE):
+            chunk = source_blobs[i : i + _CHUNK_SIZE]
 
+            def _blob_chunk(_m: sqlite3.Connection, p: sqlite3.Connection, _chunk=chunk) -> None:
+                for b in _chunk:
+                    bsha = str(b["blob_sha"])
+                    raw_bytes = base64.b64decode(b.get("raw_winnow_b64") or "")
+                    norm_bytes = base64.b64decode(b.get("norm_winnow_b64") or "")
+                    line_bytes = base64.b64decode(b.get("line_spans_b64") or "")
+                    p.execute(
+                        """
+                        INSERT OR IGNORE INTO blobs(
+                            oid_algo, blob_sha, fp_version, byte_len, lang, is_denom_source,
+                            token_count, raw_winnow_spans, norm_winnow_spans, line_spans
+                        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                        """,
+                        (oid_algo, bsha, fp_ver, int(b["byte_len"]), str(b["lang"]), int(b["token_count"]), raw_bytes, norm_bytes, line_bytes),
+                    )
+                    if fp_ver != FP_VERSION:
+                        continue
+                    bid_row = p.execute(
+                        "SELECT blob_id FROM blobs WHERE oid_algo = ? AND blob_sha = ? AND fp_version = ?",
+                        (oid_algo, bsha, fp_ver),
+                    ).fetchone()
+                    if bid_row is not None:
+                        bid = int(bid_row[0])
+                        p.executemany(
+                            "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, 0, ?, ?)",
+                            [(fp_ver, u64_to_i64(sp.hash64), bid) for sp in unpack_spans(raw_bytes)],
+                        )
+                        p.executemany(
+                            "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, 1, ?, ?)",
+                            [(fp_ver, u64_to_i64(sp.hash64), bid) for sp in unpack_spans(norm_bytes)],
+                        )
+
+            store.run_write(_blob_chunk)
+            chunks_written += 1
+            if len(source_blobs) > _CHUNK_SIZE:
+                with store._write_lock:
+                    store._prov_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except Exception:
+        if chunks_written > 0:
+            with store._write_lock:
+                try:
+                    store._prov_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+        raise
+
+    def _tx(_m: sqlite3.Connection, p: sqlite3.Connection) -> int:
         # 2. Commits + blob_occurrences
         for c in data.get("commits", []):
             c_sha, parents, a_ts, c_ts = c[0], c[1], int(c[2]), int(c[3])

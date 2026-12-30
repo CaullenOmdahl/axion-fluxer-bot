@@ -473,3 +473,50 @@ pub fn production_guarded(ch: char) -> bool {
         assert abs(sum(s["pct"] for s in rep_c.slices) - 100.0) < 1e-6
     finally:
         store.close()
+
+
+def test_raw_channel_catches_copied_string_and_u32_tables_despite_norm_collapse(tmp_path: Path) -> None:
+    """Regression: copied register/string tables collapse to 1-3 norm hashes; channel 0 (`raw`) must catch them!"""
+    store = ProvenanceStore(str(tmp_path / "mem.db"), str(tmp_path / "prov.db"))
+    try:
+        entries = "\n".join(f'    ("{i:04d}_XamUserThunk_{i}", {1000 + i}),' for i in range(120))
+        table_src = f"pub static THUNKS: &[(&str, u32)] = &[\n{entries}\n];\n"
+        # Modified copy (1 extra entry so it misses `blob_exact`!)
+        modified_src = table_src + '// extra note\npub const EXTRA_TAG: u32 = 0xDEAD_BEEF;\n'
+
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/orig/tables",
+            display_repo="orig/tables",
+            host="github.com",
+            url="https://github.com/orig/tables",
+            branch="main",
+            head_sha="a" * 40,
+            files={"src/thunks.rs": table_src},
+            observed_at=1767200000,
+            repo_created_at=1767000000,
+        )
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/fork/tables-mod",
+            display_repo="fork/tables-mod",
+            host="github.com",
+            url="https://github.com/fork/tables-mod",
+            branch="main",
+            head_sha="b" * 40,
+            files={"src/thunks.rs": modified_src},
+            observed_at=1769900000,
+            repo_created_at=1769800000,
+        )
+        _clusters, raw_stop, norm_stop = freeze_phase_a_idf_clusters(store)
+        rep = compute_provenance_for_repo(
+            store,
+            "github.com/fork/tables-mod",
+            raw_stoplist=raw_stop,
+            norm_stoplist=norm_stop,
+        )
+        assert rep.lineage_state == "attributed"
+        assert rep.primary_parent_repo_id == "github.com/orig/tables"
+        assert rep.novel_pct < 20.0
+    finally:
+        store.close()

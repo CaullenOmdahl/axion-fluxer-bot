@@ -375,19 +375,19 @@ On startup, if `repo_registry` is empty while `repo_ledger` / `bot/seed_reports/
    - **Preserved verbatim:** Keywords, primitive types, `ALL_CAPS` constants (`len >= 3`), `PascalCase` types/traits/COM interfaces, external SDK/API prefixes (`vk`, `Vk`, `VK_`, `d3d`, `D3D`, `DXGI`, `Xam`, `Nt`, `Rtl`, `wgpu`, `MTL`, `objc_`, `pthread_`, `epoll_`, `ioctl`), `extern "C"`/`"system"` ABI strings, small powers-of-two (`0,1,2,4,8,16,32,64`), and hex constants `0x[0-9a-fA-F]{3,}`.
    - **Normalized:** Remaining lowercase/`snake_case`/`camelCase` identifiers -> `$FN` (when followed by `(` or `!(`) or `$VAR`; other strings -> `$STR`; other decimal literals -> `$NUM`.
 
-### 2.3 Exact Constants Table (`fp_version = 1`, v6-Aligned)
+### 2.3 Exact Constants Table (`fp_version = 4`, v6-Aligned + Storage-Hardened)
 
 | Constant | Value | Purpose |
 |---|---|---|
-| `FP_VERSION` | `1` | Schema/fingerprint epoch stamp |
+| `FP_VERSION` | `4` | Schema/fingerprint epoch stamp (`W=16`, robust winnowing, `AXW<k>`/`AXZ\0` compressed spans, dual-channel `blob_id` `kgram_index`) |
 | `KGRAM_K` | `13` tokens | Token k-gram width (`[i, i + 13)`) |
 | `KGRAM_HASH` | `blake2b(digest_size=8)` | Little-endian `uint64` over `\x00`-joined `13` tokens |
-| `WINNOW_W` | `8` k-grams | Rightmost-minimum window; guarantees match for any `>= 20`-token run (`K + W - 1`) |
-| `SMALL_FILE_MIN_TOKENS` | `13` tokens | Files with `13..19` tokens emit 1 global min k-gram; `1..12` match only via `blob_exact` |
-| `IDF_CLUSTER_FRACTION` | `0.60` (min `> 3`) | Stoplist any `hash64` in `> max(3, ceil(0.60 * total_trusted_clusters))` Phase A clusters |
+| `WINNOW_W` | `16` k-grams | Robust winnowing window (keeps prior min in range unless strictly `<`, preventing periodic-table tie bloat); guarantees single-span match at `>= 28` tokens (`K + W - 1`), `~40–60`-token `M=3` colinear floor |
+| `SMALL_FILE_MIN_TOKENS` | `13` tokens | Files with `13..28` tokens emit 1 global min k-gram; `1..12` match only via `blob_exact` |
+| `IDF_CLUSTER_FRACTION` | `0.60` (min `> 3`) | Stoplist any `hash64` in `> max(3, ceil(0.60 * total_trusted_clusters))` Phase A clusters (both channels `0` & `1`) |
 | `IDF_MAX_INTRA_REPO_BLOBS` | `32` blobs | Stoplist intra-repo boilerplate repeated across `> 32` distinct blobs in one repo |
 | `MIN_CONTIGUOUS_RUN_M` | `3` spans | Minimum colinear non-stoplisted winnowed fingerprints to seed a `kgram_dual` match |
-| `MAX_RUN_GAP_TOKENS` | `24` tokens | Maximum uncovered token gap between adjacent fingerprints inside one colinear run |
+| `MAX_RUN_GAP_TOKENS` | `32` tokens | Maximum uncovered token gap between adjacent fingerprints inside one colinear run |
 | `MIN_MATCH_SPAN_TOKENS` | `28` tokens | Minimum merged `[start_token, end_token)` length for a `kgram_dual` match |
 | `V1_LINE_MAX_DOC_FREQ` | `3` blobs | Legacy v1 `line_multiset` intra-snapshot distinctiveness cap (requires `>= 10` source blobs) |
 | `V1_LINE_CORPUS_MIN_HITS` | `6` lines | Legacy v1 corpus-fallback minimum matched distinctive lines (`+ >= 0.25` target line ratio; longest contiguous runs credited first when snapshot multiplicity < target hits) |

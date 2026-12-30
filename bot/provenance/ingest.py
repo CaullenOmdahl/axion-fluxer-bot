@@ -23,6 +23,7 @@ from typing import Any, Mapping, Sequence
 from .constants import (
     FINGERPRINT_SOURCE_EXTS,
     FP_VERSION,
+    KGRAM_K,
     MAX_BLOB_BYTES,
     SYNTHETIC_ARCHIVE_COMMITS,
     is_denom_source_path,
@@ -146,8 +147,8 @@ def ingest_repository_snapshot(
             fingerprinted_shas.add(bsha)
             continue
         fp = fingerprint_source(raw.decode("utf-8", "replace"), fpath)
-        raw_packed = pack_spans(fp.raw_spans)
-        norm_packed = pack_spans(fp.norm_spans)
+        raw_packed = pack_spans(fp.raw_spans, fixed_k=KGRAM_K)
+        norm_packed = pack_spans(fp.norm_spans, fixed_k=KGRAM_K)
         line_packed = pack_spans(fp.line_spans)
         raw_hashes = {u64_to_i64(sp.hash64) for sp in fp.raw_spans}
         norm_hashes = {u64_to_i64(sp.hash64) for sp in fp.norm_spans}
@@ -170,47 +171,59 @@ def ingest_repository_snapshot(
     # are content-addressed and idempotent (`INSERT OR IGNORE`), committing 200 blobs per chunk
     # keeps WAL bounded and runs `ensure_free_disk` before every chunk.
     _BLOB_CHUNK_SIZE = 200
-    for chunk_start in range(0, len(new_blob_entries), _BLOB_CHUNK_SIZE):
-        chunk = new_blob_entries[chunk_start : chunk_start + _BLOB_CHUNK_SIZE]
+    chunks_written = 0
+    try:
+        for chunk_start in range(0, len(new_blob_entries), _BLOB_CHUNK_SIZE):
+            chunk = new_blob_entries[chunk_start : chunk_start + _BLOB_CHUNK_SIZE]
 
-        def _blob_chunk_tx(_m: sqlite3.Connection, p: sqlite3.Connection, _chunk=chunk) -> None:
-            p.executemany(
-                """
-                INSERT OR IGNORE INTO blobs(
-                    oid_algo, blob_sha, fp_version, byte_len, lang, is_denom_source,
-                    token_count, raw_winnow_spans, norm_winnow_spans, line_spans
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [entry[0] for entry in _chunk],
-            )
-            shas = [str(entry[0][1]) for entry in _chunk]
-            q = ",".join("?" * len(shas))
-            id_rows = p.execute(
-                f"SELECT blob_sha, blob_id FROM blobs WHERE oid_algo = ? AND fp_version = ? AND blob_sha IN ({q})",
-                [eff_algo, FP_VERSION, *shas],
-            ).fetchall()
-            sha_to_id = {str(r[0]): int(r[1]) for r in id_rows}
-            kgram_batch: list[tuple[int, int, int, int]] = []
-            for row_tuple, _raw_h, norm_h in _chunk:
-                bid = sha_to_id.get(str(row_tuple[1]))
-                if bid is None:
-                    continue
-                # INVARIANT (norm-superset-index): `norm` is a deterministic coarsening of `raw`,
-                # so every `raw` match is guaranteed to match on `norm` too. Indexing channel 1
-                # (`norm`) alone cuts `kgram_index` size in half with zero recall loss while Phase B
-                # still scores both `raw_winnow_spans` and `norm_winnow_spans` on surviving candidates.
-                for h64 in norm_h:
-                    kgram_batch.append((FP_VERSION, 1, h64, bid))
-            if kgram_batch:
+            def _blob_chunk_tx(_m: sqlite3.Connection, p: sqlite3.Connection, _chunk=chunk) -> None:
                 p.executemany(
-                    "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, ?, ?, ?)",
-                    kgram_batch,
+                    """
+                    INSERT OR IGNORE INTO blobs(
+                        oid_algo, blob_sha, fp_version, byte_len, lang, is_denom_source,
+                        token_count, raw_winnow_spans, norm_winnow_spans, line_spans
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [entry[0] for entry in _chunk],
                 )
+                shas = [str(entry[0][1]) for entry in _chunk]
+                q = ",".join("?" * len(shas))
+                id_rows = p.execute(
+                    f"SELECT blob_sha, blob_id FROM blobs WHERE oid_algo = ? AND fp_version = ? AND blob_sha IN ({q})",
+                    [eff_algo, FP_VERSION, *shas],
+                ).fetchall()
+                sha_to_id = {str(r[0]): int(r[1]) for r in id_rows}
+                kgram_batch: list[tuple[int, int, int, int]] = []
+                for row_tuple, raw_h, norm_h in _chunk:
+                    bid = sha_to_id.get(str(row_tuple[1]))
+                    if bid is None:
+                        continue
+                    # Index BOTH channels (0=raw, 1=norm) so register/opcode/string tables whose
+                    # normalized skeleton collapses or hits `norm_stoplist` are still caught via `raw`,
+                    # and Phase A builds non-empty per-channel stoplists for both channels.
+                    for h64 in raw_h:
+                        kgram_batch.append((FP_VERSION, 0, h64, bid))
+                    for h64 in norm_h:
+                        kgram_batch.append((FP_VERSION, 1, h64, bid))
+                if kgram_batch:
+                    p.executemany(
+                        "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, ?, ?, ?)",
+                        kgram_batch,
+                    )
 
-        store.run_write(_blob_chunk_tx)
-        if len(new_blob_entries) > _BLOB_CHUNK_SIZE:
+            store.run_write(_blob_chunk_tx)
+            chunks_written += 1
+            if len(new_blob_entries) > _BLOB_CHUNK_SIZE:
+                with store._write_lock:
+                    store._prov_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except Exception:
+        if chunks_written > 0:
             with store._write_lock:
-                store._prov_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                try:
+                    store._prov_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+        raise
 
     def _tx(m: sqlite3.Connection, p: sqlite3.Connection) -> int:
         # 0. Durable repo_registry + repo_endpoints + witness_receipts in memory.db

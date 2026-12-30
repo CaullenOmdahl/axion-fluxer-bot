@@ -1,12 +1,13 @@
 """Dual-channel (`raw` + `norm`) winnowing fingerprinting, binary span packing, and interval-union math.
 
-Implements SPEC §2.2, §2.3, and §4.1 (`fp_version = 1`):
+Implements SPEC §2.2, §2.3, and §4.1 (`fp_version = 4`):
 - Channel 0 (`raw`): preserves identifiers, magic constants, register maps, opcode tables, short strings.
 - Channel 1 (`norm`): selective normalization — preserves keywords, primitive types, `ALL_CAPS`,
   `PascalCase` types/COM interfaces, SDK/API prefixes, ABI strings, hex constants `0x...` (>=3 hex digits),
   while normalizing project prefixes (`<pkg>_`) and local variables/functions (`$VAR`, `$FN`).
-- Winnowing: `K = 13` tokens, `W = 8` rightmost-minimum window (20-token guarantee).
-- Binary packing: little-endian `<QII` (16 bytes per `(uint64 hash64, uint32 start_token, uint32 end_token)`).
+- Winnowing: `K = 13` tokens, `W = 16` robust winnowing (28-token single-span / ~40-60-token M=3 floor;
+  keeps prior window minimum while in range unless strictly `<`, preventing periodic-table tie bloat).
+- Binary packing: `AXW<k>` (`<QI`, 12B/span) + `AXZ\0` (`<QII`, 16B/span) zlib-compressed BLOBs.
 - Coverage math: merged `[start_token, end_token)` interval union with strict `primary > horizontal > novel`
   precedence and Largest-Remainder 0.1% display rounding (exact 100.0%, zero dust-dumping).
 """
@@ -89,28 +90,28 @@ def i64_to_u64(val: int) -> int:
     return val + (1 << 64) if val < 0 else val
 
 
-_ZLIB_MAGIC = b"Z"
-_WINNOW_COMPACT_MAGIC = b"W"
+_ZLIB_MAGIC = b"AXZ\x00"
+_WINNOW_COMPACT_MAGIC = b"AXW"  # followed by 1 byte encoding `k_val` (1..255)
 _WINNOW_STRUCT = struct.Struct("<QI")
 
 
 def pack_spans(spans: Sequence[WinnowSpan], *, fixed_k: int | None = None) -> bytes:
     """Pack `WinnowSpan` list into zlib-compressed binary BLOB.
 
-    When `fixed_k` is provided (or all spans have `end_token - start_token == KGRAM_K`),
-    omits redundant `end_token` (`<QI`, 12 bytes/span instead of 16 bytes/span).
+    When `fixed_k` is explicitly passed (for winnowed k-gram spans where every span has
+    `end_token - start_token == fixed_k`), writes `b"AXW" + bytes([fixed_k]) + zlib(<QI>)`
+    (12 bytes/span). Otherwise writes `b"AXZ\\x00" + zlib(<QII>)` (16 bytes/span).
     """
     if not spans:
         return b""
     ordered = sorted(spans, key=lambda s: (s.start_token, s.end_token, s.hash64))
-    k_val = fixed_k if fixed_k is not None else KGRAM_K
-    if all((s.end_token - s.start_token) == k_val for s in ordered) and k_val == KGRAM_K:
+    if fixed_k is not None and 1 <= fixed_k <= 255 and all((s.end_token - s.start_token) == fixed_k for s in ordered):
         buf = bytearray(len(ordered) * _WINNOW_STRUCT.size)
         offset = 0
         for s in ordered:
             _WINNOW_STRUCT.pack_into(buf, offset, s.hash64, s.start_token)
             offset += _WINNOW_STRUCT.size
-        return _WINNOW_COMPACT_MAGIC + zlib.compress(bytes(buf), level=6)
+        return _WINNOW_COMPACT_MAGIC + bytes([fixed_k]) + zlib.compress(bytes(buf), level=6)
     buf = bytearray(len(ordered) * _SPAN_STRUCT.size)
     offset = 0
     for s in ordered:
@@ -120,15 +121,24 @@ def pack_spans(spans: Sequence[WinnowSpan], *, fixed_k: int | None = None) -> by
 
 
 def unpack_spans(blob: bytes | memoryview) -> list[WinnowSpan]:
-    """Unpack compact `<QI` (`b'W'`), zlib `<QII` (`b'Z'`), or legacy raw `<QII` BLOB back into `WinnowSpan` list."""
+    """Unpack `AXW<k>` (`<QI`), `AXZ\\0` (`<QII`), or legacy `<QII` BLOB back into `WinnowSpan` list."""
     if not blob:
         return []
     raw = bytes(blob)
-    if raw[:1] == _WINNOW_COMPACT_MAGIC:
-        unpacked = zlib.decompress(raw[1:])
-        return [WinnowSpan(h64, st, st + KGRAM_K) for h64, st in _WINNOW_STRUCT.iter_unpack(unpacked)]
-    if raw[:1] == _ZLIB_MAGIC:
-        raw = zlib.decompress(raw[1:])
+    if len(raw) >= 4 and raw[:3] == _WINNOW_COMPACT_MAGIC:
+        k_val = raw[3]
+        try:
+            unpacked = zlib.decompress(raw[4:])
+            return [WinnowSpan(h64, st, st + k_val) for h64, st in _WINNOW_STRUCT.iter_unpack(unpacked)]
+        except zlib.error:
+            if len(raw) % _SPAN_STRUCT.size != 0:
+                raise
+    elif len(raw) >= 4 and raw[:4] == _ZLIB_MAGIC:
+        try:
+            raw = zlib.decompress(raw[4:])
+        except zlib.error:
+            if len(raw) % _SPAN_STRUCT.size != 0:
+                raise
     out: list[WinnowSpan] = []
     for h64, st, en in _SPAN_STRUCT.iter_unpack(raw):
         out.append(WinnowSpan(h64, st, en))
@@ -212,7 +222,7 @@ def _winnow_kgrams(
     ]
 
     if num_kgrams <= w:
-        # Small file (13..19 tokens): emit single rightmost global minimum.
+        # Small file (13..28 tokens for K=13, W=16): emit single rightmost global minimum.
         min_idx = 0
         min_h = hashes[0]
         for idx in range(1, num_kgrams):
@@ -221,20 +231,30 @@ def _winnow_kgrams(
                 min_idx = idx
         return (WinnowSpan(min_h, min_idx, min_idx + k),)
 
+    # Robust winnowing (Schleimer/MOSS): keep the previously selected minimum while it remains
+    # inside `[win_start, win_end)` unless a strictly smaller hash enters, preventing tie-breaking
+    # bloat on periodic lookup/register/string tables while preserving the `K + W - 1` guarantee.
     selected: list[WinnowSpan] = []
-    last_picked = -1
+    min_idx = -1
+    min_h = 0
     for win_start in range(0, num_kgrams - w + 1):
         win_end = win_start + w
-        min_idx = win_start
-        min_h = hashes[win_start]
-        for idx in range(win_start + 1, win_end):
-            # `<=` selects the rightmost minimum inside the window (canonical Schleimer/MOSS rule).
-            if hashes[idx] <= min_h:
-                min_h = hashes[idx]
-                min_idx = idx
-        if min_idx != last_picked:
+        if min_idx < win_start:
+            # Previous minimum fell out of the window: pick rightmost minimum in `[win_start, win_end)`.
+            min_idx = win_start
+            min_h = hashes[win_start]
+            for idx in range(win_start + 1, win_end):
+                if hashes[idx] <= min_h:
+                    min_h = hashes[idx]
+                    min_idx = idx
             selected.append(WinnowSpan(min_h, min_idx, min_idx + k))
-            last_picked = min_idx
+        else:
+            # Previous minimum is still inside the window: only replace on strictly smaller new element.
+            new_idx = win_end - 1
+            if hashes[new_idx] < min_h:
+                min_idx = new_idx
+                min_h = hashes[new_idx]
+                selected.append(WinnowSpan(min_h, min_idx, min_idx + k))
     return tuple(selected)
 
 
