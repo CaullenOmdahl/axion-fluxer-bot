@@ -35,6 +35,7 @@ logger = logging.getLogger("axion.net_guard")
 
 _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+_IPV4_COMPAT_NET = ipaddress.IPv6Network("::/96")
 _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
 
 # Default trusted reverse-proxy CIDRs (loopback + Railway/cloud internal proxy meshes).
@@ -53,27 +54,29 @@ _DEFAULT_TRUSTED_PROXY_CIDRS = (
 def _unwrap_embedded_ipv4(
     addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    """Unwrap IPv4-mapped (`::ffff:`), 6to4 (`2002::/16`), and NAT64 (`64:ff9b::/96`) IPv6 forms."""
+    """Unwrap IPv4-mapped (`::ffff:`), IPv4-compatible (`::/96`), 6to4 (`2002::/16`), and NAT64 (`64:ff9b::/96`) IPv6 forms."""
     if not isinstance(addr, ipaddress.IPv6Address):
         return addr
     if addr.ipv4_mapped is not None:
         return addr.ipv4_mapped
     if addr.sixtofour is not None:
         return addr.sixtofour
+    if addr in _IPV4_COMPAT_NET and int(addr) > 1:
+        return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     if addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL:
         return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     return addr
 
 
 def is_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """True strictly for globally routable, non-multicast public IPs.
+    """True strictly for globally routable, non-multicast, non-reserved public IPs.
 
-    // INVARIANT (cgnat-ssrf-block): uses `is_global and not is_multicast` after unwrapping
-    // embedded IPv4 forms so RFC 6598 CGNAT (`100.64.0.0/10`), benchmarking (`198.18.0.0/15`),
-    // loopback, RFC1918, link-local (`169.254.169.254`), and NAT64-wrapped internal IPs are blocked.
+    // INVARIANT (cgnat-ssrf-block): uses `is_global and not is_multicast and not is_reserved`
+    // after unwrapping embedded IPv4 forms so RFC 6598 CGNAT (`100.64.0.0/10`), `198.18.0.0/15`,
+    // `::127.0.0.1` (`::/96`), loopback, RFC1918, link-local, and NAT64-wrapped internal IPs are blocked.
     """
     unwrapped = _unwrap_embedded_ipv4(addr)
-    return bool(unwrapped.is_global and not unwrapped.is_multicast)
+    return bool(unwrapped.is_global and not unwrapped.is_multicast and not unwrapped.is_reserved)
 
 
 def _split_host_port(raw_netloc: str, *, default_port: int = 443) -> tuple[str, int] | None:
@@ -259,8 +262,15 @@ async def safe_http_get(
             location = resp.headers.get("location", "").strip()
             if not location:
                 return resp
-            current_url = urljoin(current_url, location)
-            # Strip params on redirected hops so query strings from initial call aren't duplicated.
+            next_url = urljoin(current_url, location)
+            # INVARIANT (no-cross-host-cred-leak): strip sensitive headers on cross-host redirects.
+            if urlparse(next_url).netloc.lower() != urlparse(current_url).netloc.lower():
+                hdrs = kwargs.get("headers")
+                if isinstance(hdrs, dict):
+                    kwargs["headers"] = {
+                        k: v for k, v in hdrs.items() if k.lower() not in ("authorization", "cookie")
+                    }
+            current_url = next_url
             kwargs.pop("params", None)
             continue
         return resp
@@ -337,7 +347,10 @@ def extract_client_ip(
     if not _ip_in_networks(clean_peer, nets):
         return clean_peer
 
-    if cf_connecting_ip:
+    # INVARIANT (cf-header-opt-in): only trust CF-Connecting-IP when explicitly behind Cloudflare
+    # (`TRUST_CF_CONNECTING_IP=1`); on direct-to-Railway traffic, clients can spoof CF-Connecting-IP.
+    trust_cf = os.environ.get("TRUST_CF_CONNECTING_IP", "").strip() in ("1", "true", "TRUE", "yes")
+    if trust_cf and cf_connecting_ip:
         cand = cf_connecting_ip.strip()
         try:
             ipaddress.ip_address(cand)

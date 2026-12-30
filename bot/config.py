@@ -89,7 +89,7 @@ class Config:
         snapshot_v2 = os.environ.get("SNAPSHOT_V2_DIR", f"{default_dir}/anchor_snapshots_v2" if default_dir == "/data" else "/tmp/axion-anchor-snapshots-v2").strip()
 
         # INVARIANT (persistent-data-guard): in production (Railway / REQUIRE_PERSISTENT_DATA=1),
-        # fail closed if any durable DB or snapshot v2 path resolves under ephemeral `/tmp`.
+        # fail closed if any durable DB or snapshot v2 path resolves under ephemeral `/tmp` or `/var/tmp`.
         if require_persistent:
             for env_name, raw_path in (
                 ("STRIKE_DB_PATH", strike_db),
@@ -98,7 +98,7 @@ class Config:
                 ("SNAPSHOT_V2_DIR", snapshot_v2),
             ):
                 resolved = os.path.realpath(raw_path)
-                if resolved == "/tmp" or resolved.startswith("/tmp/"):
+                if resolved in ("/tmp", "/var/tmp") or resolved.startswith(("/tmp/", "/var/tmp/")):
                     raise RuntimeError(
                         f"{env_name}={raw_path!r} resolves under ephemeral /tmp while persistent data is required"
                     )

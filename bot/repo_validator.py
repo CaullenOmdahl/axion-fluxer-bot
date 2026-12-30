@@ -2679,7 +2679,14 @@ def format_validation_report(report: ValidationReport) -> str:
 class PublicRepoValidator:
     """Async public-only GitHub repository validator with per-channel cooldown."""
 
-    def __init__(self, cache_store: Any = None, *, own_repos: Iterable[str] = (), own_token: str = "") -> None:
+    def __init__(
+        self,
+        cache_store: Any = None,
+        *,
+        provenance_store: Any = None,
+        own_repos: Iterable[str] = (),
+        own_token: str = "",
+    ) -> None:
         # The project's own repositories, readable with `own_token` while they are private.
         self._own_repos = frozenset(name.lower() for name in own_repos)
         self._own_token = own_token
@@ -2692,6 +2699,8 @@ class PublicRepoValidator:
         self._snapshots: dict[str, anchor_snapshot.AnchorSnapshot | None] = {}
         # Volume-backed SQLite cache for full reports and prior-HEAD source blob maps.
         self._cache_store = cache_store
+        # v6 content-addressed provenance store (optional; populated off the event loop in `_finish_run`).
+        self._provenance_store = provenance_store
         # Volume-backed directory for immutable per-commit raw repo facts (`<db_dir>/repo_facts/`).
         self._facts_dir = repo_facts.facts_dir_for_db(getattr(cache_store, "db_path", None))
         # Reclaim legacy v1/v2 `*.json.gz` files before any SQLite startup writes run.
@@ -2819,6 +2828,37 @@ class PublicRepoValidator:
                 repo_files=scan.files,
                 fallback_texts=file_contents,
             )
+        if self._provenance_store is not None and not report.error and run.head_sha and source_blobs:
+            try:
+                from .provenance.constants import canonical_repo_id
+                from .provenance.ingest import ingest_repository_snapshot
+
+                prov_rid = canonical_repo_id(host or report.host, report.repo or repo, url=report.url)
+                prov_files: dict[str, str] = {}
+                prov_shas: dict[str, str] = {}
+                for fpath, bsha, _sz in source_blobs:
+                    txt = scan.files.text(fpath) if hasattr(scan.files, "text") else None
+                    if not isinstance(txt, str):
+                        txt = file_contents.get(fpath, "")
+                    if txt:
+                        prov_files[fpath] = txt
+                        if bsha:
+                            prov_shas[fpath] = bsha
+                if prov_files:
+                    await asyncio.to_thread(
+                        ingest_repository_snapshot,
+                        self._provenance_store,
+                        repo_id=prov_rid,
+                        display_repo=report.repo or repo,
+                        host=(host or report.host or "github.com").lower(),
+                        url=report.url or f"https://{host or 'github.com'}/{report.repo or repo}",
+                        branch=report.default_branch or "main",
+                        head_sha=run.head_sha,
+                        files=prov_files,
+                        blob_shas=prov_shas,
+                    )
+            except Exception as exc:
+                logger.warning("Provenance ingestion failed for %s: %r", report.repo or repo, exc)
         if not report.error and host.lower() == "github.com":
             await self._detect_github_relocations(host=host, repo=report.repo or repo, url=report.url)
         return report

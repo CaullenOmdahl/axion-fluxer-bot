@@ -23,6 +23,8 @@ def test_net_guard_blocks_cgnat_nat64_6to4_and_private_ips() -> None:
         "100.64.0.1",          # RFC 6598 CGNAT (Railway/cloud internal mesh)
         "198.18.0.1",          # Benchmarking
         "::1",
+        "::127.0.0.1",         # IPv4-compatible IPv6 (::/96)
+        "::100.64.0.1",        # IPv4-compatible CGNAT
         "::ffff:127.0.0.1",    # IPv4-mapped loopback
         "::ffff:100.64.0.1",   # IPv4-mapped CGNAT
         "64:ff9b::10.0.0.1",   # NAT64 private
@@ -45,12 +47,16 @@ def test_agent_tools_ssrf_guard_blocks_cgnat_and_odd_ports() -> None:
     assert agent_tools._is_safe_public_url("https://1.1.1.1/docs")
 
 
-def test_extract_client_ip_stops_xff_spoofing() -> None:
+def test_extract_client_ip_stops_xff_spoofing(monkeypatch: pytest.MonkeyPatch) -> None:
     # Untrusted public peer cannot spoof X-Forwarded-For.
     assert net_guard.extract_client_ip("203.0.113.9", x_forwarded_for="1.2.3.4") == "203.0.113.9"
     # Trusted proxy peer picks rightmost non-proxy IP (ignores client-prepended 1.2.3.4).
     assert net_guard.extract_client_ip("100.64.0.5", x_forwarded_for="1.2.3.4, 198.51.100.22") == "198.51.100.22"
-    # CF-Connecting-IP honored only from trusted proxy.
+    # CF-Connecting-IP is IGNORED by default (prevents Railway direct-traffic spoofing).
+    monkeypatch.delenv("TRUST_CF_CONNECTING_IP", raising=False)
+    assert net_guard.extract_client_ip("100.64.0.5", cf_connecting_ip="6.6.6.6", x_forwarded_for="198.51.100.22") == "198.51.100.22"
+    # CF-Connecting-IP honored ONLY when TRUST_CF_CONNECTING_IP=1.
+    monkeypatch.setenv("TRUST_CF_CONNECTING_IP", "1")
     assert net_guard.extract_client_ip("127.0.0.1", cf_connecting_ip="198.51.100.77") == "198.51.100.77"
 
 

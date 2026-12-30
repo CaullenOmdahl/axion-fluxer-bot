@@ -40,6 +40,7 @@ from bot.config import Config
 from bot.deepseek import DeepSeekClient
 from bot.fluxer_client import FluxerClient
 from bot.memory import MemoryStore
+from bot.provenance.db import ProvenanceStore
 from bot.repo_knowledge import RepoKnowledge
 from bot.repo_ledger import (
     VALID_STATUSES,
@@ -120,8 +121,14 @@ class AxionBot:
         self.strikes = StrikeStore(cfg.strike_db_path)
         self.memory = MemoryStore(cfg.memory_db_path)
         backfill_ledger_from_cache(self.memory)
+        self.provenance = ProvenanceStore(cfg.memory_db_path, cfg.provenance_db_path)
+        self.provenance.backfill_from_legacy_ledger(Path(__file__).with_name("seed_reports"))
         self.validator = PublicRepoValidator(
-            cache_store=self.memory, own_repos=cfg.validate_own_repos, own_token=cfg.github_token)
+            cache_store=self.memory,
+            provenance_store=self.provenance,
+            own_repos=cfg.validate_own_repos,
+            own_token=cfg.github_token,
+        )
         self._seed_local_reports()
         self.validator.backfill_offline_cache_metadata()
         self.repo = RepoKnowledge(cfg.docs_dir, cfg.github_repo, cfg.github_token)

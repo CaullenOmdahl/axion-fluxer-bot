@@ -24,6 +24,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
+from urllib.parse import urlsplit
+
+from . import net_guard
 
 logger = logging.getLogger("axion.git_source")
 
@@ -36,7 +39,7 @@ _RELEASE_RE = re.compile(r"\b(?:v?\d+\.\d+(?:\.\d+)?|release)\b", re.IGNORECASE)
 _GIT = (
     "git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
     "-c", "http.userAgent=axion-fluxer-bot-validator/1.0", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30",
-    "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+    "-c", "http.followRedirects=false",
 )
 
 
@@ -67,12 +70,15 @@ class RepoFile:
 
 
 def _env() -> dict[str, str]:
+    caps = net_guard.git_capabilities()
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "LC_ALL": "C",
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https",
         "GIT_NO_REPLACE_OBJECTS": "1",
     }
+    if caps.get("supports_no_lazy_fetch"):
+        env["GIT_NO_LAZY_FETCH"] = "1"
     access = _ACCESS.get()
     if access:
         url, token = access
@@ -98,10 +104,39 @@ def _size_of(folder: Path) -> int:
     return total
 
 
-async def _git(*args: str, folder: Path | None = None, seconds: float = QUERY_SECONDS) -> bytes:
+async def _pin_remote_url(url: str) -> tuple[str, ...]:
+    """Validate remote git HTTPS URL against `net_guard` and return `-c http.curloptResolve=...` args if supported.
+
+    Local filesystem paths (no `://`) and unit tests that explicitly patch `_env()` to allow `http`
+    bypass public-IP pinning; all production `https://` remotes are strictly vetted and IP-pinned.
+    """
+    if "://" not in url:
+        return ()
+    env_proto = _env().get("GIT_ALLOW_PROTOCOL", "https")
+    if env_proto == "file":
+        return ()
+    parsed = urlsplit(url)
+    if parsed.scheme == "http" and env_proto == "http":
+        return ()
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise GitError(f"Refused non-HTTPS git URL: {url}")
+    ips = await net_guard.async_resolve_public_ips(parsed.netloc, allowed_ports=(443,))
+    if not ips:
+        raise GitError(f"Refused non-public or unresolvable git host: {parsed.netloc}")
+    if net_guard.git_capabilities().get("supports_curlopt_resolve"):
+        host = parsed.hostname or ""
+        port = parsed.port or 443
+        ip = ips[0]
+        if ":" in ip and not ip.startswith("["):
+            ip = f"[{ip}]"
+        return ("-c", f"http.curloptResolve=+{host}:{port}:{ip}")
+    return ()
+
+
+async def _git(*args: str, folder: Path | None = None, seconds: float = QUERY_SECONDS, extra_cfg: tuple[str, ...] = ()) -> bytes:
     where = ("--git-dir", str(folder)) if folder else ()
     process = await asyncio.create_subprocess_exec(
-        *_GIT, *where, *args, env=_env(), start_new_session=True,
+        *_GIT, *extra_cfg, *where, *args, env=_env(), start_new_session=True,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     output = asyncio.ensure_future(process.communicate())
     deadline = time.monotonic() + seconds
@@ -124,7 +159,8 @@ async def _git(*args: str, folder: Path | None = None, seconds: float = QUERY_SE
 
 async def remote_refs(url: str, *patterns: str) -> dict[str, str]:
     """`ref name -> commit` for exact names or patterns, in the host's order (`git ls-remote`)."""
-    out = await _git("ls-remote", "--", url, *patterns)
+    pin = await _pin_remote_url(url)
+    out = await _git("ls-remote", "--", url, *patterns, extra_cfg=pin)
     rows = (line.split("\t", 1) for line in out.decode("utf-8", "replace").splitlines() if "\t" in line)
     return {name: sha for sha, name in rows}
 
@@ -140,7 +176,8 @@ async def find_commit(url: str, ref: str = "") -> str:
 
 async def default_branch(url: str) -> str:
     """Name of the branch the host shows first."""
-    out = (await _git("ls-remote", "--symref", "--", url, "HEAD")).decode("utf-8", "replace")
+    pin = await _pin_remote_url(url)
+    out = (await _git("ls-remote", "--symref", "--", url, "HEAD", extra_cfg=pin)).decode("utf-8", "replace")
     found = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", out, re.MULTILINE)
     return found.group(1) if found else ""
 
@@ -164,8 +201,9 @@ class GitRepo:
             if not (self._folder / "HEAD").exists():
                 obj_fmt = "sha256" if _SHA256_RE.fullmatch(ref) else "sha1"
                 await _git("init", "--quiet", "--bare", f"--object-format={obj_fmt}", str(self._folder))
+            pin = await _pin_remote_url(self.url)
             await _git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", f"--depth={depth}", "--", self.url, ref,
-                       folder=self._folder, seconds=FETCH_SECONDS)
+                       folder=self._folder, seconds=FETCH_SECONDS, extra_cfg=pin)
             return (await _git("rev-parse", "FETCH_HEAD^{commit}", folder=self._folder)).decode().strip()
 
     async def files(self, commit: str) -> list[RepoFile]:
@@ -224,7 +262,8 @@ class GitRepo:
 
     async def older_versions(self, commit: str) -> list[str]:
         """Up to 3 earlier versions: newest release tags, else release commits, else spaced commits."""
-        tags = (await _git("ls-remote", "--tags", "--refs", "--sort=-v:refname", "--", self.url)).decode("utf-8", "replace")
+        pin = await _pin_remote_url(self.url)
+        tags = (await _git("ls-remote", "--tags", "--refs", "--sort=-v:refname", "--", self.url, extra_cfg=pin)).decode("utf-8", "replace")
         names = [line.split("\t", 1)[1] for line in tags.splitlines() if "\t" in line]
         if names:
             return names[:3]

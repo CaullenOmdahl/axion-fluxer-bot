@@ -1,0 +1,475 @@
+"""Offline differential harness & adversarial test suite for `bot/provenance/` (v6 SPEC)."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from bot.provenance.constants import (
+    FP_VERSION,
+    SYNTHETIC_ARCHIVE_COMMITS,
+    canonical_repo_id,
+)
+from bot.provenance.db import ProvenanceStore
+from bot.provenance.engine import (
+    compute_provenance_for_repo,
+    freeze_phase_a_idf_clusters,
+    resolve_direction_v6,
+)
+from bot.provenance.fingerprint import fingerprint_source, match_colinear_spans
+from bot.provenance.ingest import CommitNode, ingest_repository_snapshot
+from bot.provenance.lexer import lex_source
+from bot.provenance.snapshot_v2 import (
+    build_snapshot_v2_from_clone,
+    ingest_snapshot_v2_file,
+    ingest_v1_snapshot_into_store,
+    load_v1_snapshot_file,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SNAPSHOT_DIR = REPO_ROOT / "bot" / "anchor_snapshots"
+SEED_REPORTS_DIR = REPO_ROOT / "bot" / "seed_reports"
+
+
+def _sample_gpu_rust(prefix: str = "victory", var_suffix: str = "") -> str:
+    """Realistic multi-function Rust module with D3D12/Vulkan/RDNA2 tokens."""
+    return f"""
+// Header comment with nested /* /* comment */ */
+use ash::vk;
+
+pub struct {prefix.capitalize()}CommandQueue {{
+    pub device_handle: u64,
+    pub ring_base_addr: u64,
+    pub doorbell_offset: u32,
+}}
+
+impl {prefix.capitalize()}CommandQueue {{
+    pub fn {prefix}_submit_draw_indirect(&mut self, cmd_buf{var_suffix}: u64, draw_count{var_suffix}: u32) -> Result<u64, u32> {{
+        let mut cursor{var_suffix}: u64 = self.ring_base_addr + 0x1000_0000;
+        let stride{var_suffix}: u64 = 0x40;
+        if draw_count{var_suffix} == 0 {{
+            return Ok(0);
+        }}
+        for idx{var_suffix} in 0..draw_count{var_suffix} {{
+            let packet_addr{var_suffix} = cursor{var_suffix} + (idx{var_suffix} as u64) * stride{var_suffix};
+            let header{var_suffix}: u32 = 0xC003_2D00 | (idx{var_suffix} & 0xFF);
+            if header{var_suffix} == 0xDEAD_BEEF {{
+                return Err(0x8007_0057);
+            }}
+            cursor{var_suffix} = packet_addr{var_suffix}.wrapping_add(0x20);
+        }}
+        self.doorbell_offset = self.doorbell_offset.wrapping_add(draw_count{var_suffix});
+        Ok(cursor{var_suffix})
+    }}
+}}
+
+#[cfg(test)]
+mod tests {{
+    #[test]
+    fn test_char_literal_does_not_desync() {{
+        let quote = '"';
+        let brace = '{{';
+        let raw = r#"not a real closing brace }}"#;
+        assert_ne!(quote, brace);
+        assert!(!raw.is_empty());
+    }}
+}}
+
+pub fn {prefix}_after_test_mod_survives(v{var_suffix}: u32) -> u32 {{
+    let mask{var_suffix}: u32 = 0x00FF_00FF;
+    (v{var_suffix} ^ mask{var_suffix}).wrapping_mul(0x0101_0101)
+}}
+"""
+
+
+def test_rust_lexer_excises_cfg_test_without_desync_on_char_literals_and_raw_strings() -> None:
+    src = _sample_gpu_rust("axion")
+    lang, tokens = lex_source(src, "crates/axion-gpu/src/queue.rs")
+    assert lang == "rust"
+    texts = [t.text for t in tokens]
+    # Test module body is excised
+    assert "test_char_literal_does_not_desync" not in texts
+    # Production function AFTER #[cfg(test)] survives intact!
+    assert "axion_after_test_mod_survives" in texts
+
+
+def test_dual_channel_kgrams_survive_reformatting_and_renaming() -> None:
+    orig = _sample_gpu_rust("victory", "")
+    # Reformat whitespace/newlines + rename crate prefix & local variable names
+    renamed = _sample_gpu_rust("myfork", "_renamed").replace("\n        ", " ").replace("    ", " ")
+    fp_orig = fingerprint_source(orig, "crates/victory-gpu/src/queue.rs")
+    fp_ren = fingerprint_source(renamed, "crates/myfork-gpu/src/queue.rs")
+
+    norm_hits = match_colinear_spans(fp_ren.norm_spans, fp_orig.norm_spans)
+    covered = sum(en - st for st, en in norm_hits)
+    assert fp_ren.token_count > 50
+    assert (covered / fp_ren.token_count) >= 0.70
+
+
+def test_zero_token_files_get_zero_weight(tmp_path: Path) -> None:
+    store = ProvenanceStore(str(tmp_path / "mem.db"), str(tmp_path / "prov.db"))
+    try:
+        res = ingest_repository_snapshot(
+            store,
+            repo_id="github.com/alice/comment-only",
+            display_repo="alice/comment-only",
+            host="github.com",
+            url="https://github.com/alice/comment-only",
+            branch="main",
+            head_sha="a" * 40,
+            files={
+                "src/only_comments.rs": "// just comments\n/* block comment */\n#[cfg(test)] mod t { fn x() {} }\n",
+            },
+        )
+        assert res.denom_tokens == 0
+        rep = compute_provenance_for_repo(store, "github.com/alice/comment-only")
+        assert rep.denom_tokens == 0
+        assert rep.lineage_state == "unvalidated"
+    finally:
+        store.close()
+
+
+def test_all_19_v1_snapshots_guard_synthetic_73afd1de_commit(tmp_path: Path) -> None:
+    if not SNAPSHOT_DIR.is_dir():
+        pytest.skip("anchor_snapshots directory not present")
+    snap_files = sorted(SNAPSHOT_DIR.glob("*.json.gz"))
+    assert len(snap_files) >= 19
+
+    store = ProvenanceStore(str(tmp_path / "mem.db"), str(tmp_path / "prov.db"))
+    try:
+        loaded = []
+        for sf in snap_files:
+            snap = load_v1_snapshot_file(sf)
+            assert snap is not None
+            assert snap.commit_sha not in SYNTHETIC_ARCHIVE_COMMITS, f"{sf.name} leaked synthetic commit SHA!"
+            ingest_v1_snapshot_into_store(store, snap, observed_at=1767000000)
+            loaded.append(snap)
+
+        # Verify NO commit in `commits` has the synthetic archive SHA
+        bad_count = store.run_read_provenance(
+            lambda p: p.execute(
+                "SELECT COUNT(*) FROM commits WHERE commit_sha = ?",
+                ("73afd1de054b6b00f0b637fc9bb53c6fb2ebde62",),
+            ).fetchone()[0]
+        )
+        assert bad_count == 0
+        assert len({s.commit_sha for s in loaded}) == len(loaded), "Two snapshots collided on commit_sha!"
+    finally:
+        store.close()
+
+
+def test_v6_directionality_prevents_stale_fork_and_dormant_upstream_flips() -> None:
+    # Overlapping time windows with no Tier 0 / host_fork -> MUST be indeterminate, never flipped!
+    res = resolve_direction_v6(
+        repo_a="codeberg.org/dev/stale-fork",
+        repo_b="github.com/orig/active-upstream",
+        head_a="1" * 40,
+        head_b="2" * 40,
+        upper_bound_a=1767000000,
+        lower_bound_a=1766000000,
+        upper_bound_b=1767000100,
+        lower_bound_b=1766000000,
+        containment_a_in_b=1.0,
+        containment_b_in_a=0.45,
+        base_evidence_class="dag",
+    )
+    assert res.outcome == "indeterminate_co_origin"
+    assert res.scope_annotation == "contained_in"
+
+    # Strict non-overlapping window: A observed BEFORE B was even created -> a_before_b!
+    res2 = resolve_direction_v6(
+        repo_a="github.com/orig/upstream",
+        repo_b="codeberg.org/copier/hard-fork",
+        head_a="1" * 40,
+        head_b="3" * 40,
+        upper_bound_a=1766500000,
+        lower_bound_a=1766000000,
+        upper_bound_b=1767000000,
+        lower_bound_b=1766800000,
+        containment_a_in_b=0.9,
+        containment_b_in_a=0.9,
+        base_evidence_class="kgram_dual",
+    )
+    assert res2.outcome == "a_before_b"
+
+    # Identical heads -> mirror_co_origin
+    res3 = resolve_direction_v6(
+        repo_a="github.com/a/mirror1",
+        repo_b="codeberg.org/b/mirror2",
+        head_a="9" * 40,
+        head_b="9" * 40,
+    )
+    assert res3.outcome == "mirror_co_origin"
+    assert res3.evidence_class == "dag"
+
+    # Host-verified fork -> host_fork
+    res4 = resolve_direction_v6(
+        repo_a="github.com/orig/parent",
+        repo_b="github.com/user/fork",
+        head_a="1" * 40,
+        head_b="2" * 40,
+        host_fork_parent_of={"github.com/user/fork": "github.com/orig/parent"},
+    )
+    assert res4.outcome == "a_before_b"
+    assert res4.evidence_class == "host_fork"
+
+
+def test_end_to_end_attribution_interval_union_sums_to_exact_100(tmp_path: Path) -> None:
+    store = ProvenanceStore(str(tmp_path / "mem.db"), str(tmp_path / "prov.db"))
+    try:
+        upstream_code = _sample_gpu_rust("victory", "")
+        donor_code = """
+pub struct DonorShaderCache {
+    pub bucket_count: u32,
+    pub hash_seed: u64,
+}
+impl DonorShaderCache {
+    pub fn donor_lookup_pipeline(&self, key_hi: u64, key_lo: u64) -> Option<u32> {
+        let mixed = (key_hi ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(self.hash_seed | 1);
+        let slot = ((mixed ^ key_lo) % (self.bucket_count.max(1) as u64)) as u32;
+        if slot == 0xFFFF_FFFF { None } else { Some(slot ^ 0x55AA_55AA) }
+    }
+}
+"""
+        novel_code = """
+pub struct BrandNewTelemetry {
+    pub frame_budget_us: u64,
+    pub sample_ring: [u64; 16],
+}
+impl BrandNewTelemetry {
+    pub fn record_percentile(&mut self, idx: usize, elapsed_us: u64) -> u64 {
+        let pos = idx & 15;
+        self.sample_ring[pos] = elapsed_us.saturating_sub(self.frame_budget_us);
+        self.sample_ring[pos].wrapping_add(0x1337_CAFE)
+    }
+}
+"""
+        # Upstream observed in Jan 2026
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/orig/upstream",
+            display_repo="orig/upstream",
+            host="github.com",
+            url="https://github.com/orig/upstream",
+            branch="main",
+            head_sha="1" * 40,
+            files={"src/queue.rs": upstream_code},
+            observed_at=1767200000,
+            repo_created_at=1767000000,
+        )
+        # Separate donor observed in Jan 2026
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/other/donor",
+            display_repo="other/donor",
+            host="github.com",
+            url="https://github.com/other/donor",
+            branch="main",
+            head_sha="2" * 40,
+            files={"src/cache.rs": donor_code},
+            observed_at=1767200000,
+            repo_created_at=1767000000,
+        )
+        # Child created in Feb 2026, forks upstream (renamed!) + imports donor + writes novel file
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/forker/hybrid",
+            display_repo="forker/hybrid",
+            host="github.com",
+            url="https://github.com/forker/hybrid",
+            branch="main",
+            head_sha="3" * 40,
+            files={
+                "src/queue.rs": _sample_gpu_rust("myfork", "_v2"),
+                "src/cache.rs": donor_code,
+                "src/telemetry.rs": novel_code,
+            },
+            observed_at=1769900000,
+            repo_created_at=1769800000,
+        )
+
+        _clusters, raw_stop, norm_stop = freeze_phase_a_idf_clusters(store)
+        rep = compute_provenance_for_repo(
+            store,
+            "github.com/forker/hybrid",
+            raw_stoplist=raw_stop,
+            norm_stoplist=norm_stop,
+        )
+        assert rep.lineage_state == "attributed"
+        assert rep.primary_parent_repo_id == "github.com/orig/upstream"
+        assert abs(sum(s["pct"] for s in rep.slices) - 100.0) < 1e-6
+        roles = {s["id"]: s["role"] for s in rep.slices}
+        assert roles["github.com/orig/upstream"] == "primary"
+        assert roles["github.com/other/donor"] == "horizontal"
+        assert roles["original"] == "original"
+        assert 10.0 < rep.novel_pct < 50.0
+    finally:
+        store.close()
+
+
+def test_quarantined_repo_excluded_from_phase_a_idf_and_attribution(tmp_path: Path) -> None:
+    store = ProvenanceStore(str(tmp_path / "mem.db"), str(tmp_path / "prov.db"))
+    try:
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/sybil/quarantined-copy",
+            display_repo="sybil/quarantined-copy",
+            host="github.com",
+            url="https://github.com/sybil/quarantined-copy",
+            branch="main",
+            head_sha="4" * 40,
+            files={"src/queue.rs": _sample_gpu_rust("victory")},
+            observed_at=1766000000,
+            repo_created_at=1765000000,
+            discovered_via="quarantined_mirror",
+            quarantined=True,
+        )
+        clusters, _, _ = freeze_phase_a_idf_clusters(store)
+        assert "github.com/sybil/quarantined-copy" not in clusters
+    finally:
+        store.close()
+
+
+def test_snapshot_v2_round_trip_and_seed_backfill(tmp_path: Path) -> None:
+    # Create a tiny local git repo and round-trip it through Snapshot v2
+    clone = tmp_path / "demo_repo"
+    clone.mkdir()
+    subprocess.check_call(["git", "-C", str(clone), "init", "-q"])
+    subprocess.check_call(["git", "-C", str(clone), "config", "user.email", "test@example.com"])
+    subprocess.check_call(["git", "-C", str(clone), "config", "user.name", "Test"])
+    (clone / "src").mkdir()
+    (clone / "src" / "queue.rs").write_text(_sample_gpu_rust("victory"), encoding="utf-8")
+    subprocess.check_call(["git", "-C", str(clone), "add", "."])
+    subprocess.check_call(["git", "-C", str(clone), "commit", "-q", "-m", "init"])
+
+    snap_dir = tmp_path / "snaps_v2"
+    snap_path = build_snapshot_v2_from_clone(
+        clone,
+        repo_id="github.com/demo/snapv2",
+        slug="demo/snapv2",
+        host="github.com",
+        output_dir=snap_dir,
+    )
+    assert snap_path.is_file()
+
+    store = ProvenanceStore(str(tmp_path / "mem.db"), str(tmp_path / "prov.db"))
+    try:
+        occ = ingest_snapshot_v2_file(store, snap_path)
+        assert occ >= 1
+        # Verify ai_results durability across provenance epochs
+        store.save_ai_result(
+            kind="novel_features",
+            model_id="deepseek/deepseek-v4.1-flash",
+            prompt_schema_version="v1",
+            parent_content_digest="abc",
+            diff_digest="def",
+            result={"features": ["Wave32"]},
+        )
+        loaded_ai = store.load_ai_result(
+            kind="novel_features",
+            model_id="deepseek/deepseek-v4.1-flash",
+            prompt_schema_version="v1",
+            parent_content_digest="abc",
+            diff_digest="def",
+        )
+        assert loaded_ai == {"features": ["Wave32"]}
+        if SEED_REPORTS_DIR.is_dir():
+            imported = store.backfill_from_legacy_ledger(SEED_REPORTS_DIR)
+            assert imported >= 9
+    finally:
+        store.close()
+
+
+def test_review_regressions_cfg_not_test_escaped_quote_vendor_first_min_obs_and_mirror_slice(tmp_path: Path) -> None:
+    # 1. #[cfg(not(test))] production code MUST survive + escaped char literal '\'' must lex cleanly!
+    src = """
+#[cfg(not(test))]
+pub fn production_guarded(ch: char) -> bool {
+    let q = '\\'';
+    ch == q
+}
+"""
+    _, toks = lex_source(src, "src/lib.rs")
+    texts = [t.text for t in toks]
+    assert "production_guarded" in texts
+    assert "'" not in texts  # no stray single-quote op token
+
+    # 2. Vendor-first blob still gets fingerprinted when another repo puts it in src/;
+    #    re-ingest preserves MIN(observed_at); identical-head mirrors get a `co_origin` slice (not 100% Novel);
+    #    shared ancestor commits in `repo_commits` cluster forks even with different HEADs!
+    store = ProvenanceStore(str(tmp_path / "mem.db"), str(tmp_path / "prov.db"))
+    try:
+        code = _sample_gpu_rust("victory")
+        # Repo A puts `code` under `vendor/x.rs` first
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/a/vendor-first",
+            display_repo="a/vendor-first",
+            host="github.com",
+            url="https://github.com/a/vendor-first",
+            branch="main",
+            head_sha="a" * 40,
+            files={"vendor/x.rs": code},
+            commits=[CommitNode("0" * 40, ()), CommitNode("a" * 40, ("0" * 40,))],
+            observed_at=1000,
+        )
+        # Re-ingest with a LATER observed_at -> must preserve MIN(1000, 999999) == 1000!
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/a/vendor-first",
+            display_repo="a/vendor-first",
+            host="github.com",
+            url="https://github.com/a/vendor-first",
+            branch="main",
+            head_sha="a" * 40,
+            files={"vendor/x.rs": code},
+            commits=[CommitNode("0" * 40, ()), CommitNode("a" * 40, ("0" * 40,))],
+            observed_at=999999,
+        )
+        obs = store.run_read_provenance(
+            lambda p: p.execute(
+                "SELECT observed_at FROM blob_occurrences WHERE repo_id = 'github.com/a/vendor-first'"
+            ).fetchone()[0]
+        )
+        assert obs == 1000
+
+        # Repo B puts the SAME blob under `src/x.rs` and shares ancestor commit `0*40` (different HEAD `b*40`)
+        res_b = ingest_repository_snapshot(
+            store,
+            repo_id="github.com/b/uses-in-src",
+            display_repo="b/uses-in-src",
+            host="github.com",
+            url="https://github.com/b/uses-in-src",
+            branch="main",
+            head_sha="b" * 40,
+            files={"src/x.rs": code},
+            commits=[CommitNode("0" * 40, ()), CommitNode("b" * 40, ("0" * 40,))],
+            observed_at=2000,
+        )
+        assert res_b.denom_tokens > 0
+
+        # Phase A MUST cluster Repo A and Repo B together via shared ancestor commit `0*40`!
+        clusters, _, _ = freeze_phase_a_idf_clusters(store)
+        assert clusters["github.com/a/vendor-first"] == clusters["github.com/b/uses-in-src"]
+
+        # Repo C is an identical-HEAD mirror of Repo B -> must get `mirror_co_origin` + `co_origin` slice (0% Novel!)
+        ingest_repository_snapshot(
+            store,
+            repo_id="codeberg.org/c/mirror-of-b",
+            display_repo="c/mirror-of-b",
+            host="codeberg.org",
+            url="https://codeberg.org/c/mirror-of-b",
+            branch="main",
+            head_sha="b" * 40,
+            files={"src/x.rs": code},
+            observed_at=2100,
+        )
+        rep_c = compute_provenance_for_repo(store, "codeberg.org/c/mirror-of-b")
+        assert rep_c.lineage_state == "mirror_co_origin"
+        assert rep_c.novel_pct == 0.0
+        assert any(s["role"] == "co_origin" for s in rep_c.slices)
+        assert abs(sum(s["pct"] for s in rep_c.slices) - 100.0) < 1e-6
+    finally:
+        store.close()
