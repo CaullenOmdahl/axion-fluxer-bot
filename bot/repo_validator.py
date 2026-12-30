@@ -533,6 +533,7 @@ def build_replacement_asset_finding(replacement_assets: list[tuple[str, str]]) -
 def _facts_recompute_digest() -> str:
     """Digest of all offline-recomputable rules (weights, tree rules, lineage, anchor snapshots)."""
     parts = [
+        _RULES,
         _PRICE_RULES,
         Path(__file__).with_name("repo_facts.py").read_text("utf-8"),
         Path(__file__).with_name("lineage.py").read_text("utf-8"),
@@ -3261,8 +3262,12 @@ class PublicRepoValidator:
         )
         overlap_facts = facts
         if overlap_facts is None:
+            from . import lineage as _lineage
+
             snap = self._snapshot(report.repo or repo)
-            if snap is not None and (not head_sha or not snap.commit or head_sha.lower() == snap.commit.lower()):
+            if snap is not None and _lineage.own_backbone_node(
+                report.repo or repo, host=host or report.host, repo_key=rk
+            ) is not None:
                 sf = {p: [s, max(1, len(j) * 3), j] for p, (s, j) in snap._files.items()}
                 overlap_facts = repo_facts.RepoFacts(
                     repo_key=rk,
