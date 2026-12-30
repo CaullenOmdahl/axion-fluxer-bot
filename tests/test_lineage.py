@@ -8,12 +8,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from bot.lineage import (
+    NODE_BY_ID,
+    _allowed_same_family_ancestors,
     analyze_repo_lineage,
     anchor_to_node,
     build_exclusive_family_breakdown,
     build_lineage_payload,
     compute_closest_relatives,
     node_path,
+    should_skip_anchor_for_target,
 )
 from bot.memory import MemoryStore
 from bot.repo_validator import ValidationReport, _validation_report_to_dict
@@ -462,6 +465,110 @@ class TestLineageAndComposition(unittest.TestCase):
         })
         self.assertEqual(lin["parent_node"], "revictory")
         self.assertEqual([n["label"] for n in lin["path"]], ["VIctory", "hyphenn", "ReVIctory"])
+
+    def test_chronological_dag_acyclicity_and_pengvin_under_victory(self) -> None:
+        """Backbone ancestor graph (parent + merged_ancestors) is a strict DAG and PengVIn sits under VIctory."""
+        for u in NODE_BY_ID:
+            u_ancs = _allowed_same_family_ancestors(u)
+            self.assertNotIn(u, u_ancs)
+            for v in u_ancs:
+                self.assertNotIn(u, _allowed_same_family_ancestors(v), f"Cycle between {u} and {v}")
+
+        # PengVIn forked from Marvisak/VIctory (Dec 10), so VIctory/hyphenn/ReVIctory/Larp never inherit from PengVIn.
+        self.assertEqual([n["id"] for n in node_path("pengvin")], ["victory", "pengvin"])
+        for earlier in ("victory", "hyphenn", "revictory", "larp", "vodka"):
+            self.assertTrue(should_skip_anchor_for_target(earlier, "pengvin"))
+        self.assertFalse(should_skip_anchor_for_target("pengvin", "victory"))
+
+        # Darner forked from Larp (Dec 9 #866) and merged Vodka + CoinTosser; Vodka Continued forked from Vodka + merged CoinTosser.
+        self.assertEqual([n["id"] for n in node_path("darner")], ["victory", "larp", "darner"])
+        self.assertEqual([n["id"] for n in node_path("vodka_continued")], ["victory", "larp", "vodka", "vodka_continued"])
+        self.assertFalse(should_skip_anchor_for_target("darner", "cointosser"))
+        self.assertTrue(should_skip_anchor_for_target("cointosser", "darner"))
+        self.assertFalse(should_skip_anchor_for_target("vodka_continued", "cointosser"))
+        self.assertTrue(should_skip_anchor_for_target("cointosser", "vodka_continued"))
+
+        # Marvisak/VIctory stays 100.0% Original code even if a stale PengVIn match is present.
+        vic_lin = analyze_repo_lineage({
+            "repo_key": "github.com/marvisak/victory",
+            "display_repo": "Marvisak/VIctory",
+            "novel_pct": 83.4,
+            "overlap_matches": [
+                {"anchor": "PengVIn", "repo": "rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b", "shared_files": 57, "total_files": 136, "shared_pct": 16.6},
+            ],
+        })
+        self.assertEqual(vic_lin["composition"], [
+            {"id": "original", "label": "Original code", "pct": 100.0, "role": "original", "color": "#22c55e"},
+        ])
+
+        # WingVIn attaches under VIctory -> PengVIn.
+        wing_lin = analyze_repo_lineage({
+            "repo_key": "oak.radicle.garden/wingvin (rad:z3lpr11ddta6xyyrpfbaxgt4dgcho)",
+            "display_repo": "WingVIn",
+            "novel_pct": 15.6,
+            "overlap_matches": [
+                {"anchor": "PengVIn", "repo": "rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b", "shared_files": 410, "total_files": 480, "shared_pct": 84.4},
+            ],
+        })
+        self.assertEqual(wing_lin["primary_family"], "victory")
+        self.assertEqual(wing_lin["parent_node"], "pengvin")
+        self.assertEqual([n["id"] for n in wing_lin["path"]], ["victory", "pengvin"])
+
+    def test_monotonic_ancestor_gain_prevents_downstream_echo_hijack(self) -> None:
+        """Deeper nodes cannot hijack parent_node unless they beat matched ancestors by >= 2.5 percentage points."""
+        # 1. Self-hosted LarpCity continuation (`Darner 40.5%` vs `Larp 40.3%`, +0.2% cherry-pick) stays parented to Larp.
+        larpxyz = analyze_repo_lineage({
+            "repo_key": "git.larpcity.xyz/larpcity/larp",
+            "display_repo": "larpcity/larp",
+            "host": "git.larpcity.xyz",
+            "novel_pct": 55.6,
+            "overlap_matches": [
+                {"anchor": "Darner", "repo": "TrustNo1/Darner", "shared_files": 320, "total_files": 790, "shared_pct": 40.5},
+                {"anchor": "Larp", "repo": "larpcity/larp", "shared_files": 318, "total_files": 790, "shared_pct": 40.3},
+                {"anchor": "Larp-More-Better", "repo": "larp-more-better/larp-more-better", "shared_files": 310, "total_files": 790, "shared_pct": 39.6},
+            ],
+        })
+        self.assertEqual(larpxyz["parent_node"], "larp")
+        self.assertEqual(larpxyz["parent_label"], "Larp")
+
+        # 2. CoinTosser fork (`CoinTosser 87.1%` > `Vodka Continued 82.8%`) stays parented to CoinTosser.
+        anachronic = analyze_repo_lineage({
+            "repo_key": "git.gtahub.st/lith/anachronic",
+            "display_repo": "lith/anachronic",
+            "novel_pct": 9.7,
+            "overlap_matches": [
+                {"anchor": "Hustler (CoinTosser)", "repo": "skodar/CoinTosser", "shared_files": 510, "total_files": 590, "shared_pct": 87.1},
+                {"anchor": "Vodka Continued", "repo": "clemesbot1/vodka-continued", "shared_files": 485, "total_files": 590, "shared_pct": 82.8},
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 370, "total_files": 590, "shared_pct": 63.0},
+            ],
+        })
+        self.assertEqual(anachronic["parent_node"], "cointosser")
+
+        # 3. Genuine deeper forks (+2.5% shadder -> LarpSandwich Native, +9.0% tequila -> Vodka Continued) advance cleanly.
+        shadder = analyze_repo_lineage({
+            "repo_key": "github.com/shadder6/shadder",
+            "display_repo": "shadder6/shadder",
+            "novel_pct": 5.0,
+            "overlap_matches": [
+                {"anchor": "LarpSandwich Native", "repo": "LarpSandwich/LarpSandwich_Native", "shared_files": 935, "total_files": 1000, "shared_pct": 93.5},
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 910, "total_files": 1000, "shared_pct": 91.0},
+                {"anchor": "Hustler (CoinTosser)", "repo": "skodar/CoinTosser", "shared_files": 819, "total_files": 1000, "shared_pct": 81.9},
+            ],
+        })
+        self.assertEqual(shadder["parent_node"], "larpsandwich")
+
+        tequila = analyze_repo_lineage({
+            "repo_key": "github.com/recompdev/tequila",
+            "display_repo": "recompdev/tequila",
+            "novel_pct": 33.2,
+            "overlap_matches": [
+                {"anchor": "Vodka Continued", "repo": "clemesbot1/vodka-continued", "shared_files": 450, "total_files": 900, "shared_pct": 51.5},
+                {"anchor": "Vodka", "repo": "skuza-oss/vodka", "shared_files": 380, "total_files": 900, "shared_pct": 42.5},
+                {"anchor": "Larp", "repo": "larpcity/larp", "shared_files": 360, "total_files": 900, "shared_pct": 40.6},
+            ],
+        })
+        self.assertEqual(tequila["parent_node"], "vodka_continued")
+        self.assertEqual([n["id"] for n in tequila["path"]], ["victory", "larp", "vodka", "vodka_continued"])
 
 
 if __name__ == "__main__":

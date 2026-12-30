@@ -798,7 +798,18 @@ def compute_overlap_from_facts(
 
         total_shared_weight = exact_weight + shared_mod_weight
         pct = (100.0 * total_shared_weight) / total_weight
-        if pct >= min_pct:
+        anc_min_pct = (
+            0.5
+            if (
+                anc_nid
+                and anc_nid in _lineage.NODE_BY_ID
+                and _lineage.is_verified_ancestor_family(
+                    target_nid, _lineage.NODE_BY_ID[anc_nid]["family"]
+                )
+            )
+            else min_pct
+        )
+        if pct >= anc_min_pct:
             matches.append((label, ref_slug, exact_files + shared_mod_files, total_files, pct))
         if anchor_file_ratios:
             anchor_contributions.append((fam_id, anchor_file_ratios))
@@ -815,7 +826,8 @@ def compute_overlap_from_facts(
     active_fams = {
         core_fid
         for core_fid, fmap in fam_per_file.items()
-        if (100.0 * sum(w * fmap.get(p, 0.0) for p, _, w in src_blobs) / total_weight) >= min_pct
+        if (100.0 * sum(w * fmap.get(p, 0.0) for p, _, w in src_blobs) / total_weight)
+        >= (0.5 if _lineage.is_verified_ancestor_family(target_nid, core_fid) else min_pct)
     }
 
     best_file_shared: dict[str, float] = {}

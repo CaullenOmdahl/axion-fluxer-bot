@@ -61,13 +61,6 @@ CORE_FAMILIES: tuple[dict[str, Any], ...] = (
         "description": "Independent Rust runtime lineage (stellarr-studio/kelvaroq)",
     },
     {
-        "id": "pengvin",
-        "label": "PengVIn",
-        "root_slug": "rad:z2k8fticzsezb5pf9ydfk2ghy3v3b",
-        "color": "#14b8a6",
-        "description": "Independent PengVIn Rust runtime lineage (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b)",
-    },
-    {
         "id": "independent",
         "label": "Independent / Clean-Room",
         "root_slug": "",
@@ -156,8 +149,9 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "label": "Vodka Continued",
         "slug": "clemesbot1/vodka-continued",
         "host": "git.gtahub.st",
-        "parent": "cointosser",
-        "depth": 4,
+        "parent": "vodka",
+        "depth": 3,
+        "merged_ancestors": ("cointosser",),
         "color": "#38bdf8",
         "aliases": ("vodka continued", "vodka-continued", "clemesbot1/vodka-continued"),
     },
@@ -167,8 +161,9 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
         "label": "Darner",
         "slug": "TrustNo1/Darner",
         "host": "git.gtahub.st",
-        "parent": "cointosser",
-        "depth": 4,
+        "parent": "larp",
+        "depth": 2,
+        "merged_ancestors": ("vodka", "cointosser"),
         "color": "#10b981",
         "aliases": ("darner", "trustno1/darner", "isitrunningonounce/darner", "tyr0nsur/darner"),
     },
@@ -267,12 +262,12 @@ BACKBONE_NODES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "pengvin",
-        "family": "pengvin",
+        "family": "victory",
         "label": "PengVIn",
         "slug": "rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
         "host": "oak.radicle.garden",
-        "parent": None,
-        "depth": 0,
+        "parent": "victory",
+        "depth": 1,
         "color": "#14b8a6",
         "aliases": (
             "pengvin",
@@ -347,19 +342,91 @@ def own_backbone_node(repo_slug: str, *, host: str = "", repo_key: str = "") -> 
     return nid
 
 
+def _allowed_same_family_ancestors(target_nid: str) -> set[str]:
+    """Return all chronologically earlier same-family ancestors (`parent` + `merged_ancestors`).
+
+    INVARIANT (chronological-dag): `BACKBONE_NODES` `parent` and `merged_ancestors` edges form a
+    strict DAG ordered by verified git-commit fork/merge dates so no upstream node can ever inherit
+    backwards in time from a later fork (e.g. `VIctory` from Dec-10 `PengVIn`, or `Larp` from `Darner`).
+    """
+    allowed: set[str] = set()
+    stack: list[str] = []
+    start = NODE_BY_ID.get(target_nid)
+    if not start:
+        return allowed
+    if start.get("parent"):
+        stack.append(str(start["parent"]))
+    for m in start.get("merged_ancestors") or ():
+        stack.append(str(m))
+    while stack:
+        cur = stack.pop()
+        if cur == target_nid or cur in allowed or cur not in NODE_BY_ID:
+            continue
+        allowed.add(cur)
+        node = NODE_BY_ID[cur]
+        if node.get("parent"):
+            stack.append(str(node["parent"]))
+        for m in node.get("merged_ancestors") or ():
+            stack.append(str(m))
+    return allowed
+
+
+def is_verified_ancestor_family(target_nid: str | None, core_fid: str) -> bool:
+    """True when `target_nid` is a non-root backbone child whose verified parent belongs to `core_fid`."""
+    if not target_nid or target_nid not in NODE_BY_ID:
+        return False
+    node = NODE_BY_ID[target_nid]
+    return node.get("parent") is not None and node.get("family") == core_fid
+
+
 def should_skip_anchor_for_target(target_nid: str | None, anc_nid: str | None) -> bool:
-    """True when `target_nid` is a canonical backbone node and `anc_nid` is NOT a strict ancestor
-    within the same Core family (prevents self, descendant, and sibling/later branch loops).
+    """True when `target_nid` is a canonical backbone node and `anc_nid` is NOT an allowed
+    chronological ancestor within the same Core family (prevents self, descendant, and later-branch loops).
     """
     if not target_nid or not anc_nid:
         return False
-    if target_nid == anc_nid or is_descendant_of(anc_nid, target_nid):
+    if target_nid == anc_nid:
         return True
     t_node = NODE_BY_ID.get(target_nid)
     a_node = NODE_BY_ID.get(anc_nid)
     if t_node and a_node and t_node["family"] == a_node["family"]:
-        return not is_descendant_of(target_nid, anc_nid)
-    return False
+        return anc_nid not in _allowed_same_family_ancestors(target_nid)
+    return is_descendant_of(anc_nid, target_nid)
+
+
+# Minimum raw-overlap gain (in percentage points) a deeper descendant node must achieve over EVERY
+# matched vertical ancestor to claim `parent_node` / pedigree head. Prevents a downstream fork that
+# merely inherits an ancestor's code (or 1-2 cherry-picked files, e.g. `Darner 40.5%` vs `Larp 40.3%`
+# on `git.larpcity.xyz/larpcity/larp`, or `Vodka Continued 82.8%` vs `CoinTosser 87.1%` on `anachronic`)
+# from hijacking lineage placement.
+MIN_DESCENDANT_GAIN_PCT = 2.5
+
+
+def _select_pedigree_head(
+    node_pcts: dict[str, float],
+    primary_family: str,
+    *,
+    threshold_pct: float = 15.0,
+    min_gain_pct: float = MIN_DESCENDANT_GAIN_PCT,
+) -> tuple[str, float] | None:
+    """Select `(chosen_node_id, raw_pct)` within `primary_family` enforcing monotonic ancestor gain."""
+    cands = {
+        nid: pct
+        for nid, pct in node_pcts.items()
+        if nid in NODE_BY_ID and NODE_BY_ID[nid]["family"] == primary_family and pct >= threshold_pct
+    }
+    if not cands:
+        return None
+    valid: list[tuple[str, float, int]] = []
+    for nid, pct in cands.items():
+        anc_pcts = [ap for a, ap in cands.items() if a != nid and is_descendant_of(nid, a)]
+        if any((pct + 1e-6) < (ap + min_gain_pct) for ap in anc_pcts):
+            continue
+        valid.append((nid, pct, int(NODE_BY_ID[nid]["depth"])))
+    if not valid:
+        valid = [(nid, pct, int(NODE_BY_ID[nid]["depth"])) for nid, pct in cands.items()]
+    chosen = max(valid, key=lambda c: (round(c[1], 2), c[2], c[0]))
+    return chosen[0], chosen[1]
 
 
 def anchor_to_family(label: str, repo_slug: str = "") -> str:
@@ -449,16 +516,22 @@ def build_exclusive_family_breakdown(
             family_raw_bytes[fid] = family_raw_bytes.get(fid, 0.0) + (sz * r)
 
     active_fams = {
-        fid for fid, b in family_raw_bytes.items() if (100.0 * b / total_bytes) >= 5.0
+        fid
+        for fid, b in family_raw_bytes.items()
+        if (100.0 * b / total_bytes)
+        >= (0.5 if is_verified_ancestor_family(target_node_id, fid) else 5.0)
     }
 
     primary_family: str | None = None
     if active_fams:
         best_fam = max(active_fams, key=lambda fid: (family_raw_bytes[fid], fid))
-        if (100.0 * family_raw_bytes[best_fam] / total_bytes) >= primary_threshold_pct:
+        eff_primary_thr = (
+            0.5 if is_verified_ancestor_family(target_node_id, best_fam) else primary_threshold_pct
+        )
+        if (100.0 * family_raw_bytes[best_fam] / total_bytes) >= eff_primary_thr:
             primary_family = best_fam
 
-    # 2. Compute primary pedigree `path_ids` first (>= primary_threshold_pct, deepest within 8%).
+    # 2. Compute primary pedigree `path_ids` first (>= primary_threshold_pct, monotonic ancestor gain).
     # If the target is itself a known backbone node in `primary_family`, honor its own pedigree
     # rather than letting a sibling node claim its ancestor-shared bytes.
     path_ids: set[str] = set()
@@ -470,21 +543,18 @@ def build_exclusive_family_breakdown(
         ):
             path_ids = {n["id"] for n in node_path(target_node_id)}
         else:
-            node_raw_bytes: dict[str, float] = {}
+            node_raw_pcts: dict[str, float] = {}
             for path, _, sz in src_blobs:
                 for nid, ratio in per_file_node.get(path, {}).items():
                     if ratio > 0.0 and nid in NODE_BY_ID and NODE_BY_ID[nid]["family"] == primary_family:
-                        node_raw_bytes[nid] = node_raw_bytes.get(nid, 0.0) + (sz * ratio)
-            candidates = [
-                (nid, 100.0 * b / total_bytes, int(NODE_BY_ID[nid]["depth"]))
-                for nid, b in node_raw_bytes.items()
-                if (100.0 * b / total_bytes) >= primary_threshold_pct
-            ]
-            if candidates:
-                max_pct = max(c[1] for c in candidates)
-                near_best = [c for c in candidates if c[1] >= max_pct - 8.0]
-                chosen = max(near_best, key=lambda c: (c[2], c[1]))
-                path_ids = {n["id"] for n in node_path(chosen[0])}
+                        node_raw_pcts[nid] = node_raw_pcts.get(nid, 0.0) + (100.0 * sz * ratio / total_bytes)
+            chosen_head = _select_pedigree_head(
+                node_raw_pcts,
+                primary_family,
+                threshold_pct=primary_threshold_pct,
+            )
+            if chosen_head is not None:
+                path_ids = {n["id"] for n in node_path(chosen_head[0])}
 
     # 3. Attribute each file's shared bytes to the earliest matching ancestor on the pedigree.
     buckets: dict[str, float] = {}
@@ -904,22 +974,13 @@ def analyze_repo_lineage(item: dict[str, Any]) -> dict[str, Any]:
         fam_label = "Partial overlap"
         fam_color = OTHER_COLOR
 
-    # Pick the deepest matching backbone node within the primary Core family.
+    # Pick the matching backbone node within the primary Core family enforcing monotonic ancestor gain.
     parent_node: str | None = None
     parent_pct: float | None = None
     if primary_family in FAMILY_BY_ID and primary_family != "independent":
-        candidates = [
-            (nid, pct, NODE_BY_ID[nid]["depth"])
-            for nid, pct in node_best.items()
-            if NODE_BY_ID[nid]["family"] == primary_family and pct >= 15.0
-        ]
-        if candidates:
-            max_pct = max(c[1] for c in candidates)
-            # Prefer a deeper branch when it is within 8 percentage points of the family max
-            # (e.g., Vodka at 88% vs Larp at 90% -> attach under Vodka).
-            near_best = [c for c in candidates if c[1] >= max_pct - 8.0]
-            chosen = max(near_best, key=lambda c: (c[2], c[1]))
-            parent_node, parent_pct = chosen[0], round(chosen[1], 1)
+        chosen_head = _select_pedigree_head(node_best, primary_family, threshold_pct=15.0)
+        if chosen_head is not None:
+            parent_node, parent_pct = chosen_head[0], round(chosen_head[1], 1)
         else:
             # Attach to the family's root node if matched via family_breakdown only.
             root_nodes = [n["id"] for n in BACKBONE_NODES if n["family"] == primary_family and n["parent"] is None]

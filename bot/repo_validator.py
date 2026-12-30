@@ -4518,7 +4518,18 @@ class PublicRepoValidator:
             total_shared_bytes = exact_bytes + sampled_shared_bytes + rest_shared_bytes + corpus_shared_bytes
             pct = (100.0 * total_shared_bytes) / total_bytes if total_bytes else 0.0
             shared_files = exact_files + shared_mod_files
-            if pct >= min_pct:
+            anc_min_pct = (
+                0.5
+                if (
+                    anc_nid
+                    and anc_nid in _lineage.NODE_BY_ID
+                    and _lineage.is_verified_ancestor_family(
+                        target_nid, _lineage.NODE_BY_ID[anc_nid]["family"]
+                    )
+                )
+                else min_pct
+            )
+            if pct >= anc_min_pct:
                 matches.append((label, ref_slug, shared_files, total_files, pct))
             if anchor_file_ratios:
                 anchor_contributions.append((fam_id, anchor_file_ratios))
@@ -4537,7 +4548,8 @@ class PublicRepoValidator:
         if total_bytes > 0:
             for core_fid, fmap in fam_per_file.items():
                 fam_bytes = sum(sz * fmap.get(p, 0.0) for p, _, sz in src_blobs)
-                if (100.0 * fam_bytes / total_bytes) >= min_pct:
+                fam_thr = 0.5 if _lineage.is_verified_ancestor_family(target_nid, core_fid) else min_pct
+                if (100.0 * fam_bytes / total_bytes) >= fam_thr:
                     active_fams.add(core_fid)
 
         for fam_id, file_ratios in anchor_contributions:

@@ -70,13 +70,13 @@ Calibrated to public Nov–Dec 2026 `github/dmca` notices. Starts at `0/100` (cl
 
 - Compares **strictly runnable production engine source lines** (`8 MiB` per-file ceiling, meaningful-LOC weighted, intra-repo duplicate SHAs collapsed) against the **Core Family & Branch Backbone**:
   - **VIctory** (`Marvisak/VIctory`) → **hyphenn** (`fxceless/victory-fork`) → **ReVIctory** (`ReTerryDavis/ReVIctory`)
-  - **VIctory** → **Larp** (`larpcity/larp`) → **Larp-More-Better** (`larp-more-better/larp-more-better`), **Vodka** (`skuza-oss/vodka` → **Hustler (CoinTosser)** → **Vodka Continued**, **Darner** & **LarpSandwich Native**), & **Kelvaroq** (`fablinoo/kelvaroq`)
+  - **VIctory** → **PengVIn** (`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`)
+  - **VIctory** → **Larp** (`larpcity/larp`) → **Larp-More-Better** (`larp-more-better/larp-more-better`), **Darner** (`TrustNo1/Darner`), **Vodka** (`skuza-oss/vodka` → **Vodka Continued** & **Hustler (CoinTosser)** → **LarpSandwich Native**), & **Kelvaroq** (`fablinoo/kelvaroq`)
   - **Leonida** (`ItsNotRexed/Leonida`)
   - **xcl** (`ivall/xcl` / `xcl-dev/xcl`)
   - **Xbox2Windows** (`R0Y00/Xbox2Windows`)
   - **TuxBox** (`brcly/TuxBox`)
   - **Kelvaroq (Archive Rust)** (`stellarr-studio/kelvaroq`)
-  - **PengVIn** (`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`)
   - Plus any **advertised upstream fork parent** and persistent custom `!anchor` repositories.
 - **Runnable-code-only exclusions:** Excludes non-code/docs (`README.md`, manifests, assets), all line and multiline `/* ... */` comments, shader files (`.hlsl`, `.glsl`, `.wgsl`, `.metal`, `.comp`, `.vert`, `.frag`, `.slang`), vendored third-party directories (`third_party/`, `vendor/`, `external/`, `deps/`, `node_modules/`), replacement-asset directories, test/benchmark/example suites (`tests/`, `benches/`, `*_tests.rs`, `*.test.ts`, plus brace-balanced inline Rust `#[cfg(test)] mod ... { ... }` blocks), and UI translation tables (`locales/`, `i18n/`).
 - **Matching & `v3` 100% composition:**
