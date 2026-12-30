@@ -2712,6 +2712,7 @@ class PublicRepoValidator:
         allow_mod_scans: bool,
         dev_mode: bool,
         parent: str = "",
+        force_refresh: bool = False,
     ) -> tuple[_Run, ValidationReport | None]:
         """Start a run, with the stored report when it is still right in every respect."""
         run = _Run(head_sha=head_sha, meta=meta)
@@ -2720,7 +2721,7 @@ class PublicRepoValidator:
         scope = [host.lower(), repo.lower(), branch, bool(deep), mode, model]
         run.scope_key = json.dumps(scope, separators=(",", ":"), ensure_ascii=False)
         run.cache_key = json.dumps([*scope, run.head_sha], separators=(",", ":"), ensure_ascii=False)
-        run.saved = self._load_saved(run.cache_key)
+        run.saved = None if force_refresh else self._load_saved(run.cache_key)
         run.anchors = await self._anchor_heads(extra_anchors, parent)
         saved = run.saved
         if saved is None:
@@ -3961,14 +3962,17 @@ class PublicRepoValidator:
                     cpu_lock=cpu_lock,
                 )
                 if hasattr(self._cache_store, "claim_resumed_once"):
-                    self._cache_store.claim_resumed_once(
-                        f"compat-meta-v{platform_compat.COMPAT_SCHEMA_VERSION}:{entry.repo_key}"
-                    )
                     still_active = True
                     if hasattr(self._cache_store, "get_ledger_entry"):
                         cur = self._cache_store.get_ledger_entry(entry.repo_key)
                         still_active = cur is not None and str(getattr(cur, "status", "")).lower() == "active"
+                    # INVARIANT: only claim `compat-meta-vN` after a successful live git read (or
+                    # once the repo is no longer active) so transient fetch failures retry instead
+                    # of stranding active repos on `offline_inferred=True` forever.
                     if ok or not still_active:
+                        self._cache_store.claim_resumed_once(
+                            f"compat-meta-v{platform_compat.COMPAT_SCHEMA_VERSION}:{entry.repo_key}"
+                        )
                         self._cache_store.claim_resumed_once(f_claim)
                 await asyncio.sleep(0.15)
                 return ok
@@ -4591,6 +4595,7 @@ class PublicRepoValidator:
         mode: str = "auto",
         allow_mod_scans: bool = True,
         dev_mode: bool = False,
+        force_refresh: bool = False,
     ) -> ValidationReport:
         """Fetch metadata/tree/key files and run Axion's validation rules."""
         if channel_id:
@@ -4631,6 +4636,7 @@ class PublicRepoValidator:
                 allow_mod_scans=allow_mod_scans,
                 dev_mode=dev_mode,
                 allow_seed_fallback=bool(rad_spec_m and seed_l == _DEFAULT_RADICLE_SEED),
+                force_refresh=force_refresh,
             )
         rad_uri_m = _RADICLE_URI_RE.match(repo_slug)
         if rad_uri_m:
@@ -4645,6 +4651,7 @@ class PublicRepoValidator:
                 allow_mod_scans=allow_mod_scans,
                 dev_mode=dev_mode,
                 allow_seed_fallback=True,
+                force_refresh=force_refresh,
             )
 
         # Parse host, owner/repo (or GitLab group/sub/repo), and optional `@branch`
@@ -4668,6 +4675,7 @@ class PublicRepoValidator:
                 mode=mode,
                 allow_mod_scans=allow_mod_scans,
                 dev_mode=dev_mode,
+                force_refresh=force_refresh,
             )
 
         custom_m = _CUSTOM_HOST_RE.match(repo_slug)
@@ -4688,6 +4696,7 @@ class PublicRepoValidator:
                     mode=mode,
                     allow_mod_scans=allow_mod_scans,
                     dev_mode=dev_mode,
+                    force_refresh=force_refresh,
                 )
         else:
             gh_m = _GH_SLUG_RE.match(repo_slug)
@@ -4729,6 +4738,7 @@ class PublicRepoValidator:
                     mode=mode,
                     allow_mod_scans=allow_mod_scans,
                     dev_mode=dev_mode,
+                    force_refresh=force_refresh,
                 )
                 if not gl_probe.error or "not found" not in gl_probe.error.lower():
                     return gl_probe
@@ -4744,7 +4754,7 @@ class PublicRepoValidator:
                     host=host, repo=slug, git_url=f"https://{host}/{slug}.git", branch=requested_branch,
                     branch_requested=bool(requested_branch), license_spdx="NONE", description="", parent_spec="",
                     details_known=False, deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
-                    allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
+                    allow_mod_scans=allow_mod_scans, dev_mode=dev_mode, force_refresh=force_refresh,
                 )
             if meta_resp.status_code == 451:
                 return ValidationReport(
@@ -4800,7 +4810,7 @@ class PublicRepoValidator:
                 license_spdx=license_spdx, description=str(meta.get("description") or ""),
                 parent_spec=(parent_slug if is_github else f"https://{host}/{parent_slug}") if parent_slug else "",
                 deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
-                allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
+                allow_mod_scans=allow_mod_scans, dev_mode=dev_mode, force_refresh=force_refresh,
             )
 
     async def _resolve_fallback_source(
@@ -4917,6 +4927,7 @@ class PublicRepoValidator:
         display: str = "",
         url: str = "",
         details_known: bool = True,
+        force_refresh: bool = False,
     ) -> ValidationReport:
         """Download one repository and check it. The same for every host.
 
@@ -4938,7 +4949,7 @@ class PublicRepoValidator:
                 host=host, repo=repo, branch=branch_name, head_sha=commit,
                 meta=details, parent=parent_spec,
                 deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
-                allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
+                allow_mod_scans=allow_mod_scans, dev_mode=dev_mode, force_refresh=force_refresh,
             )
 
         def _sources(files: list[RepoFile]) -> list[tuple[str, str, int]]:
@@ -5068,6 +5079,7 @@ class PublicRepoValidator:
         mode: str = "auto",
         allow_mod_scans: bool = True,
         dev_mode: bool = False,
+        force_refresh: bool = False,
     ) -> ValidationReport:
         """Validate a public GitLab repository via GitLab REST API v4.
 
@@ -5097,7 +5109,7 @@ class PublicRepoValidator:
                     host=host, repo=slug, git_url=f"https://{host}/{slug}.git", url=repo_url, branch=requested_branch,
                     branch_requested=bool(requested_branch), license_spdx="NONE", description="", parent_spec="",
                     details_known=False, deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
-                    allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
+                    allow_mod_scans=allow_mod_scans, dev_mode=dev_mode, force_refresh=force_refresh,
                 )
             if meta_resp.status_code == 451:
                 return ValidationReport(
@@ -5142,7 +5154,7 @@ class PublicRepoValidator:
             license_spdx=_normalize_gitlab_license(meta.get("license")), description=str(meta.get("description") or ""),
             parent_spec=f"https://{host}/{parent_slug}" if parent_slug else "",
             deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
-            allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
+            allow_mod_scans=allow_mod_scans, dev_mode=dev_mode, force_refresh=force_refresh,
         )
 
     def _radicle_seed_candidates(self, primary_seed: str) -> list[str]:
@@ -5178,6 +5190,7 @@ class PublicRepoValidator:
         allow_mod_scans: bool = True,
         dev_mode: bool = False,
         allow_seed_fallback: bool = False,
+        force_refresh: bool = False,
     ) -> ValidationReport:
         """Validate a public Radicle repository: details from the seed's JSON API, files through git.
 
@@ -5263,7 +5276,7 @@ class PublicRepoValidator:
             branch=requested_ref or str(proj_data.get("defaultBranch") or "main"), branch_requested=bool(requested_ref),
             license_spdx="NONE", description=str(proj_data.get("description") or ""), parent_spec="",
             deep=deep, deepseek=deepseek, extra_anchors=extra_anchors, mode=mode,
-            allow_mod_scans=allow_mod_scans, dev_mode=dev_mode,
+            allow_mod_scans=allow_mod_scans, dev_mode=dev_mode, force_refresh=force_refresh,
         )
 
 

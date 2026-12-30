@@ -20,7 +20,7 @@ from typing import Any, Iterator
 
 # Bump whenever `detect_platform_compatibility` output schema or core heuristics change so
 # deterministic cache backfills upgrade older cached rows idempotently.
-COMPAT_SCHEMA_VERSION = 5
+COMPAT_SCHEMA_VERSION = 6
 
 # Paths excluded from runtime capability/malware heuristics so unit-test fixtures, documentation,
 # build-only xtask helpers, static websites, and vendored third-party trees do not produce false flags.
@@ -158,7 +158,7 @@ _GUEST_COM_TRACE_LABEL_RE = re.compile(r'"ID3D12[A-Za-z0-9_]+::')
 # titles even when the host renderer uses Vulkan/Metal/DRM; host D3D12 requires either non-HLE D3D12
 # symbols or explicit host DXGI/D3D12MA/Win32 Direct3D12 bindings.
 _GUEST_D3D12X_SHIM_PATH_RE = re.compile(
-    r"(?:^|/)(?:[^/]*d3d12x[^/]*|[^/]*[-_](?:hle|dxgi))(?:/|\.rs$)",
+    r"(?:^|/)(?:[^/]*d3d12x[^/]*|axion[-_]d3d12|[^/]*[-_](?:hle|dxgi))(?:/|\.rs$)",
     re.IGNORECASE,
 )
 _API_D3D12_HOST_STRICT_RE = re.compile(
@@ -184,9 +184,13 @@ _API_AMDGPU_DRM_RE = re.compile(
     r"|\bamdgpu-gfx103\b",
 )
 
-# Dedicated Intel Arc / Xe backend or workaround source file.
+# Dedicated Intel Arc / Xe or NVIDIA shader-lowering source files.
 _INTEL_EXPLICIT_PATH_RE = re.compile(
     r"(?:^|/)(?:arc|intel_arc|intel_gpu|xe_gpu)\.(?:rs|c|cc|cpp|h|hpp)$",
+    re.IGNORECASE,
+)
+_NVIDIA_LOWERING_PATH_RE = re.compile(
+    r"(?:^|/)(?:lower|dxil|spirv|shader|backend)/nvidia(?:/|\.)",
     re.IGNORECASE,
 )
 # Real Linux Wine/Proton runner/launcher paths (excludes `.github/`, `docs/`, `evidence/`).
@@ -199,8 +203,8 @@ _LINUX_LAUNCHER_PATH_RE = re.compile(
 # Path-only fallback patterns used ONLY when source file contents are unavailable (e.g. archived /
 # `dmca_removed` repositories reconstructed from `source_blobs` or `anchor_snapshots` path trees).
 _OFFLINE_PATH_D3D12_RE = re.compile(
-    r"(?:^|/)(?:d3d12ma/|runtime/d3d12/|[^/]*dxgi[^/]*\.(?:rs|c|cc|cpp|h|hpp)$|"
-    r"d3d12_xs_shim\.(?:cpp|def)$|d3d12x\.rs$|Get-D3D12)",
+    r"(?:^|/)(?:d3d12ma/|runtime/d3d12/|(?:darner|larp|vodka)[-_](?:pc|loader|gpu|runtime)/|"
+    r"[^/]*dxgi[^/]*\.(?:rs|c|cc|cpp|h|hpp)$|d3d12_xs_shim\.(?:cpp|def)$|d3d12x\.rs$|Get-D3D12)",
     re.IGNORECASE,
 )
 _OFFLINE_PATH_VULKAN_RE = re.compile(
@@ -253,14 +257,29 @@ _HOST_MACOS_WRAPPER_RE = re.compile(
 )
 
 # Shader pipeline & vendor-specific evidence (Wave32 lowering, Wave64/RDNA, AMD-only SPIR-V, Intel Arc).
+# Note: a boolean `wave64: bool` parameter toggles between Wave32 (`false`) and Wave64 (`true`),
+# so it proves dual-width support rather than a Wave64-only pipeline.
 _SHADER_WAVE32_RE = re.compile(
-    r"\b(?:WaveSize\s*\(\s*32\s*\)|RequiredSubgroupSize|CS_W32_EN|emulate_wave64|"
+    r"\bWaveSize\s*\(\s*32\s*\)"
+    r"|\b(?:RequiredSubgroupSize|CS_W32_EN|emulate_wave64|"
     r"split_wave64|paired_wave64|wave32|Wave32|wave_32|lanes32|Lanes32)\b"
+    r"|\bwave64\s*:\s*bool\b"
     r"|required_subgroup_size[^\n]{0,40}32|SubgroupSize[^\n]{0,40}32",
 )
 _SHADER_WAVE64_RE = re.compile(
-    r"\b(?:WaveSize\s*\(\s*64\s*\)|TRIANGLE_SUBGRP_64|wave64|Wave64|wave_64|lanes64|Lanes64)\b"
+    r"\bWaveSize\s*\(\s*64\s*\)"
+    r"|\b(?:TRIANGLE_SUBGRP_64|wave64|Wave64|wave_64|lanes64|Lanes64)\b"
     r"|required_subgroup_size[^\n]{0,40}64|SubgroupSize[^\n]{0,40}64",
+)
+# Hard host-side Wave64 shader requirement: only actual host shader/pipeline Wave64 gates
+# (HLSL `[WaveSize(64)]`, SPIR-V `SubgroupSize 64` / `required_subgroup_size = 64`,
+# `TRIANGLE_SUBGRP_64`, or a hard `WaveLaneCountMin < 64` rejection) can declare a repo
+# Wave64-only. Bare `wave64` identifiers inside a guest RDNA2 ISA decoder do not lock the host GPU.
+_SHADER_WAVE64_HOST_REQ_RE = re.compile(
+    r"\bWaveSize\s*\(\s*64\s*\)"
+    r"|\b(?:TRIANGLE_SUBGRP_64|require_wave64|wave64_only)\b"
+    r"|required_subgroup_size[^\n]{0,40}64|SubgroupSize[^\n]{0,40}64"
+    r"|WaveLaneCount(?:Min|Max)\s*<\s*64|subgroup_size\s*<\s*64",
 )
 _SPV_AMD_EXT_RE = re.compile(
     r"\b(?:ImageGatherBiasLodAMD|SPV_AMD_texture_gather_bias_lod|ImageGatherBiasLodAmd)\b"
@@ -286,18 +305,24 @@ _NVIDIA_LOCK_RE = re.compile(
     re.IGNORECASE,
 )
 _NVIDIA_VENDOR_CODE_RE = re.compile(
-    r"\b(?:NvAPI|nvapi_QueryInterface|VK_DRIVER_ID_NVIDIA|nvprofile|NVSDK_NGX)\b",
-    re.IGNORECASE,
+    r"\b(?:NvAPI|nvapi_QueryInterface|VK_DRIVER_ID_NVIDIA|nvprofile|NVSDK_NGX|"
+    r"gpu_build::NVIDIA|Faults::NVIDIA|Maker::Nvidia)\b"
+    r"|^\s*nvidia\s*=\s*\[",
+    re.IGNORECASE | re.MULTILINE,
 )
+# Exclude bare `RDNA2`/`RDNA3` (Xbox Series X guest ISA) so guest-ISA mentions never falsely
+# imply host AMD GPU targeting while leaving NVIDIA unverified.
 _AMD_VENDOR_CODE_RE = re.compile(
     r"\b(?:VK_DRIVER_ID_MESA_RADV|VK_DRIVER_ID_AMD(?:_PROPRIETARY|_OPEN_SOURCE)?|agsInitialize|"
-    r"amdgpu-gfx\d+|axion[-_]amdgpu|RDNA[234])\b",
-    re.IGNORECASE,
+    r"amdgpu-gfx\d+|axion[-_]amdgpu|gpu_build::AMD|Faults::AMD|Maker::Amd)\b"
+    r"|^\s*amd\s*=\s*\[",
+    re.IGNORECASE | re.MULTILINE,
 )
 _INTEL_EXPLICIT_CODE_RE = re.compile(
     r"\b(?:VK_DRIVER_ID_INTEL(?:_PROPRIETARY_WINDOWS|_OPEN_SOURCE_MESA)?|"
-    r"is_intel|intel_arc|SIMD16)\b",
-    re.IGNORECASE,
+    r"is_intel|intel_arc|SIMD16|gpu_build::INTEL|Faults::INTEL|Maker::Intel)\b"
+    r"|^\s*intel\s*=\s*\[",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 # Upscalers / Frame-Gen (verified from SDK/code bindings, ignoring README badges)
@@ -548,6 +573,7 @@ def detect_platform_compatibility(
     mac_wrap_ev = ""
     wave32_ev = ""
     wave64_ev = ""
+    wave64_host_req_ev = ""
     spv_amd_ext_ev = ""
     spv_amd_fallback_ev = ""
     nvidia_lock_ev = ""
@@ -572,6 +598,11 @@ def detect_platform_compatibility(
                 mac_native_ev = path
         if _INTEL_EXPLICIT_PATH_RE.search(path) and not intel_explicit_ev:
             intel_explicit_ev = path
+        if _NVIDIA_LOWERING_PATH_RE.search(path):
+            if not wave32_ev:
+                wave32_ev = path
+            if not nvidia_vendor_ev:
+                nvidia_vendor_ev = path
 
     for path, raw_text in iter_repo_texts(repo_files, fallback):
         low = path.lower()
@@ -624,6 +655,8 @@ def detect_platform_compatibility(
                 wave32_ev = _cite(_SHADER_WAVE32_RE)
             if not wave64_ev:
                 wave64_ev = _cite(_SHADER_WAVE64_RE)
+            if not wave64_host_req_ev:
+                wave64_host_req_ev = _cite(_SHADER_WAVE64_HOST_REQ_RE)
             if not spv_amd_ext_ev:
                 spv_amd_ext_ev = _cite(_SPV_AMD_EXT_RE)
             if not spv_amd_fallback_ev:
@@ -679,9 +712,10 @@ def detect_platform_compatibility(
     apis = [name for name in ("D3D12", "Vulkan", "Metal", "AMD Direct DRM") if name in api_ev]
     upscalers = [name for name, _ in _UPSCALER_PATTERNS if name in upscalers_found]
 
-    # Keep strictly code-matched Wave64 evidence before any bare-metal DRM fallback so cross-API
-    # repos without shader files are never misclassified as Wave64-only.
-    shader_wave64_ev = wave64_ev
+    # Keep strictly host-enforced Wave64 requirements separate from guest RDNA2 decoder `wave64`
+    # mentions so cross-API repos are only marked Wave64-only when the host shader pipeline actually
+    # requires 64-lane waves without Wave32 lowering.
+    shader_wave64_ev = wave64_host_req_ev
     has_cross_api = ("D3D12" in api_ev) or ("Vulkan" in api_ev)
     amd_drm_only = ("AMD Direct DRM" in api_ev) and not has_cross_api and ("Metal" not in api_ev)
     if not wave64_ev and amd_drm_only:
@@ -692,7 +726,7 @@ def detect_platform_compatibility(
     if not nvidia_vendor_ev:
         nvidia_vendor_ev = wave32_ev or upscalers_found.get("DLSS") or upscalers_found.get("DLSS-FG") or upscalers_found.get("DLSS-RR") or ""
     if not amd_vendor_ev:
-        amd_vendor_ev = api_ev.get("AMD Direct DRM") or wave64_ev or upscalers_found.get("FSR") or upscalers_found.get("FSR-FG") or ""
+        amd_vendor_ev = api_ev.get("AMD Direct DRM") or wave64_host_req_ev or upscalers_found.get("FSR") or upscalers_found.get("FSR-FG") or ""
 
     amd_spv_ext_only = bool(spv_amd_ext_ev and not spv_amd_fallback_ev and "Vulkan" in api_ev)
 

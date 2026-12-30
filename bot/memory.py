@@ -183,6 +183,33 @@ class MemoryStore:
             )
             """
         )
+        # Human-reviewed web report disputes (comments never enter any scoring LLM prompt).
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS repo_disputes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_key TEXT NOT NULL,
+                display_repo TEXT NOT NULL,
+                category TEXT NOT NULL,
+                location TEXT NOT NULL DEFAULT '',
+                comment TEXT NOT NULL,
+                ip_hash TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'open',
+                recheck_job_id TEXT NOT NULL DEFAULT '',
+                recheck_summary TEXT NOT NULL DEFAULT '',
+                resolution_note TEXT NOT NULL DEFAULT '',
+                resolved_by TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                resolved_at INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_repo_disputes_status ON repo_disputes (status, created_at DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_repo_disputes_repo ON repo_disputes (repo_key, status)"
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -836,6 +863,161 @@ class MemoryStore:
             ),
         )
         self._conn.commit()
+
+    # --- Public Report Disputes (Zero-LLM Comment Queue) ---
+
+    @staticmethod
+    def _row_to_dispute(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "id": int(row[0]),
+            "repo_key": str(row[1]),
+            "display_repo": str(row[2]),
+            "category": str(row[3]),
+            "location": str(row[4]),
+            "comment": str(row[5]),
+            "ip_hash": str(row[6]),
+            "status": str(row[7]),
+            "recheck_job_id": str(row[8]),
+            "recheck_summary": str(row[9]),
+            "resolution_note": str(row[10]),
+            "resolved_by": str(row[11]),
+            "created_at": int(row[12]),
+            "resolved_at": int(row[13]),
+        }
+
+    def create_dispute(
+        self,
+        *,
+        repo_key: str,
+        display_repo: str,
+        category: str,
+        location: str,
+        comment: str,
+        ip_hash: str,
+        recheck_job_id: str = "",
+        created_at: int | None = None,
+    ) -> int:
+        """Persist a new public report dispute and return its integer ID."""
+        ts = int(created_at) if created_at is not None else int(time.time())
+        cur = self._conn.execute(
+            """
+            INSERT INTO repo_disputes (
+                repo_key, display_repo, category, location, comment, ip_hash,
+                status, recheck_job_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+            """,
+            (
+                self._norm_repo_key(repo_key),
+                display_repo[:200],
+                category[:40],
+                location[:180],
+                comment[:500],
+                ip_hash[:64],
+                recheck_job_id[:64],
+                ts,
+            ),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid or 0)
+
+    def has_open_dispute(self, repo_key: str, ip_hash: str) -> bool:
+        """True when `ip_hash` already has an open dispute for `repo_key`."""
+        row = self._conn.execute(
+            "SELECT 1 FROM repo_disputes WHERE repo_key = ? AND ip_hash = ? AND status = 'open' LIMIT 1",
+            (self._norm_repo_key(repo_key), ip_hash[:64]),
+        ).fetchone()
+        return row is not None
+
+    def last_dispute_recheck_at(self, repo_key: str) -> int:
+        """Timestamp of the most recent blind re-check triggered by a dispute for `repo_key`, or 0."""
+        row = self._conn.execute(
+            """
+            SELECT MAX(created_at) FROM repo_disputes
+            WHERE repo_key = ? AND recheck_job_id <> ''
+            """,
+            (self._norm_repo_key(repo_key),),
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def get_dispute(self, dispute_id: int) -> dict[str, Any] | None:
+        """Return one dispute by ID, or `None`."""
+        row = self._conn.execute(
+            """
+            SELECT id, repo_key, display_repo, category, location, comment, ip_hash,
+                   status, recheck_job_id, recheck_summary, resolution_note,
+                   resolved_by, created_at, resolved_at
+            FROM repo_disputes WHERE id = ?
+            """,
+            (int(dispute_id),),
+        ).fetchone()
+        return self._row_to_dispute(row) if row else None
+
+    def list_disputes(
+        self,
+        *,
+        status: str = "open",
+        repo_key: str = "",
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+        """List stored disputes newest-first, optionally filtered by status and/or repo_key."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status.lower() != "all":
+            clauses.append("status = ?")
+            params.append(status.lower())
+        if repo_key:
+            clauses.append("repo_key = ?")
+            params.append(self._norm_repo_key(repo_key))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(int(limit), 100)))
+        rows = self._conn.execute(
+            f"""
+            SELECT id, repo_key, display_repo, category, location, comment, ip_hash,
+                   status, recheck_job_id, recheck_summary, resolution_note,
+                   resolved_by, created_at, resolved_at
+            FROM repo_disputes {where}
+            ORDER BY created_at DESC, id DESC LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        return [self._row_to_dispute(r) for r in rows]
+
+    def update_dispute_recheck(self, dispute_id: int, *, recheck_job_id: str = "", recheck_summary: str = "") -> None:
+        """Attach blind re-check job ID and/or outcome summary to a dispute."""
+        self._conn.execute(
+            """
+            UPDATE repo_disputes
+            SET recheck_job_id = CASE WHEN ? <> '' THEN ? ELSE recheck_job_id END,
+                recheck_summary = CASE WHEN ? <> '' THEN ? ELSE recheck_summary END
+            WHERE id = ?
+            """,
+            (recheck_job_id[:64], recheck_job_id[:64], recheck_summary[:500], recheck_summary[:500], int(dispute_id)),
+        )
+        self._conn.commit()
+
+    def resolve_dispute(
+        self,
+        dispute_id: int,
+        *,
+        status: str,
+        resolved_by: str,
+        resolution_note: str = "",
+    ) -> bool:
+        """Mark a dispute `resolved`, `dismissed`, or `open`. Returns True if a row was updated."""
+        st = status.strip().lower()
+        if st not in ("open", "resolved", "dismissed"):
+            return False
+        now = int(time.time()) if st != "open" else 0
+        cur = self._conn.execute(
+            """
+            UPDATE repo_disputes
+            SET status = ?, resolved_by = ?, resolution_note = ?, resolved_at = ?
+            WHERE id = ?
+            """,
+            (st, resolved_by[:120], resolution_note[:500], now, int(dispute_id)),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
 
     def link_repo_relocation(
         self,

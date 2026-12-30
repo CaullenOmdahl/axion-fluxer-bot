@@ -48,6 +48,21 @@ _SUBMIT_JOB_TTL_SECS = 900.0
 _SUBMIT_MAX_PENDING_JOBS = 20
 # Per-repo cooldown for POST /api/refresh (12 hours).
 _REFRESH_COOLDOWN_SECS = 43200.0
+# Structured report dispute constants (Option 2 hybrid: zero user prose reaches any scoring LLM).
+_DISPUTE_CATEGORIES = (
+    "fidelity",
+    "dmca_license",
+    "lineage",
+    "platform_compat",
+    "merge_duplicate",
+    "other",
+)
+_DISPUTE_RECHECK_CATEGORIES = frozenset({"fidelity", "platform_compat", "dmca_license", "lineage"})
+_DISPUTE_LOCATION_RE = re.compile(r"^[A-Za-z0-9_./:-]{0,180}$")
+_DISPUTE_RATE_LIMIT_SECS = 300.0
+_DISPUTE_RECHECK_COOLDOWN_SECS = 86400.0
+_DISPUTE_COMMENT_MIN_LEN = 10
+_DISPUTE_COMMENT_MAX_LEN = 500
 
 
 def _iso_utc(ts: int) -> str:
@@ -786,7 +801,7 @@ class SubmissionManager:
 
         try:
             loop = asyncio.get_running_loop()
-            task = loop.create_task(self._run_job(job_id, repo_spec, norm_repo, ip_key))
+            task = loop.create_task(self._run_job(job_id, repo_spec, norm_repo, ip_key, force_refresh=False))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
         except RuntimeError:
@@ -795,7 +810,81 @@ class SubmissionManager:
 
         return (202, "Accepted", self._public_job(job), {})
 
-    async def _run_job(self, job_id: str, repo_spec: str, norm_repo: str, client_ip: str) -> None:
+    def force_recheck(
+        self,
+        repo_key: str,
+        client_ip: str,
+        *,
+        dispute_id: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Enqueue a blind code-only `force_refresh=True` re-check for an existing ledger repo.
+
+        INVARIANT (zero-prompt-injection-disputes): accepts ONLY a canonical `repo_key`, IP, and
+        optional integer `dispute_id` — never any user-supplied dispute comment or location text.
+        """
+        ts = time.time() if now is None else now
+        self._prune_old_jobs(ts)
+
+        entry = self.memory.get_ledger_entry((repo_key or "").strip().lower())
+        if entry is None or str(getattr(entry, "status", "") or "").lower() == "dmca_removed":
+            return None
+
+        repo_spec = (
+            str(getattr(entry, "url", "") or "").strip()
+            or str(getattr(entry, "display_repo", "") or "").strip()
+            or entry.repo_key
+        )
+        norm_repo = entry.repo_key
+        existing_id = self._active_by_repo.get(norm_repo)
+        if existing_id and existing_id in self._jobs:
+            existing = self._jobs[existing_id]
+            if existing.get("status") in ("queued", "running"):
+                return self._public_job(existing)
+
+        active_count = sum(1 for j in self._jobs.values() if j.get("status") in ("queued", "running"))
+        if active_count >= _SUBMIT_MAX_PENDING_JOBS:
+            return None
+
+        ip_key = (client_ip or "unknown").strip() or "unknown"
+        job_id = secrets.token_hex(8)
+        job: dict[str, Any] = {
+            "id": job_id,
+            "repo": repo_spec,
+            "norm_repo": norm_repo,
+            "status": "queued",
+            "created_at": int(ts),
+            "repo_key": norm_repo,
+            "report_url": "",
+            "verdict": "",
+            "error": "",
+            "_finished_mono": 0.0,
+        }
+        self._jobs[job_id] = job
+        self._active_by_repo[norm_repo] = job_id
+
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(
+                self._run_job(job_id, repo_spec, norm_repo, ip_key, force_refresh=True, dispute_id=dispute_id)
+            )
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        except RuntimeError:
+            pass
+
+        return self._public_job(job)
+
+    async def _run_job(
+        self,
+        job_id: str,
+        repo_spec: str,
+        norm_repo: str,
+        client_ip: str,
+        *,
+        force_refresh: bool = False,
+        dispute_id: int | None = None,
+    ) -> None:
         if self._sem is None:
             self._sem = asyncio.Semaphore(self.max_concurrent)
         job = self._jobs.get(job_id)
@@ -810,6 +899,7 @@ class SubmissionManager:
                     deep=True,
                     deepseek=self.deepseek,
                     extra_anchors=self.memory.list_anchors(),
+                    force_refresh=force_refresh,
                 )
                 if getattr(report, "error", ""):
                     err_text = str(report.error)
@@ -870,10 +960,23 @@ class SubmissionManager:
                     job["repo_key"] = repo_key
                     job["report_url"] = _report_path(repo_key)
                     job["verdict"] = str(getattr(report, "verdict", None) or getattr(report, "overall_status", "") or "")
+                    if dispute_id is not None and hasattr(self.memory, "update_dispute_recheck"):
+                        fid = getattr(report, "fidelity_score", None)
+                        dmca = getattr(report, "dmca_risk", None)
+                        novel = getattr(report, "novel_code_pct", None)
+                        summary = (
+                            f"Blind re-check: verdict={job['verdict'] or 'DONE'}, "
+                            f"fidelity={fid if fid is not None else 'N/A'}, "
+                            f"dmca={dmca if dmca is not None else 'N/A'}, "
+                            f"novel={novel if novel is not None else 'N/A'}%"
+                        )
+                        self.memory.update_dispute_recheck(dispute_id, recheck_summary=summary)
         except Exception as exc:
             logger.exception("Web submission validation failed for %s", repo_spec)
             job["status"] = "error"
             job["error"] = f"Validation failed: {exc}"
+            if dispute_id is not None and hasattr(self.memory, "update_dispute_recheck"):
+                self.memory.update_dispute_recheck(dispute_id, recheck_summary=f"Blind re-check error: {exc}"[:400])
         finally:
             job["_finished_mono"] = time.time()
             if self._active_by_repo.get(norm_repo) == job_id:
@@ -922,6 +1025,269 @@ class SubmissionManager:
         return self.submit(repo_spec, client_ip, now=ts)
 
 
+class DisputeManager:
+    """Structured report dispute handler with strict prompt-injection isolation.
+
+    INVARIANT (zero-prompt-injection-disputes):
+    - User dispute comments are persisted in SQLite (`repo_disputes`) and posted as plain-text
+      embeds to the maintainer Fluxer mod-log channel.
+    - User comment text is NEVER forwarded into `PublicRepoValidator.validate()`, DeepSeek
+      scoring prompts, or AI merge prompts. Automated re-checks are strictly blind and code-only.
+    """
+
+    def __init__(
+        self,
+        memory: Any,
+        *,
+        submitter: SubmissionManager | None = None,
+        fluxer: Any = None,
+        mod_log_channel_id: str = "",
+        deepseek: Any = None,
+        rate_limit_secs: float = _DISPUTE_RATE_LIMIT_SECS,
+        recheck_cooldown_secs: float = _DISPUTE_RECHECK_COOLDOWN_SECS,
+    ) -> None:
+        self.memory = memory
+        self.submitter = submitter
+        self.fluxer = fluxer
+        self.mod_log_channel_id = (mod_log_channel_id or "").strip()
+        self.deepseek = deepseek
+        self.rate_limit_secs = rate_limit_secs
+        self.recheck_cooldown_secs = recheck_cooldown_secs
+        self._ip_last_dispute: dict[str, float] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    @staticmethod
+    def _sanitize_embed_text(text: str) -> str:
+        """Neutralize Fluxer pings and code-fence breakouts before posting to mod-log."""
+        cleaned = (text or "").replace("```", "'''")
+        cleaned = re.sub(r"@(everyone|here)", "@\u200b\\1", cleaned, flags=re.IGNORECASE)
+        return cleaned
+
+    def submit_dispute(
+        self,
+        payload: dict[str, Any],
+        client_ip: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[int, str, dict[str, Any], dict[str, str]]:
+        ts = time.time() if now is None else now
+
+        # Silent honeypot trap for automated form spammers.
+        honeypot = payload.get("website")
+        if isinstance(honeypot, str) and honeypot.strip():
+            return (
+                202,
+                "Accepted",
+                {
+                    "id": 0,
+                    "status": "received",
+                    "recheck_triggered": False,
+                    "message": "Dispute received.",
+                },
+                {},
+            )
+
+        raw_repo = payload.get("repo_key")
+        if not isinstance(raw_repo, str) or not raw_repo.strip() or len(raw_repo) > 512:
+            return (400, "Bad Request", {"error": "Missing or invalid repo_key."}, {})
+
+        entry = self.memory.get_ledger_entry(raw_repo.strip().lower())
+        if entry is None:
+            ident = canonical_repo_identity(raw_repo.strip())
+            if ident is not None:
+                entry = self.memory.get_ledger_entry(ident[0])
+        if entry is None:
+            return (404, "Not Found", {"error": "Repository not found in ledger."}, {})
+
+        category = str(payload.get("category") or "").strip().lower()
+        if category not in _DISPUTE_CATEGORIES:
+            return (
+                400,
+                "Bad Request",
+                {"error": f"Invalid category. Choose one of: {', '.join(_DISPUTE_CATEGORIES)}."},
+                {},
+            )
+
+        raw_loc = payload.get("location")
+        location = raw_loc.strip() if isinstance(raw_loc, str) else ""
+        if location and not _DISPUTE_LOCATION_RE.match(location):
+            return (
+                400,
+                "Bad Request",
+                {"error": "Location must be a plain file path or file:line reference (no spaces or special characters)."},
+                {},
+            )
+
+        raw_comment = payload.get("comment")
+        if not isinstance(raw_comment, str):
+            return (400, "Bad Request", {"error": "Missing string field: comment."}, {})
+        # Strip non-printable control characters while keeping normal spaces/newlines.
+        comment = "".join(ch for ch in raw_comment if ch in ("\n", "\t") or ord(ch) >= 32).strip()
+        if len(comment) < _DISPUTE_COMMENT_MIN_LEN:
+            return (
+                400,
+                "Bad Request",
+                {"error": f"Please include at least {_DISPUTE_COMMENT_MIN_LEN} characters explaining what looks wrong."},
+                {},
+            )
+        if len(comment) > _DISPUTE_COMMENT_MAX_LEN:
+            return (
+                400,
+                "Bad Request",
+                {"error": f"Comment must be {_DISPUTE_COMMENT_MAX_LEN} characters or fewer."},
+                {},
+            )
+
+        ip_key = (client_ip or "unknown").strip() or "unknown"
+        ip_hash = hashlib.sha256(f"dispute:{ip_key}".encode("utf-8")).hexdigest()[:32]
+
+        prev_ts = self._ip_last_dispute.get(ip_key)
+        if prev_ts is not None:
+            elapsed = ts - prev_ts
+            if elapsed < self.rate_limit_secs:
+                retry_after = max(1, int(self.rate_limit_secs - elapsed) + 1)
+                return (
+                    429,
+                    "Too Many Requests",
+                    {"error": f"Please wait {retry_after}s before submitting another dispute.", "retry_after": retry_after},
+                    {"Retry-After": str(retry_after)},
+                )
+
+        if self.memory.has_open_dispute(entry.repo_key, ip_hash):
+            return (
+                409,
+                "Conflict",
+                {"error": "You already have an open dispute for this repository. A maintainer will review it."},
+                {},
+            )
+
+        # Check 24h per-repo blind re-check cooldown BEFORE inserting the new dispute row.
+        last_recheck = self.memory.last_dispute_recheck_at(entry.repo_key)
+        cooldown_ready = last_recheck == 0 or (ts - last_recheck) >= self.recheck_cooldown_secs
+
+        self._ip_last_dispute[ip_key] = ts
+        dispute_id = self.memory.create_dispute(
+            repo_key=entry.repo_key,
+            display_repo=str(getattr(entry, "display_repo", "") or entry.repo_key),
+            category=category,
+            location=location,
+            comment=comment,
+            ip_hash=ip_hash,
+            created_at=int(ts),
+        )
+
+        recheck_triggered = False
+        recheck_job_id = ""
+        recheck_note = ""
+        is_dmca = str(getattr(entry, "status", "") or "").lower() == "dmca_removed"
+
+        if category in _DISPUTE_RECHECK_CATEGORIES and not is_dmca and self.submitter is not None:
+            if cooldown_ready:
+                job = self.submitter.force_recheck(entry.repo_key, ip_key, dispute_id=dispute_id, now=ts)
+                if job is not None and job.get("id"):
+                    recheck_triggered = True
+                    recheck_job_id = str(job["id"])
+                    self.memory.update_dispute_recheck(dispute_id, recheck_job_id=recheck_job_id)
+                    recheck_note = "A blind code-only re-check was also queued automatically."
+            else:
+                recheck_note = "A blind re-check already ran for this repository within the last 24h; logged for maintainer review."
+        elif category == "merge_duplicate" and self.deepseek is not None and cooldown_ready:
+            recheck_triggered = True
+            recheck_job_id = f"merge-{dispute_id}"
+            self.memory.update_dispute_recheck(dispute_id, recheck_job_id=recheck_job_id)
+            recheck_note = "Triggered a blind duplicate-merge review for maintainer verification."
+            self._schedule_bg(self._run_blind_merge_review(entry.repo_key, dispute_id))
+
+        if self.fluxer is not None and self.mod_log_channel_id:
+            self._schedule_bg(
+                self._notify_mod_log(
+                    dispute_id=dispute_id,
+                    repo_key=entry.repo_key,
+                    display_repo=str(getattr(entry, "display_repo", "") or entry.repo_key),
+                    category=category,
+                    location=location,
+                    comment=comment,
+                    recheck_triggered=recheck_triggered,
+                )
+            )
+
+        msg = f"Dispute #{dispute_id} logged for maintainer review."
+        if recheck_note:
+            msg = f"{msg} {recheck_note}"
+
+        return (
+            201,
+            "Created",
+            {
+                "id": dispute_id,
+                "repo_key": entry.repo_key,
+                "category": category,
+                "status": "open",
+                "recheck_triggered": recheck_triggered,
+                "recheck_job_id": recheck_job_id,
+                "message": msg,
+            },
+            {},
+        )
+
+    def _schedule_bg(self, coro: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(coro)
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        except RuntimeError:
+            coro.close()
+
+    async def _run_blind_merge_review(self, repo_key: str, dispute_id: int) -> None:
+        try:
+            facts_dir = getattr(getattr(self.submitter, "validator", None), "_facts_dir", None)
+            merged = await review_merge_candidates(
+                self.memory, self.deepseek, only_repo_key=repo_key, facts_dir=facts_dir,
+            )
+            summary = (
+                f"Blind merge review: {len(merged)} merge(s) applied"
+                if merged
+                else "Blind merge review: no merge applied (kept separate or no candidate)"
+            )
+            self.memory.update_dispute_recheck(dispute_id, recheck_summary=summary)
+        except Exception as exc:
+            logger.exception("Blind merge review failed for dispute #%d (%s)", dispute_id, repo_key)
+            self.memory.update_dispute_recheck(dispute_id, recheck_summary=f"Blind merge review error: {exc}"[:400])
+
+    async def _notify_mod_log(
+        self,
+        *,
+        dispute_id: int,
+        repo_key: str,
+        display_repo: str,
+        category: str,
+        location: str,
+        comment: str,
+        recheck_triggered: bool,
+    ) -> None:
+        try:
+            report_url = build_report_url(_public_base(), repo_key)
+            safe_comment = self._sanitize_embed_text(comment)
+            fields = [
+                {"name": "Repository", "value": f"`{display_repo}`\n{report_url}"[:900], "inline": True},
+                {"name": "Category", "value": f"`{category}`", "inline": True},
+                {"name": "Blind Re-check", "value": "Queued (code-only)" if recheck_triggered else "Not triggered", "inline": True},
+            ]
+            if location:
+                fields.append({"name": "Location", "value": f"`{location}`", "inline": False})
+            embed = {
+                "title": f"Report Dispute #{dispute_id} — {display_repo}"[:240],
+                "description": f"**Untrusted public comment (never sent to scoring LLM):**\n```\n{safe_comment}\n```",
+                "color": 0xF59E0B,
+                "fields": fields,
+                "footer": {"text": "Use Axion Bot (requeue_validation / resolve_dispute) to handle."},
+            }
+            await self.fluxer.send_message(self.mod_log_channel_id, embeds=[embed])
+        except Exception:
+            logger.warning("Failed to post dispute #%d notification to mod-log", dispute_id)
+
+
 def handle_request(
     memory: Any,
     method: str,
@@ -931,6 +1297,7 @@ def handle_request(
     body: bytes = b"",
     client_ip: str = "",
     submitter: SubmissionManager | None = None,
+    disputer: DisputeManager | None = None,
 ) -> bytes:
     """Pure synchronous router for unit testing and asyncio socket dispatch."""
     m = method.upper()
@@ -946,7 +1313,7 @@ def handle_request(
     query = parse_qs(parsed.query)
 
     if m == "POST":
-        if path not in ("/api/submit", "/api/refresh"):
+        if path not in ("/api/submit", "/api/refresh", "/api/dispute"):
             return as_json(405, "Method Not Allowed", b'{"error":"Method not allowed"}', extra_headers={"Allow": "GET, HEAD"})
         if len(body) > _SUBMIT_MAX_BODY_BYTES:
             return as_json(413, "Payload Too Large", b'{"error":"Request body too large"}')
@@ -956,6 +1323,10 @@ def handle_request(
             return as_json(400, "Bad Request", b'{"error":"Invalid JSON body"}')
         if not isinstance(payload, dict):
             return as_json(400, "Bad Request", b'{"error":"Expected JSON object"}')
+        if path == "/api/dispute":
+            active_disputer = disputer if disputer is not None else DisputeManager(memory, submitter=submitter)
+            status, reason, data, extra = active_disputer.submit_dispute(payload, client_ip)
+            return as_json(status, reason, json.dumps(data, separators=(",", ":")).encode("utf-8"), extra_headers=extra or None)
         if submitter is None:
             return as_json(503, "Service Unavailable", b'{"error":"Web submissions are not enabled on this server"}')
         if path == "/api/refresh":
@@ -1062,10 +1433,19 @@ async def start_web_dashboard(
     port: int | None = None,
     validator: Any = None,
     deepseek: Any = None,
+    fluxer: Any = None,
+    mod_log_channel_id: str = "",
 ) -> asyncio.AbstractServer:
     """Start the non-blocking HTTP dashboard server on `host:port`."""
     resolved_port = port if port is not None else int(os.environ.get("PORT", "8080"))
     submitter = SubmissionManager(memory, validator, deepseek) if validator is not None else None
+    disputer = DisputeManager(
+        memory,
+        submitter=submitter,
+        fluxer=fluxer,
+        mod_log_channel_id=mod_log_channel_id,
+        deepseek=deepseek,
+    )
 
     async def _client_cb(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -1119,6 +1499,7 @@ async def start_web_dashboard(
                             body=body,
                             client_ip=client_ip,
                             submitter=submitter,
+                            disputer=disputer,
                         )
                     except Exception:
                         # Answer instead of dropping the connection, which a proxy reports as a 502.
@@ -2741,6 +3122,33 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .filter input:hover { border-color: var(--rule-strong); }
     .filter input::placeholder { color: var(--muted); opacity: 1; }
     .filter p { margin: 0; font-size: 0.8125rem; color: var(--muted); }
+
+    /* Report dispute drawer: tonal card matching index drawers, strict plain-text fields. */
+    .dispute-card {
+      background: var(--panel); border: 1px solid var(--rule-soft); border-top: 2px solid var(--signal);
+      border-radius: 8px; padding: 16px 20px; margin-bottom: 20px;
+    }
+    .dispute-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .dispute-head h2 { margin: 0; font-family: var(--sans); font-size: 0.98rem; font-weight: 700; }
+    .dispute-note { margin: 0 0 12px; font-size: 0.82rem; color: var(--muted); }
+    .dispute-grid { display: grid; grid-template-columns: minmax(190px, 240px) 1fr; gap: 10px 14px; margin-bottom: 10px; }
+    .dispute-field { display: grid; gap: 4px; }
+    .dispute-field label { font-size: 0.78rem; font-weight: 600; color: var(--muted); }
+    .dispute-field select, .dispute-field input, .dispute-field textarea {
+      width: 100%; background: var(--well); border: 1px solid var(--rule-strong); border-radius: 6px;
+      padding: 8px 11px; color: var(--ink); font: inherit; font-size: 0.86rem;
+    }
+    .dispute-field select, .dispute-field input { height: 42px; }
+    .dispute-field input { font-family: var(--mono); font-size: 0.82rem; }
+    .dispute-field textarea { min-height: 84px; resize: vertical; line-height: 1.45; }
+    .dispute-field select:hover, .dispute-field input:hover, .dispute-field textarea:hover { border-color: var(--signal); }
+    .dispute-hp { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+    .dispute-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
+    .dispute-cnt { font-family: var(--mono); font-size: 0.76rem; color: var(--muted); }
+    .dispute-status { margin-top: 8px; font-size: 0.82rem; color: var(--muted); min-height: 1.2em; }
+    .dispute-status.ok { color: var(--pass); }
+    .dispute-status.bad { color: var(--fail); }
+    @media (max-width: 640px) { .dispute-grid { grid-template-columns: 1fr; } }
     .cat-group { border-radius: 6px; background: var(--well); margin-bottom: 10px; }
     .cat-group summary {
       padding: 12px 16px; cursor: pointer; font-weight: 600; font-size: 0.9rem;
@@ -3178,12 +3586,55 @@ _REPORT_HTML = _compose(r"""<!doctype html>
               }
               return '<button class="btn" id="refreshBtn" type="button">Request refresh</button>';
             })() : ""}
+            <button class="btn" id="disputeBtn" type="button" aria-expanded="false" aria-controls="disputeDrawer">Dispute</button>
             <a class="btn" href="/compare?a=${encodeURIComponent(d.repo_key || "")}">Compare</a>
             <button class="btn" id="copyBtn" type="button">Copy link</button>
             <a class="btn" href="${esc(jsonUrl)}">Full JSON</a>
             <span class="sr" id="copyStatus" role="status"></span>
           </div>
         </div>
+
+        <section class="drawer" id="disputeDrawer" data-open="false" aria-hidden="true">
+          <div class="drawer-inner">
+            <form class="dispute-card" id="disputeForm" novalidate>
+              <div class="dispute-head">
+                <h2>Report an issue with this audit</h2>
+                <button class="btn btn-ghost" id="disputeCloseBtn" type="button">Close</button>
+              </div>
+              <p class="dispute-note">Disputes are logged for maintainer review. Eligible categories also trigger a blind code-only re-check (comments are never sent to any scoring model).</p>
+              <div class="dispute-grid">
+                <div class="dispute-field">
+                  <label for="disputeCat">Category</label>
+                  <select id="disputeCat" name="category">
+                    <option value="platform_compat">GPU / Platform targets</option>
+                    <option value="fidelity">Hardware fidelity score</option>
+                    <option value="dmca_license">DMCA / License finding</option>
+                    <option value="lineage">Ancestry / Novel code %</option>
+                    <option value="merge_duplicate">Duplicate / Merge repo</option>
+                    <option value="other">Other</option>
+                  </select>
+                </div>
+                <div class="dispute-field">
+                  <label for="disputeLoc">File / line reference (optional)</label>
+                  <input id="disputeLoc" name="location" type="text" maxlength="180" autocomplete="off" spellcheck="false" placeholder="e.g. src/gpu/nvidia.rs:42" />
+                </div>
+              </div>
+              <div class="dispute-field">
+                <label for="disputeComment">What looks wrong? (10–500 chars)</label>
+                <textarea id="disputeComment" name="comment" maxlength="500" placeholder="Example: Release v3.2.0 includes an experimental NVIDIA build and Wave32 lowering in src/dxil/lower/nvidia."></textarea>
+              </div>
+              <div class="dispute-hp" aria-hidden="true">
+                <label for="disputeWebsite">Website</label>
+                <input id="disputeWebsite" name="website" type="text" tabindex="-1" autocomplete="off" />
+              </div>
+              <div class="dispute-foot">
+                <span class="dispute-cnt" id="disputeCount">0 / 500</span>
+                <button class="btn btn-primary" id="disputeSubmitBtn" type="submit">Submit dispute</button>
+              </div>
+              <p class="dispute-status" id="disputeStatus" role="status"></p>
+            </form>
+          </div>
+        </section>
 
         <section class="scores" aria-label="Scores">
           ${scoreCard("Hardware Fidelity", d.fidelity, fidTone(d.fidelity), "/100",
@@ -3351,6 +3802,101 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       mountDonutHover(d);
       mountFindings(findings);
       $("copyBtn").addEventListener("click", copyLink);
+      const disputeBtn = $("disputeBtn");
+      const disputeDrawer = $("disputeDrawer");
+      const disputeForm = $("disputeForm");
+      if (disputeBtn && disputeDrawer && disputeForm) {
+        const disputeClose = $("disputeCloseBtn");
+        const disputeComment = $("disputeComment");
+        const disputeCount = $("disputeCount");
+        const disputeStatus = $("disputeStatus");
+        const disputeSubmitBtn = $("disputeSubmitBtn");
+        let disputeInFlight = false;
+        const setDisputeOpen = (open) => {
+          disputeDrawer.dataset.open = open ? "true" : "false";
+          disputeDrawer.setAttribute("aria-hidden", open ? "false" : "true");
+          disputeBtn.setAttribute("aria-expanded", open ? "true" : "false");
+          if (open) setTimeout(() => $("disputeCat")?.focus(), 40);
+        };
+        const setDisputeMsg = (msg, cls = "") => {
+          disputeStatus.className = "dispute-status" + (cls ? " " + cls : "");
+          disputeStatus.textContent = msg;
+        };
+        const pollDisputeRecheck = async (jobId) => {
+          try {
+            const res = await fetch("/api/submit/status?id=" + encodeURIComponent(jobId), { cache: "no-store" });
+            const st = await res.json();
+            if (!res.ok) return;
+            if (st.status === "queued" || st.status === "running") {
+              setTimeout(() => pollDisputeRecheck(jobId), 3000);
+            } else if (st.status === "done") {
+              showToast("Blind re-check finished", "Reloading updated audit report…", "PASS", { ttl: 2400 });
+              setTimeout(() => location.reload(), 650);
+            }
+          } catch { /* Non-fatal: dispute is already persisted. */ }
+        };
+        disputeBtn.addEventListener("click", () => setDisputeOpen(disputeDrawer.dataset.open !== "true"));
+        disputeClose?.addEventListener("click", () => setDisputeOpen(false));
+        disputeComment.addEventListener("input", () => {
+          disputeCount.textContent = `${disputeComment.value.length} / 500`;
+        });
+        disputeForm.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          if (disputeInFlight) return;
+          const comment = (disputeComment.value || "").trim();
+          const locationVal = ($("disputeLoc").value || "").trim();
+          const category = $("disputeCat").value;
+          const website = $("disputeWebsite").value || "";
+          if (comment.length < 10) {
+            setDisputeMsg("Please include at least 10 characters explaining what looks wrong.", "bad");
+            disputeComment.focus();
+            return;
+          }
+          if (locationVal && !/^[A-Za-z0-9_./:-]{1,180}$/.test(locationVal)) {
+            setDisputeMsg("Location must be a plain file path or file:line reference (no spaces).", "bad");
+            $("disputeLoc").focus();
+            return;
+          }
+          disputeInFlight = true;
+          disputeSubmitBtn.disabled = true;
+          disputeSubmitBtn.textContent = "Submitting…";
+          setDisputeMsg("Submitting dispute…");
+          try {
+            const res = await fetch("/api/dispute", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                repo_key: d.repo_key,
+                category,
+                location: locationVal,
+                comment,
+                website,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              disputeInFlight = false;
+              disputeSubmitBtn.disabled = false;
+              disputeSubmitBtn.textContent = "Submit dispute";
+              setDisputeMsg(data.error || ("Dispute rejected (HTTP " + res.status + ")"), "bad");
+              showToast("Dispute rejected", data.error || ("HTTP " + res.status), "WARN");
+              return;
+            }
+            pulseButtonOk(disputeSubmitBtn, "Submitted");
+            setDisputeMsg(data.message || "Dispute logged for maintainer review.", "ok");
+            showToast("Dispute logged", data.message || "", "PASS", { ttl: 5000 });
+            if (data.recheck_triggered && data.recheck_job_id && !String(data.recheck_job_id).startsWith("merge-")) {
+              pollDisputeRecheck(data.recheck_job_id);
+            }
+          } catch (err) {
+            disputeInFlight = false;
+            disputeSubmitBtn.disabled = false;
+            disputeSubmitBtn.textContent = "Submit dispute";
+            setDisputeMsg("Could not submit dispute (" + err.message + ").", "bad");
+            showToast("Dispute failed", err.message, "FAIL");
+          }
+        });
+      }
       const refreshBtn = $("refreshBtn");
       if (refreshBtn && !refreshBtn.disabled) {
         let refreshInFlight = false;

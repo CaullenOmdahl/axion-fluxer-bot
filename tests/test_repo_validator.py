@@ -921,7 +921,7 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
         # Vendor-name logger tables (`0x1002 => "AMD"`, `0x8086 => "Intel"`) must not grant Intel support.
         # Optional `nvprofile.rs` (`NvAPI_DRS_SetSetting`) must NOT mark the engine NVIDIA-locked or
         # downgrade AMD support to `partial`.
-        self.assertEqual(report.compatibility["v"], 5)
+        self.assertEqual(report.compatibility["v"], 6)
         self.assertEqual(report.compatibility["os"], {"windows": "native", "linux": "wrapper", "macos": "none"})
         self.assertEqual(report.compatibility["gpus"], {"nvidia": "targeted", "amd": "targeted", "intel": "unverified", "apple": "none"})
         self.assertFalse(report.compatibility["shader_pipeline"]["nvidia_lock"])
@@ -950,7 +950,7 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
             {
                 "src/d3d.rs": 'fn init() { D3D12CreateDevice(0); let _ = "CreateWindowExW"; }',
                 "src/presentation/upscale/nr/runtime.rs": 'fn init(vendor_id: u32) { if vendor_id != 0x10de { return; } }',
-                "src/translate.rs": 'fn rdna() { let _ = "RDNA4"; }',
+                "src/translate.rs": 'fn amd_backend() { let _ = "VK_DRIVER_ID_AMD_PROPRIETARY"; }',
                 "launcher-web/frontend/js/i18n/de.js": "'Uses DLSS Ray Reconstruction. NVIDIA RTX only.': 'Nur NVIDIA RTX.',",
             },
         )
@@ -1010,7 +1010,7 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         c = noisy.compatibility
-        self.assertEqual(c["v"], 5)
+        self.assertEqual(c["v"], 6)
         self.assertEqual(c["apis"], ["D3D12"])
         self.assertEqual(c["os"], {"windows": "native", "linux": "none", "macos": "none"})
         self.assertEqual(c["gpus"], {"nvidia": "unverified", "amd": "unverified", "intel": "unverified", "apple": "none"})
@@ -1049,12 +1049,12 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
                 "crates/gpu/src/d3d.rs": (
                     'fn init() { D3D12CreateDevice(0); let _ = "NvAPI"; let _ = "nvngx_dlss.dll"; let _ = "libxess.dll"; }\n'
                 ),
-                "crates/gpu/src/shader.rs": "fn emit(n: Shader) { format_inst(n.wave64); }\n",
+                "crates/gpu/src/shader.rs": 'const HLSL: &str = "[WaveSize(64)] void main() {}";\n',
                 "crates/gpu/src/arc.rs": "pub fn arc_hint() {}\n",
             },
         )
         wc = w64_only.compatibility
-        self.assertEqual(wc["v"], 5)
+        self.assertEqual(wc["v"], 6)
         self.assertTrue(wc["shader_pipeline"]["wave64_only"])
         self.assertEqual(wc["gpus"], {"nvidia": "none", "amd": "targeted", "intel": "none", "apple": "none"})
         self.assertIn("Wave64-only", wc["notes"][0])

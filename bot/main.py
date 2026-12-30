@@ -129,6 +129,8 @@ class AxionBot:
         self.tools = ToolExecutor(
             self.fluxer, self.memory, self.repo, self.admin, cfg.github_repo, cfg.github_token,
             self.deepseek.search_web,
+            validator=self.validator,
+            deepseek=self.deepseek,
         )
         # Keyed by (channel, person): nobody can confirm someone else's request.
         self._pending: dict[tuple[str, str], Pending] = {}
@@ -1673,7 +1675,13 @@ async def _amain() -> None:
 
     web_server = None
     if os.environ.get("WEB_DASHBOARD_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
-        web_server = await start_web_dashboard(bot.memory, validator=bot.validator, deepseek=bot.deepseek)
+        web_server = await start_web_dashboard(
+            bot.memory,
+            validator=bot.validator,
+            deepseek=bot.deepseek,
+            fluxer=bot.fluxer,
+            mod_log_channel_id=cfg.mod_log_channel_id,
+        )
 
     resume_task = asyncio.create_task(bot.resume_pending_validations())
     gw_task = asyncio.create_task(bot.fluxer.run_gateway(bot.handle_event))
