@@ -386,6 +386,10 @@ REFERENCE_REPOS: tuple[tuple[str, str], ...] = (
     ("hyphenn", "fxceless/victory-fork"),
     ("Larp", "larp-more-better/larp-more-better"),
     ("Vodka", "skuza-oss/vodka"),
+    ("Vodka Continued", "https://git.gtahub.st/clemesbot1/vodka-continued"),
+    ("Hustler (CoinTosser)", "https://git.gtahub.st/skodar/CoinTosser"),
+    ("Darner", "https://git.gtahub.st/TrustNo1/Darner"),
+    ("LarpSandwich Native", "https://git.gtahub.st/LarpSandwich/LarpSandwich_Native"),
     ("Leonida", "ItsNotRexed/Leonida"),
     ("xcl", "ivall/xcl"),
     ("Xbox2Windows", "R0Y00/Xbox2Windows"),
@@ -458,19 +462,31 @@ _REPLACEMENT_IGNORE_PARTS: tuple[str, ...] = (
 )
 
 
+# Non-runtime source trees (unit/integration tests, benchmarks, examples, fixtures, and UI locale
+# translation tables) excluded from unique-code % so only runnable production engine code counts.
+_NON_RUNTIME_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|benches|benchmarks?|examples?|fixtures?|testdata|mocks?|"
+    r"locales?|i18n|l10n|translations?)/"
+    r"|(?:_tests?|\.tests?|\.specs?)\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|cc|cpp|c|h|hpp|go|zig|cs|swift|mm|m)$"
+    r"|(?:^|/)(?:tests?\.rs|test_[^/]+\.py|[^/]+_test\.go)$"
+    r"|(?:^|/)(?:i18n|l10n|translations?|locales?)\.(?:rs|ts|js|py)$",
+    re.IGNORECASE,
+)
+
+
 def _is_vendored_path(path: str) -> bool:
     return bool(_VENDORED_DIR_RE.search(path))
 
 
 def _is_overlap_excluded_path(path: str) -> bool:
-    # INVARIANT (engine-only-lineage): exclude vendored third-party libraries, shader source files
-    # (`.hlsl`/`.glsl`/`.wgsl`/etc. — frequently generated/decompiled dumps rather than handwritten
-    # engine code), and replacement-asset dumps from code-lineage overlap & unique-code % so
-    # generated shader trees never inflate novelty or hijack engine pedigree.
+    # INVARIANT (runnable-engine-only-lineage): exclude vendored third-party libraries, shader
+    # dumps, replacement-asset trees, unit/integration test suites, benchmarks/examples, and UI
+    # translation dictionaries so unique-code % measures strictly runnable production code.
     lower = path.lower()
     return bool(
         _VENDORED_DIR_RE.search(path)
         or _REPLACEMENT_OVERLAP_DIR_RE.search(path)
+        or _NON_RUNTIME_PATH_RE.search(path)
         or lower.endswith(_SHADER_SOURCE_EXTS)
     )
 
@@ -524,6 +540,8 @@ def _facts_recompute_digest() -> str:
         ",".join(_SHADER_SOURCE_EXTS),
         _REPLACEMENT_OVERLAP_DIR_RE.pattern,
         _REPLACEMENT_ASSET_DIR_RE.pattern,
+        _NON_RUNTIME_PATH_RE.pattern,
+        ",".join(f"{l}:{s}" for l, s in REFERENCE_REPOS),
     ]
     snap_dir = Path(__file__).with_name("anchor_snapshots")
     if snap_dir.is_dir():
@@ -1920,9 +1938,62 @@ def _dmca_owner(path: str) -> str:
 
 _CRATE_PREFIX_RE = re.compile(r"(?:^|.+?/)?(crates/|apps/)([a-z0-9]+)-", re.IGNORECASE)
 _IDENT_PREFIX_RE = re.compile(
-    r"\b(?:larp|vodka|boxon|darner|yotikz|clancy|vcrr|bogdy|vx|omega)_",
+    r"\b(?:larp|vodka|boxon|darner|yotikz|clancy|vcrr|bogdy|vx|omega|"
+    r"tequila|hustler|coroq|merlin|kelvaroq|mandy|foxhound|revictory|virage|"
+    r"polka|leila|shotglass|vilocity|absidian|moonshine|shadder|visix|revive|"
+    r"anachronic|cointosser|larpsandwich|prosecco|whiskey|fidelity)_",
     re.IGNORECASE,
 )
+_RUST_INLINE_TEST_MOD_RE = re.compile(
+    r"(?m)^[ \t]*#\[cfg\(test\)\](?:\s*(?:#\[[^\]]*\]|//[^\n]*))*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z0-9_]+\s*\{"
+)
+
+
+def strip_inline_rust_test_mods(text: str) -> str:
+    """Excise brace-balanced `#[cfg(test)] mod <name> { ... }` blocks so inline unit-test suites
+    neither inflate novel LOC nor dilute file-wide upstream match ratios on production modules.
+    """
+    if "#[cfg(test)]" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while True:
+        m = _RUST_INLINE_TEST_MOD_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.start()])
+        i = m.end()
+        depth = 1
+        while i < n and depth > 0:
+            ch = text[i]
+            if ch == "/" and i + 1 < n and text[i + 1] == "/":
+                nl = text.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                ec = text.find("*/", i + 2)
+                i = n if ec < 0 else ec + 2
+                continue
+            if ch == '"':
+                i += 1
+                while i < n:
+                    if text[i] == "\\":
+                        i += 2
+                        continue
+                    if text[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        pos = i
+    return "".join(out)
 
 
 def _normalize_path(path: str) -> str:
@@ -1932,11 +2003,27 @@ def _normalize_path(path: str) -> str:
 
 
 def clean_line_counts(text: str) -> Counter[str]:
-    """Count meaningful source lines, with known fork prefixes normalized."""
+    """Count meaningful runnable source lines (stripping inline `#[cfg(test)]` modules, multiline
+    `/* ... */` block comments, line comments, and structural punctuation), normalizing fork prefixes.
+    """
+    cleaned = strip_inline_rust_test_mods(text)
     counts: Counter[str] = Counter()
-    for raw in text.splitlines():
+    in_block_comment = False
+    for raw in cleaned.splitlines():
         s = raw.strip()
-        if not s or len(s) < 6 or s.startswith(("//", "#", "/*", "*", "*/")):
+        if in_block_comment:
+            if "*/" in s:
+                in_block_comment = False
+                s = s.split("*/", 1)[1].strip()
+            else:
+                continue
+        if s.startswith("/*"):
+            if "*/" in s[2:]:
+                s = s[2:].split("*/", 1)[1].strip()
+            else:
+                in_block_comment = True
+                continue
+        if not s or len(s) < 6 or s.startswith(("//", "#", "*", "*/")):
             continue
         counts[_IDENT_PREFIX_RE.sub("<pkg>_", s)] += 1
     return counts
@@ -3086,6 +3173,7 @@ class PublicRepoValidator:
         if extra_anchors:
             anchor_specs.extend(extra_anchors)
         anchor_specs.extend([
+            ("LarpCity", "larpcity/larp"),
             ("ReVIctory", "ReTerryDavis/ReVIctory"),
             ("Kelvaroq (Archive Rust)", "stellarr-studio/kelvaroq"),
         ])
@@ -3814,14 +3902,19 @@ class PublicRepoValidator:
             )
             has_compat_claim = hasattr(self._cache_store, "has_resumed_once") and self._cache_store.has_resumed_once(compat_claim)
             facts_claim = f"repo-facts-v{repo_facts.FACTS_SCHEMA_VERSION}:{entry.repo_key}:{(wanted_sha or 'head')[:12]}"
-            needs_facts = (
-                self._facts_dir is not None
-                and repo_facts.load_facts(
+            existing_facts = (
+                repo_facts.load_facts(
                     self._facts_dir,
                     norm_key,
                     expected_sha=wanted_sha,
                     dict_bytes=shared_dict_bytes,
-                ) is None
+                )
+                if self._facts_dir is not None
+                else None
+            )
+            needs_facts = (
+                self._facts_dir is not None
+                and (existing_facts is None or existing_facts.version < repo_facts.FACTS_SCHEMA_VERSION)
             )
             has_facts_claim = hasattr(self._cache_store, "has_resumed_once") and self._cache_store.has_resumed_once(facts_claim)
             if not ((needs_compat and not has_compat_claim) or (needs_facts and not has_facts_claim)):
@@ -3870,7 +3963,7 @@ class PublicRepoValidator:
         logger.info("Lightweight metadata & RepoFacts backfill upgraded %d/%d active repo(s)", upgraded, len(targets))
         repo_facts.clear_writer_index(self._facts_dir)
         if upgraded > 0 and self._facts_dir is not None:
-            await self.recompute_all_from_facts_async()
+            await self.recompute_all_from_facts_async(force=True)
         return upgraded
 
     def _load_saved(self, cache_key: str) -> _SavedRun | None:
@@ -4315,24 +4408,37 @@ class PublicRepoValidator:
                     min_thr: float,
                     anchor: _Anchor = anchor,
                     gate: asyncio.Semaphore = diff_sem,
-                ) -> tuple[str, float, int, float]:
+                ) -> tuple[str, float, int, float, int, int]:
                     async with gate:
                         if t_path not in target_text_cache:
                             target_text_cache[t_path] = await _text(target, target_shas[t_path])
                         t_txt = target_text_cache[t_path]
                         if isinstance(anchor.source, anchor_snapshot.AnchorSnapshot):
                             hashed = _hashed_target(t_path)
-                            return (t_path, _shared_line_ratio(hashed, anchor.source.line_counts(r_path)), sz, min_thr)
+                            rc = anchor.source.line_counts(r_path)
+                            ov = sum((hashed & rc).values())
+                            t_tot = sum(hashed.values())
+                            return (t_path, (ov / t_tot) if t_tot else 0.0, sz, min_thr, ov, sum(rc.values()))
                         r_txt = await _text(anchor.source, f"{anchor.commit}:{r_path}")
                     if not t_txt or not r_txt:
-                        return (t_path, 0.0, sz, min_thr)
-                    return (t_path, line_overlap_ratio(t_txt, r_txt), sz, min_thr)
+                        return (t_path, 0.0, sz, min_thr, 0, 0)
+                    tc = clean_line_counts(t_txt)
+                    rc = clean_line_counts(r_txt)
+                    ov = sum((tc & rc).values())
+                    t_tot = sum(tc.values())
+                    return (t_path, (ov / t_tot) if t_tot else 0.0, sz, min_thr, ov, sum(rc.values()))
 
                 results = await asyncio.gather(*(_pair_ratio(tp, rp, sz, thr) for tp, rp, sz, thr in sampled))
-                for t_path, raw_ratio, sz, min_thr in results:
-                    # INVARIANT (boilerplate-noise-floor): non-exact-SHA ratio below threshold
-                    # (0.15 path, 0.20 tail, 0.25 basename) is coincidental boilerplate noise.
-                    ratio = raw_ratio if raw_ratio >= min_thr else 0.0
+                for t_path, raw_ratio, sz, min_thr, ov_lines, r_loc in results:
+                    # INVARIANT (boilerplate-noise-floor + containment-rescue): accept target-ratio
+                    # >= min_thr OR >= 20 shared lines covering >= 35% of the upstream paired file.
+                    passes_containment = (
+                        min_thr <= 0.20
+                        and ov_lines >= repo_facts.CONTAINMENT_MIN_SHARED_LINES
+                        and r_loc > 0
+                        and (ov_lines / r_loc) >= repo_facts.CONTAINMENT_MIN_REF_RATIO
+                    )
+                    ratio = raw_ratio if (raw_ratio >= min_thr or passes_containment) else 0.0
                     if distinctive and ratio < 1.0 and t_path in target_text_cache:
                         hashed = _hashed_target(t_path)
                         t_loc = sum(hashed.values())
@@ -4349,7 +4455,7 @@ class PublicRepoValidator:
                     else:
                         path_sampled_shared += ratio * sz
                         path_sampled_total += sz
-                    if ratio >= 0.15:
+                    if ratio > 0.0:
                         shared_mod_files += 1
                         if ratio > anchor_file_ratios.get(t_path, 0.0):
                             anchor_file_ratios[t_path] = ratio

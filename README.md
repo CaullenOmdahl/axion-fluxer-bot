@@ -66,25 +66,26 @@ Calibrated to public Nov–Dec 2026 `github/dmca` notices. Starts at `0/100` (cl
   - SDK/codename/header path fingerprints (`d3d12_xs.h`, `xg_xs.h`, `dstorage_xs.h`, `gdkx`, `scarlett`, etc., skipping clean-room `.rs`, `.py`, `.ts`, `.js`, `.go`, `.zig`, `.md` sources): **`+15` (`WARN`-only)**.
   - Grouped prebuilt host binaries, compiled shaders, or archives (`.dll`, `.exe`, `.dxil`, `.spv`, `.zip`, etc. — exempting synthetic test/benchmark shaders and compiled shaders paired with matching source in-tree) or opaque `.bin` data tables (exempting benign UI font/glyph/icon/palette `.bin` files): **`+10` (`WARN`-only)**.
 
-#### 3. Engine-Only Codebase Overlap, Genealogy (`v3` Composition) & `RepoFacts` v3 (`bot/lineage.py`, `bot/repo_facts.py`)
+#### 3. Runnable-Engine Codebase Overlap, Genealogy (`v3` Composition) & `RepoFacts` v4 (`bot/lineage.py`, `bot/repo_facts.py`)
 
-- Compares actual engine source files (`8 MiB` per-file ceiling) against the **Core Family & Branch Backbone**:
+- Compares **strictly runnable production engine source lines** (`8 MiB` per-file ceiling, meaningful-LOC weighted, intra-repo duplicate SHAs collapsed) against the **Core Family & Branch Backbone**:
   - **VIctory** (`Marvisak/VIctory`) → **hyphenn** (`fxceless/victory-fork`) → **ReVIctory** (`ReTerryDavis/ReVIctory`)
-  - **VIctory** → **Larp** (`larp-more-better/larp-more-better` / `larpcity/larp`) → **Vodka** (`skuza-oss/vodka`) & **Kelvaroq** (`fablinoo/kelvaroq`, sibling of Vodka under Larp)
+  - **VIctory** → **Larp** (`larp-more-better/larp-more-better` / `larpcity/larp`) → **Vodka** (`skuza-oss/vodka` & **Vodka Continued**) → **Hustler (CoinTosser)** (`skodar/CoinTosser`) → **Darner** (`TrustNo1/Darner`) & **LarpSandwich Native** (`LarpSandwich/LarpSandwich_Native`)
+  - **VIctory** → **Larp** → **Kelvaroq** (`fablinoo/kelvaroq`, sibling of Vodka under Larp)
   - **Leonida** (`ItsNotRexed/Leonida`)
   - **xcl** (`ivall/xcl` / `xcl-dev/xcl`)
   - **Xbox2Windows** (`R0Y00/Xbox2Windows`)
   - **TuxBox** (`brcly/TuxBox`)
   - **Kelvaroq (Archive Rust)** (`stellarr-studio/kelvaroq`)
   - Plus any **advertised upstream fork parent** and persistent custom `!anchor` repositories.
-- **Engine-only exclusions:** Excludes both vendored third-party directories (`third_party/`, `vendor/`, `external/`, `deps/`, `node_modules/`, etc.) and prebuilt/generated replacement-shader/asset dump trees (`shaders/replace/`, `shaders/disabled/`, `shader-replace/`, `asset-replace/`, etc.) so multi-megabyte shader dumps never hijack runtime engine pedigree.
+- **Runnable-code-only exclusions:** Excludes non-code/docs (`README.md`, manifests, assets), all line and multiline `/* ... */` comments, shader files (`.hlsl`, `.glsl`, `.wgsl`, `.metal`, `.comp`, `.vert`, `.frag`, `.slang`), vendored third-party directories (`third_party/`, `vendor/`, `external/`, `deps/`, `node_modules/`), replacement-asset directories, test/benchmark/example suites (`tests/`, `benches/`, `*_tests.rs`, `*.test.ts`, plus brace-balanced inline Rust `#[cfg(test)] mod ... { ... }` blocks), and UI translation tables (`locales/`, `i18n/`).
 - **Matching & `v3` 100% composition:**
   - Exact Git blob SHAs count as `100%` shared.
-  - Modified files match by normalized path (handling nested subtrees and renamed crate prefixes, **`>= 15%`** line threshold) and unique non-generic basename fallback for moved files (**`>= 25%`** threshold), ignoring blank lines, comments, and bare `{}` syntax (top 40 largest modified files fetched during live scans; full source tree fingerprinted in `RepoFacts`).
+  - Modified files match by normalized path (**`>= 15%`** threshold), unique `src/<subdir>/...` or `<parent>/<file>` tail path (**`>= 20%`** threshold), upstream-containment rescue (**`>= 20` shared lines covering `>= 35%` of the upstream file**), unique non-generic basename fallback (**`>= 25%`** threshold), and anchor-wide distinctive-line corpus matching (**`df <= 3`**, **`>= 30%`** threshold) for split, merged, or completely renamed modules.
   - Produces an exclusive, non-double-counted **100% per-generation `v3` composition** where `Original code % == round(novel_pct, 1)`. Repositories with `5%–14.9%` overlap are classified as **Partial overlap** (never mislabeled **Independent / Clean-Room**).
-- **Offline `AnchorSnapshot` & persistent `RepoFacts` v3 (`RF03`):**
-  - Built-in anchors that are no longer online are compared through saved line hashes (`bot/anchor_snapshot.py`), which hold zero source code.
-  - Audited commits persist compact binary **`RepoFacts` v3** files (`.rf3` delta-varint line-ID counts backed by a shared append-only 8-byte `blake2b` dictionary `line_dict.bin`, holding zero raw source text), allowing `recompute_all_from_facts_async()` to recompute the entire ledger in seconds after rule, weight, anchor, or lineage updates with **zero Git clones, zero forge API calls, and zero LLM calls**.
+- **Offline `AnchorSnapshot` & persistent `RepoFacts` v4 (`RF03` framing):**
+  - Built-in anchors (including offline/archived upstreams) are compared through saved line hashes (`bot/anchor_snapshot.py`), which hold zero source code.
+  - Audited commits persist compact binary **`RepoFacts` v4** files (`.rf3` delta-varint line-ID counts backed by a shared append-only 8-byte `blake2b` dictionary `line_dict.bin`, holding zero raw source text), allowing `recompute_all_from_facts_async()` to recompute the entire ledger in seconds after rule, weight, anchor, or lineage updates with **zero Git clones, zero forge API calls, and zero LLM calls**.
 
 #### 4. Whole-Repo Trust Surface, Release Provenance & Platform Compatibility (`v5`, `bot/platform_compat.py`)
 

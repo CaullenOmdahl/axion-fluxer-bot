@@ -31,7 +31,8 @@ from . import lineage as _lineage
 
 logger = logging.getLogger("axion.repo_facts")
 
-FACTS_SCHEMA_VERSION = 3
+FACTS_SCHEMA_VERSION = 4
+_SUPPORTED_FACTS_VERSIONS = (3, 4)
 _RF3_MAGIC = b"RF03"
 MIN_FREE_DISK_BYTES = 64 * 1024 * 1024
 _MAX_FINGERPRINT_CHARS = 8_388_608  # Match anchor_snapshot.py & repo_validator.py 8 MiB ceiling.
@@ -56,6 +57,9 @@ CORPUS_MIN_ANCHOR_FILES = 10
 CORPUS_MIN_TARGET_LINES = 8
 CORPUS_MIN_SHARED_HITS = 6
 CORPUS_MIN_RATIO = 0.30
+# Upstream-containment rescue for path/tail-paired files that grew larger in a fork.
+CONTAINMENT_MIN_SHARED_LINES = 20
+CONTAINMENT_MIN_REF_RATIO = 0.35
 _FALLBACK_BYTES_PER_LOC = 45
 
 
@@ -134,6 +138,7 @@ class RepoFacts:
     # path -> [blob_sha, size_bytes, encoded_rf3_bytes | joined_16char_line_hashes]
     source_files: dict[str, list[Any]]
     _dict_bytes: bytes = b""
+    version: int = FACTS_SCHEMA_VERSION
     _distinctive_cache: frozenset[str] | None = None
 
     def line_counts(self, path: str) -> Counter[str]:
@@ -563,8 +568,9 @@ def load_facts(
         if blob_start > len(framed):
             return None
         data = json.loads(framed[8:blob_start].decode("utf-8"))
-        if not isinstance(data, dict) or data.get("version") != FACTS_SCHEMA_VERSION:
+        if not isinstance(data, dict) or data.get("version") not in _SUPPORTED_FACTS_VERSIONS:
             return None
+        file_ver = int(data.get("version") or 3)
         sha = str(data.get("head_sha") or "")
         if expected_sha and sha and sha.lower() != expected_sha.strip().lower():
             return None
@@ -590,6 +596,7 @@ def load_facts(
             tree_paths=list(data.get("tree_paths") or []),
             source_files=src_map,
             _dict_bytes=loaded_dict,
+            version=file_ver,
         )
     except Exception as exc:
         logger.warning("Unreadable RepoFacts %s: %s", path.name, exc)
@@ -760,8 +767,17 @@ def compute_overlap_from_facts(
             if ref_orig:
                 r_counts = src.line_counts(ref_orig)
                 if r_counts:
-                    paired = _shared_line_ratio(t_counts, r_counts)
-                    if paired >= min_ratio:
+                    shared_lines = sum((t_counts & r_counts).values())
+                    paired = shared_lines / t_loc
+                    r_loc = sum(r_counts.values())
+                    # Accept either target-ratio >= min_ratio OR upstream-containment rescue
+                    # (>= 20 shared lines AND >= 35% of the upstream file sits inside a grown fork file).
+                    if paired >= min_ratio or (
+                        min_ratio <= 0.20
+                        and shared_lines >= CONTAINMENT_MIN_SHARED_LINES
+                        and r_loc > 0
+                        and (shared_lines / r_loc) >= CONTAINMENT_MIN_REF_RATIO
+                    ):
                         best_ratio = paired
 
             # Corpus fallback/upgrade for renamed, split, or merged files across arbitrary paths.

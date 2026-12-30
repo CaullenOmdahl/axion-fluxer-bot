@@ -324,13 +324,25 @@ def test_compute_overlap_excludes_vendored_and_generic_basenames(tmp_path: Path)
     assert novel_pct == 100.0
 
 
-def test_anchor_snapshot_larp_slug_fallback() -> None:
+def test_anchor_snapshot_larp_slug_fallback(tmp_path: Path, monkeypatch) -> None:
+    import gzip
     from bot import anchor_snapshot
 
-    if (anchor_snapshot.SNAPSHOT_DIR / "larpcity__larp.json.gz").is_file():
+    if (anchor_snapshot.SNAPSHOT_DIR / "larp-more-better__larp-more-better.json.gz").is_file():
+        direct = anchor_snapshot.load("larp-more-better/larp-more-better")
+        assert direct is not None
+        assert direct.slug.lower() == "larp-more-better/larp-more-better"
+    elif (anchor_snapshot.SNAPSHOT_DIR / "larpcity__larp.json.gz").is_file():
         snap = anchor_snapshot.load("larp-more-better/larp-more-better")
         assert snap is not None
         assert snap.slug.lower() == "larpcity/larp"
+
+    # Also verify `_SLUG_FALLBACKS` deterministically when only `larpcity__larp.json.gz` is present.
+    with gzip.open(tmp_path / "larpcity__larp.json.gz", "wt", encoding="utf-8") as handle:
+        json.dump({"version": 1, "slug": "larpcity/larp", "commit": "c0", "files": {}}, handle)
+    monkeypatch.setattr(anchor_snapshot, "SNAPSHOT_DIR", tmp_path)
+    fb = anchor_snapshot.load("larp-more-better/larp-more-better")
+    assert fb is not None and fb.slug == "larpcity/larp"
 
 
 def test_save_facts_from_source_matches_save_facts(tmp_path: Path) -> None:
@@ -812,3 +824,120 @@ def test_loc_weighting_sha_dedupe_tail_paths_and_corpus_splits(tmp_path: Path) -
     assert shared_files == 3
     assert abs(shared_pct - 71.25) < 0.5
     assert novel_pct is not None and abs(novel_pct - 28.75) < 0.5
+
+
+def test_runnable_code_only_strips_tests_comments_locales_and_rescues_containment(tmp_path: Path) -> None:
+    """Ensure ONLY runnable production code counts toward unique-code %:
+    - `README.md`, multiline `/* ... */` block comments, `tests/`, `*_tests.rs`, `*.test.ts`,
+      `locales/*.ts`, and inline `#[cfg(test)] mod tests { ... }` blocks are completely excluded.
+    - `tequila_` / `hustler_` fork prefixes normalize to `<pkg>_`.
+    - Upstream-containment rescue (`>= 20` shared lines covering `>= 35%` of upstream file) credits
+      inherited base files even when a fork appends many new production lines around them.
+    - Custom-host snapshot slugs (`https://git.gtahub.st/skodar/CoinTosser`) and lineage nodes resolve.
+    """
+    from bot import anchor_snapshot, lineage
+    from bot.repo_validator import _is_overlap_excluded_path, clean_line_counts
+
+    assert anchor_snapshot._file_for("https://git.gtahub.st/skodar/CoinTosser").name == "skodar__cointosser.json.gz"
+    assert lineage.anchor_to_node("Darner", "https://git.gtahub.st/TrustNo1/Darner") == "darner"
+    assert lineage.anchor_to_node("Hustler (CoinTosser)", "skodar/CoinTosser") == "cointosser"
+    assert lineage.anchor_to_node("LarpSandwich Native", "LarpSandwich/LarpSandwich_Native") == "larpsandwich"
+
+    for non_rt in (
+        "tests/integration.rs",
+        "crates/foo/src/buffers_tests.rs",
+        "launcher/src/ui.test.ts",
+        "launcher/src/locales/zh-CN.ts",
+        "native/crates/foo/src/tests.rs",
+    ):
+        assert _is_overlap_excluded_path(non_rt), non_rt
+
+    sample_rs = """
+    /*
+       Multi-line prose block comment WITHOUT leading asterisks on interior lines
+       that must never be counted as runnable source code!
+    */
+    pub fn tequila_upload_ring(slot: usize) -> usize { slot + 1 }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn massive_test_suite_should_not_count() {
+            let x = tequila_upload_ring(41);
+            assert_eq!(x, 42);
+        }
+    }
+
+    pub fn hustler_commit_batch(n: u32) -> u32 { n * 2 }
+    """
+    cleaned = clean_line_counts(sample_rs)
+    assert sum(cleaned.values()) == 2
+    assert all("massive_test_suite" not in line and "Multi-line prose" not in line for line in cleaned)
+    assert any("<pkg>_upload_ring" in line for line in cleaned)
+    assert any("<pkg>_commit_batch" in line for line in cleaned)
+
+    # Verify containment rescue + inline test stripping in `compute_overlap_from_facts`:
+    facts_dir = tmp_path / "repo_facts"
+    anc_base = "\n".join(f"pub fn darner_buf_slot_{i}(v: u64) -> u64 {{ v + {i} }}" for i in range(40))
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="git.gtahub.st/trustno1/darner",
+        head_sha="d1",
+        tree_paths=["native/crates/darner-pc/src/render/buffers.rs"],
+        source_blobs=[("native/crates/darner-pc/src/render/buffers.rs", "sha_d_buf", len(anc_base))],
+        repo_files=_DummyRepoFiles({"native/crates/darner-pc/src/render/buffers.rs": anc_base}),
+    )
+
+    # Target keeps 20/40 lines of Darner's `buffers.rs` (50% of upstream >= 35% containment!),
+    # adds 180 genuinely new prod lines (so target ratio is 20/200 = 10% < 20% tail floor),
+    # AND appends 500 lines of `#[cfg(test)] mod tests` + `locales/fr.ts` + `README.md`!
+    tgt_prod = "\n".join(
+        [f"pub fn tequila_buf_slot_{i}(v: u64) -> u64 {{ v + {i} }}" for i in range(20)]
+        + [f"pub fn brand_new_staging_logic_{i}(x: usize) -> usize {{ x ^ {i} }}" for i in range(180)]
+    )
+    tgt_inline_tests = (
+        "\n#[cfg(test)]\nmod tests {\n"
+        + "\n".join(f"    fn unit_test_case_{i}() {{ assert_eq!({i}, {i}); }}" for i in range(500))
+        + "\n}\n"
+    )
+    tgt_full_rs = tgt_prod + tgt_inline_tests
+    locale_ts = "\n".join(f"export const STR_{i} = 'French translation string {i}';" for i in range(300))
+
+    repo_facts.save_facts(
+        facts_dir,
+        repo_key="github.com/example/fork-with-tests",
+        head_sha="f1",
+        tree_paths=[
+            "README.md",
+            "native/crates/tequila-pc/src/render/buffers.rs",
+            "launcher/src/locales/fr.ts",
+            "native/crates/tequila-pc/src/render/buffers_tests.rs",
+        ],
+        source_blobs=[
+            ("native/crates/tequila-pc/src/render/buffers.rs", "sha_t_buf", len(tgt_full_rs)),
+            ("launcher/src/locales/fr.ts", "sha_fr", len(locale_ts)),
+            ("native/crates/tequila-pc/src/render/buffers_tests.rs", "sha_btest", len(tgt_inline_tests)),
+        ],
+        repo_files=_DummyRepoFiles({
+            "native/crates/tequila-pc/src/render/buffers.rs": tgt_full_rs,
+            "launcher/src/locales/fr.ts": locale_ts,
+            "native/crates/tequila-pc/src/render/buffers_tests.rs": tgt_inline_tests,
+        }),
+    )
+
+    darner = repo_facts.load_facts(facts_dir, "git.gtahub.st/trustno1/darner")
+    tgt = repo_facts.load_facts(facts_dir, "github.com/example/fork-with-tests")
+    assert darner is not None and tgt is not None and tgt.version == 4
+
+    matches, novel_pct, _breakdown = repo_facts.compute_overlap_from_facts(
+        tgt,
+        [("Darner", "TrustNo1/Darner", darner)],
+        target_slug="example/fork-with-tests",
+    )
+    # Only the 200 runnable prod lines count (500 inline test lines, 300 locale lines, separate test file all stripped),
+    # and containment rescue credits the 20 inherited Darner lines -> 20/200 = 10.0% shared, 90.0% novel!
+    assert len(matches) == 1
+    assert matches[0][0] == "Darner"
+    assert abs(matches[0][4] - 10.0) < 0.2
+    assert novel_pct is not None and abs(novel_pct - 90.0) < 0.2

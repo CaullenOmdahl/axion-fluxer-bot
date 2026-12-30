@@ -35,8 +35,19 @@ def line_key(line: str) -> str:
     return hashlib.blake2b(line.encode("utf-8", "replace"), digest_size=8).hexdigest()
 
 
+def _norm_snapshot_slug(slug: str) -> str:
+    s = (slug or "").strip().rstrip("/").removesuffix(".git")
+    for prefix in ("https://", "http://"):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix) :]
+            if "/" in s:
+                s = s.split("/", 1)[1]
+            break
+    return s.strip("/")
+
+
 def _file_for(slug: str) -> Path:
-    return SNAPSHOT_DIR / (slug.lower().replace("/", "__") + ".json.gz")
+    return SNAPSHOT_DIR / (_norm_snapshot_slug(slug).lower().replace("/", "__") + ".json.gz")
 
 
 class AnchorSnapshot:
@@ -114,8 +125,8 @@ def load(slug: str) -> AnchorSnapshot | None:
 
 
 def build(clone: str, slug: str) -> Path:
-    """Fingerprint the committed files of a local clone."""
-    from .repo_validator import _is_source_file, clean_line_counts
+    """Fingerprint the committed runnable source files of a local clone."""
+    from .repo_validator import _is_overlap_excluded_path, _is_source_file, clean_line_counts
 
     git = ["git", "-C", clone]
     commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
@@ -127,10 +138,8 @@ def build(clone: str, slug: str) -> Path:
         if kind != "blob":
             continue
         keys = ""
-        if _is_source_file(path):
+        if _is_source_file(path) and not _is_overlap_excluded_path(path):
             text = subprocess.check_output([*git, "cat-file", "blob", sha]).decode("utf-8", "replace")
-            # Do not truncate at 1 MiB: live git comparisons read full multi-MB replacement HLSL/C
-            # files, so truncating offline snapshots caused live anchors to outscore offline ones.
             keys = "".join(line_key(line) for line in clean_line_counts(text[:8_388_608]).elements())
         files[path] = [sha, keys]
     SNAPSHOT_DIR.mkdir(exist_ok=True)
