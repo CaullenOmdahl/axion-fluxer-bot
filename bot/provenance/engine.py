@@ -590,47 +590,21 @@ def compute_provenance_for_repo(
             _upgrade_ev(rid, "blob_exact")
             _record_upper(rid, obs, push_ts, o_algo, c_sha)
 
-    # 2. Inverted dual-channel `kgram_index` lookup (channel 0 `raw` OR channel 1 `norm`) -> colinear match ONCE!
-    def _query_kgram_candidates(
-        p: sqlite3.Connection,
-        raw_hashes: list[int],
-        norm_hashes: list[int],
-    ) -> dict[tuple[str, str], tuple[list[WinnowSpan], list[WinnowSpan], list[tuple[str, str, int, int | None]]]]:
-        raw_counts: Counter[int] = Counter()
-        norm_counts: Counter[int] = Counter()
-        for ch, hlist, bucket in ((0, raw_hashes, raw_counts), (1, norm_hashes, norm_counts)):
-            if not hlist:
-                continue
-            for i in range(0, len(hlist), 400):
-                chunk = hlist[i : i + 400]
-                q = ",".join("?" * len(chunk))
-                rows = p.execute(
-                    f"""
-                    SELECT blob_id, COUNT(*) AS cnt
-                    FROM kgram_index
-                    WHERE fp_version = ? AND channel = ? AND hash64 IN ({q})
-                    GROUP BY blob_id
-                    """,
-                    [FP_VERSION, ch, *chunk],
-                ).fetchall()
-                for bid, cnt in rows:
-                    bucket[int(bid)] += int(cnt)
+    # 2. Inverted dual-channel `kgram_index` lookup (channel 0 `raw` OR channel 1 `norm`) over ONE shared RO connection
+    # with in-memory `blob_id` unpack cache and top-64 candidate cap per target file.
+    def _run_kgram_matching(p: sqlite3.Connection) -> None:
+        blob_cache: dict[int, tuple[str, str, list[WinnowSpan], list[WinnowSpan], list[tuple[str, str, int, int | None]]] | None] = {}
 
-        survivors = sorted(
-            {bid for bid, cnt in raw_counts.items() if cnt >= MIN_CONTIGUOUS_RUN_M}
-            | {bid for bid, cnt in norm_counts.items() if cnt >= MIN_CONTIGUOUS_RUN_M}
-        )
-        if not survivors:
-            return {}
-
-        result: dict[tuple[str, str], tuple[list[WinnowSpan], list[WinnowSpan], list[tuple[str, str, int, int | None]]]] = {}
-        for bid in survivors:
+        def _get_blob(bid: int):
+            if bid in blob_cache:
+                return blob_cache[bid]
             brow = p.execute(
                 "SELECT oid_algo, blob_sha, raw_winnow_spans, norm_winnow_spans FROM blobs WHERE blob_id = ? AND fp_version = ?",
                 (bid, FP_VERSION),
             ).fetchone()
             if brow is None:
-                continue
+                blob_cache[bid] = None
+                return None
             o_algo, bsha = str(brow[0]), str(brow[1])
             occs = p.execute(
                 """
@@ -645,59 +619,108 @@ def compute_provenance_for_repo(
                 for r in occs
                 if (str(r[0]), o_algo, str(r[1])) in active_commit_by_repo
             ]
-            if active_occs:
-                result[(o_algo, bsha)] = (
-                    unpack_spans(brow[2]),
-                    unpack_spans(brow[3]),
-                    active_occs,
-                )
-        return result
+            if not active_occs:
+                blob_cache[bid] = None
+                return None
+            val = (o_algo, bsha, unpack_spans(brow[2]), unpack_spans(brow[3]), active_occs)
+            blob_cache[bid] = val
+            return val
 
-    for tf in target_files:
-        t_path = tf["path"]
-        t_tok = tf["token_count"]
-        t_raw = tf["raw_spans"]
-        t_norm = tf["norm_spans"]
-        raw_q = list({u64_to_i64(s.hash64) for s in t_raw if s.hash64 not in raw_stoplist})
-        norm_q = list({u64_to_i64(s.hash64) for s in t_norm if s.hash64 not in norm_stoplist})
-        if not raw_q and not norm_q:
-            continue
-        cands = store.run_read_provenance(lambda p, rq=raw_q, nq=norm_q: _query_kgram_candidates(p, rq, nq))
-        for (o_algo, bsha), (r_raw, r_norm, active_occs) in cands.items():
-            # Content-addressed: match target file against candidate `blob_sha` ONCE, then fan out to all repos holding it!
-            raw_iv = match_colinear_spans(t_raw, r_raw, stoplist=raw_stoplist)
-            norm_iv = match_colinear_spans(t_norm, r_norm, stoplist=norm_stoplist)
-            combined = merge_intervals(raw_iv + norm_iv, max_len=t_tok)
-            if not combined:
+        for tf in target_files:
+            t_path = tf["path"]
+            t_tok = tf["token_count"]
+            t_raw = tf["raw_spans"]
+            t_norm = tf["norm_spans"]
+            raw_q = list({u64_to_i64(s.hash64) for s in t_raw if s.hash64 not in raw_stoplist})
+            norm_q = list({u64_to_i64(s.hash64) for s in t_norm if s.hash64 not in norm_stoplist})
+            if not raw_q and not norm_q:
                 continue
-            for rid, c_sha, obs, push_ts in active_occs:
-                if (rid, t_path) in exact_matched_pairs:
-                    continue
-                peer_file_intervals[rid][t_path].extend(combined)
-                _upgrade_ev(rid, "kgram_dual")
-                _record_upper(rid, obs, push_ts, o_algo, c_sha)
 
-    # 3. Legacy v1 `line_multiset` fallback (strictly filtered by `V1_LINE_MAX_DOC_FREQ <= 3` + O(1) blob set)
+            raw_counts: Counter[int] = Counter()
+            norm_counts: Counter[int] = Counter()
+            for ch, hlist, bucket in ((0, raw_q, raw_counts), (1, norm_q, norm_counts)):
+                if not hlist:
+                    continue
+                for i in range(0, len(hlist), 400):
+                    chunk = hlist[i : i + 400]
+                    q = ",".join("?" * len(chunk))
+                    rows = p.execute(
+                        f"""
+                        SELECT blob_id, COUNT(*) AS cnt
+                        FROM kgram_index
+                        WHERE fp_version = ? AND channel = ? AND hash64 IN ({q})
+                        GROUP BY blob_id
+                        """,
+                        [FP_VERSION, ch, *chunk],
+                    ).fetchall()
+                    for bid, cnt in rows:
+                        bucket[int(bid)] += int(cnt)
+
+            survivor_scores: dict[int, int] = {}
+            for bid, cnt in raw_counts.items():
+                if cnt >= MIN_CONTIGUOUS_RUN_M:
+                    survivor_scores[bid] = max(survivor_scores.get(bid, 0), cnt)
+            for bid, cnt in norm_counts.items():
+                if cnt >= MIN_CONTIGUOUS_RUN_M:
+                    survivor_scores[bid] = max(survivor_scores.get(bid, 0), cnt)
+            if not survivor_scores:
+                continue
+
+            # Keep top 64 highest-overlap candidate blobs per target file (deterministic tie-break by blob_id)
+            top_bids = [
+                bid
+                for bid, _sc in sorted(survivor_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:64]
+            ]
+            for bid in top_bids:
+                cached = _get_blob(bid)
+                if cached is None:
+                    continue
+                o_algo, bsha, r_raw, r_norm, active_occs = cached
+                # Skip if EVERY active repo holding this blob already matched this file via `blob_exact`
+                if all((rid, t_path) in exact_matched_pairs for rid, _, _, _ in active_occs):
+                    continue
+                raw_iv = match_colinear_spans(t_raw, r_raw, stoplist=raw_stoplist)
+                norm_iv = match_colinear_spans(t_norm, r_norm, stoplist=norm_stoplist)
+                combined = merge_intervals(raw_iv + norm_iv, max_len=t_tok)
+                if not combined:
+                    continue
+                for rid, c_sha, obs, push_ts in active_occs:
+                    if (rid, t_path) in exact_matched_pairs:
+                        continue
+                    peer_file_intervals[rid][t_path].extend(combined)
+                    _upgrade_ev(rid, "kgram_dual")
+                    _record_upper(rid, obs, push_ts, o_algo, c_sha)
+
+    store.run_read_provenance(_run_kgram_matching)
+
+    # 3. Legacy v1 `line_multiset` fallback (inverted distinctive-line index: O(hits), NOT O(F_target * S * F_snap)!)
     if v1_snapshots:
-        v1_prepared: list[tuple[str, LoadedV1Snapshot, frozenset[str], frozenset[int], dict[str, Counter[int]]]] = []
+        v1_prepared: list[
+            tuple[str, LoadedV1Snapshot, frozenset[str], dict[str, Counter[int]], dict[int, list[str]]]
+        ] = []
         for v1_rid, v1_snap in v1_snapshots.items():
             if v1_rid == target_repo_id:
                 continue
             sha_set = frozenset(v1_snap.blob_shas.values())
             dist = _v1_distinctive_lines(v1_snap)
-            filtered_counts = (
-                {p: Counter({h: c for h, c in cnts.items() if h in dist}) for p, cnts in v1_snap.line_counts.items()}
-                if dist
-                else {}
-            )
-            v1_prepared.append((v1_rid, v1_snap, sha_set, dist, filtered_counts))
+            filtered_counts: dict[str, Counter[int]] = {}
+            inv_lines: dict[int, list[str]] = defaultdict(list)
+            if dist:
+                for p_path, cnts in v1_snap.line_counts.items():
+                    fc = Counter({h: c for h, c in cnts.items() if h in dist})
+                    if fc:
+                        filtered_counts[p_path] = fc
+                        for h in fc:
+                            inv_lines[h].append(p_path)
+            v1_prepared.append((v1_rid, v1_snap, sha_set, filtered_counts, inv_lines))
 
         for tf in target_files:
             t_path = tf["path"]
             t_sha = tf["blob_sha"]
             t_tok = tf["token_count"]
             t_lines = tf["line_spans"]
-            for v1_rid, v1_snap, sha_set, dist, filtered_counts in v1_prepared:
+            t_line_hashes = {ls.hash64 for ls in t_lines} if t_lines else set()
+            for v1_rid, v1_snap, sha_set, filtered_counts, inv_lines in v1_prepared:
                 rec = commit_receipts.get((v1_rid, v1_snap.oid_algo, v1_snap.commit_sha))
                 v1_obs = rec[0] if rec else peer_heads.get(v1_rid, {}).get("observed_at", t_obs_at)
                 v1_push = rec[1] if rec else None
@@ -706,13 +729,20 @@ def compute_provenance_for_repo(
                     _upgrade_ev(v1_rid, "blob_exact")
                     _record_upper(v1_rid, v1_obs, v1_push, v1_snap.oid_algo, v1_snap.commit_sha)
                     continue
-                if not t_lines or not dist:
+                if not t_line_hashes or not inv_lines:
                     continue
+                # Inverted index candidate narrowing: only inspect v1 files sharing >= V1_LINE_CORPUS_MIN_HITS distinctive lines
+                cand_hits: Counter[str] = Counter()
+                for h in t_line_hashes:
+                    paths = inv_lines.get(h)
+                    if paths:
+                        for vp in paths:
+                            cand_hits[vp] += 1
                 best_v1_iv: list[tuple[int, int]] = []
-                for _v1_p, v1_cnts in filtered_counts.items():
-                    if not v1_cnts:
+                for vp, hit_n in cand_hits.items():
+                    if hit_n < V1_LINE_CORPUS_MIN_HITS:
                         continue
-                    iv = match_v1_line_multiset_spans(t_lines, v1_cnts)
+                    iv = match_v1_line_multiset_spans(t_lines, filtered_counts[vp])
                     if interval_length(iv) > interval_length(best_v1_iv):
                         best_v1_iv = iv
                 if best_v1_iv:
