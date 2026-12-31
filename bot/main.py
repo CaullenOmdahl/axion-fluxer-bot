@@ -59,6 +59,7 @@ from bot.repo_validator import (
     REFERENCE_REPOS,
     PublicRepoValidator,
     format_help_embed,
+    format_lineage_embed,
     fits_one_card,
     format_validation_details,
     format_validation_embed,
@@ -67,6 +68,7 @@ from bot.repo_validator import (
     has_validator_role,
     is_help_command,
     parse_anchor_args,
+    parse_lineage_command,
     parse_validate_options,
     upstream_specs_from_report,
 )
@@ -681,6 +683,84 @@ class AxionBot:
                     )
                     await self.fluxer.send_message(channel_id, msg, reply_to_message_id=message_id)
                     return
+
+        # --- Deterministic Provenance & Lineage Lookup (`!lineage <repo>`) ---
+        if event_name == "MESSAGE_CREATE":
+            lineage_arg = parse_lineage_command(
+                content,
+                self.fluxer.bot_user_id or "",
+                require_mention=is_external_guild,
+            )
+            if lineage_arg is not None:
+                if not await self._can_validate(guild_id, author_id, data, is_dm, admin_only=False):
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> `!lineage` is restricted to authorized validator roles or the bot owner.",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                if not lineage_arg:
+                    prefix_hint = "@Axion " if is_external_guild else ""
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Usage: `{prefix_hint}!lineage <repo_or_url>` (instant deterministic lineage lookup, no rescan).",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+                from bot.provenance.constants import canonical_repo_id
+
+                ident = canonical_repo_identity(lineage_arg)
+                mat: dict[str, Any] | None = None
+                resolved_key = ident[0] if ident else ""
+                resolved_display = ident[1] if ident else lineage_arg
+                resolved_url = ident[3] if ident else ""
+
+                if ident:
+                    cand_rid = canonical_repo_id(ident[2], ident[1], url=ident[3])
+                    mat = self.provenance.load_materialized_build(cand_rid) or self.provenance.load_materialized_build(ident[0])
+                if mat is None:
+                    # Fallback: match by exact repo_id, owner/repo suffix, or short repo name across materialized builds.
+                    q_low = lineage_arg.strip().strip("/").lower()
+                    all_mat = self.provenance.load_materialized_builds()
+                    for rid, row in all_mat.items():
+                        rid_l = rid.lower()
+                        if rid_l == q_low or rid_l.endswith("/" + q_low):
+                            mat = row
+                            resolved_key = rid
+                            break
+                if mat is None:
+                    prefix_hint = "@Axion " if is_external_guild else ""
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> No materialized lineage found for `{lineage_arg}` yet. Run `{prefix_hint}!validate {lineage_arg}` first to index it.",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+
+                mat_rid = str(mat.get("repo_id") or resolved_key)
+                ledger_entry = self.memory.get_ledger_entry(resolved_key) or self.memory.get_ledger_entry(mat_rid)
+                if ledger_entry is not None:
+                    resolved_key = ledger_entry.repo_key
+                    resolved_display = ledger_entry.display_repo or resolved_display
+                    resolved_url = ledger_entry.url or resolved_url
+                preds, succs = self.memory.get_repo_lineage(resolved_key) if resolved_key else ([], [])
+                base_url = (self.cfg.public_base_url or "").rstrip("/")
+                report_url = f"{base_url}/build/{resolved_key}" if (base_url and resolved_key) else ""
+                embed = format_lineage_embed(
+                    mat,
+                    display_repo=resolved_display,
+                    repo_url=resolved_url,
+                    report_url=report_url,
+                    preds=preds,
+                    succs=succs,
+                )
+                await self.fluxer.send_message(
+                    channel_id,
+                    "",
+                    embeds=[embed],
+                    reply_to_message_id=message_id,
+                )
+                return
 
         # --- Public Repo Validation (`@bot !validate owner/repo`) ---
         # Allowed in BOTH external Fluxer servers (requiring @mention) and the home guild/DMs.

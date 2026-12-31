@@ -202,3 +202,63 @@ class HelpScopingTests(unittest.TestCase):
         self.assertNotIn("!anchor add", regular)
         self.assertNotIn("!ledger status", regular)
         self.assertIn("!validate", regular)
+        self.assertIn("!lineage", regular)
+
+
+class LineageCommandTests(unittest.TestCase):
+    def test_parse_lineage_command(self) -> None:
+        from bot.repo_validator import parse_lineage_command
+
+        self.assertEqual(parse_lineage_command("!lineage"), "")
+        self.assertEqual(parse_lineage_command("!lineage EngineHook"), "EngineHook")
+        self.assertEqual(
+            parse_lineage_command("!lineage <https://codefloe.com/shadowdev002/enginehook>"),
+            "https://codefloe.com/shadowdev002/enginehook",
+        )
+        self.assertIsNone(parse_lineage_command("!lineage EngineHook", "123", require_mention=True))
+        self.assertEqual(
+            parse_lineage_command("<@123> !lineage shadowdev002/enginehook", "123", require_mention=True),
+            "shadowdev002/enginehook",
+        )
+        self.assertEqual(
+            parse_lineage_command("@Axion !lineage EngineHook", "123", require_mention=True),
+            "EngineHook",
+        )
+        self.assertIsNone(parse_lineage_command("!validate owner/repo"))
+
+    def test_format_lineage_embed_folds_dust_and_shows_relocations(self) -> None:
+        from types import SimpleNamespace
+        from bot.repo_validator import format_lineage_embed
+
+        mat = {
+            "repo_id": "codefloe.com/shadowdev002/enginehook",
+            "commit_sha": "abcdef1234567890",
+            "fp_version": 4,
+            "denom_tokens": 10000,
+            "novel_tokens": 9000,
+            "novel_pct": 90.0,
+            "lineage_state": "independent",
+            "primary_parent_repo_id": "",
+            "slices": [
+                {"id": "novel", "label": "Novel", "role": "novel", "tokens": 9000, "pct": 90.0},
+                {"id": "darner", "label": "Darner", "role": "co_origin", "tokens": 690, "pct": 6.9},
+                {"id": "revictory", "label": "ReVIctory", "role": "co_origin", "tokens": 60, "pct": 0.6},
+                {"id": "dust1", "label": "Dust1", "role": "co_origin", "tokens": 20, "pct": 0.2},
+                {"id": "dust2", "label": "Dust2", "role": "co_origin", "tokens": 30, "pct": 0.3},
+            ],
+        }
+        embed = format_lineage_embed(
+            mat,
+            display_repo="shadowdev002/EngineHook",
+            report_url="https://builds.dumawtf.com/build/codefloe.com/shadowdev002/enginehook",
+            preds=[SimpleNamespace(from_repo_key="github.com/enginehook6/enginehook", reason="relocated")],
+        )
+        self.assertEqual(embed["title"], "shadowdev002/EngineHook")
+        self.assertIn("90.0%", embed["description"])
+        comp = embed["fields"][0]["value"]
+        self.assertIn("Darner", comp)
+        self.assertIn("ReVIctory", comp)
+        self.assertIn("Minor shared", comp)
+        self.assertNotIn("Dust1", comp)
+        self.assertEqual(embed["fields"][1]["name"], "Relocation / DMCA Chain")
+        self.assertIn("github.com/enginehook6/enginehook", embed["fields"][1]["value"])

@@ -1235,6 +1235,179 @@ def is_help_command(
     return cleaned.lower() == "!help"
 
 
+def parse_lineage_command(
+    content: str,
+    bot_user_id: str = "",
+    *,
+    require_mention: bool = False,
+) -> str | None:
+    """Parse `!lineage [repo_or_url]` (with `@Axion` mention when required).
+
+    Returns:
+        - `None` if `content` is not a `!lineage` command (or lacks mention when required).
+        - `""` if `!lineage` was called with no argument (show usage).
+        - The cleaned `<repo_or_url>` token otherwise.
+    """
+    text = (content or "").strip()
+    if not text:
+        return None
+    mentioned = bool(
+        (bot_user_id and (f"<@{bot_user_id}>" in text or f"<@!{bot_user_id}>" in text))
+        or re.match(r"^@axion\b", text, re.IGNORECASE)
+    )
+    if require_mention and not mentioned:
+        return None
+    cleaned = re.sub(r"<@!?\d+>", "", text)
+    cleaned = re.sub(r"^@axion\b[:,]?\s*", "", cleaned.strip(), flags=re.IGNORECASE).strip()
+    m = re.match(r"^!lineage(?:\s+(.*))?$", cleaned, re.IGNORECASE)
+    if not m:
+        return None
+    arg = (m.group(1) or "").strip()
+    if arg:
+        # Strip Discord/Fluxer angle-bracket auto-link wrappers (`<https://...>`)
+        if arg.startswith("<") and arg.endswith(">"):
+            arg = arg[1:-1].strip()
+        arg = arg.split()[0]
+    return arg
+
+
+def format_lineage_embed(
+    mat: dict[str, Any],
+    *,
+    display_repo: str = "",
+    repo_url: str = "",
+    report_url: str = "",
+    preds: list[Any] | None = None,
+    succs: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Build a focused Fluxer rich embed for `!lineage` from a `materialized_builds` row."""
+    from .provenance.constants import MINOR_SLICE_FOLD_PCT
+
+    repo_id = str(mat.get("repo_id") or "")
+    title = display_repo or repo_id or "Repository Lineage"
+    denom_tok = int(mat.get("denom_tokens") or 0)
+    novel_tok = int(mat.get("novel_tokens") or 0)
+    novel_pct = round(float(mat.get("novel_pct") or 0.0), 1)
+    lineage_state = str(mat.get("lineage_state") or "independent")
+    primary_parent = str(mat.get("primary_parent_repo_id") or "")
+    commit_sha = str(mat.get("commit_sha") or "")
+    fp_ver = mat.get("fp_version") or ""
+
+    # Fold `< 0.5%` co-origin/horizontal dust slices into `Minor shared` for parity with builds.dumawtf.com.
+    raw_slices = [s for s in (mat.get("slices") or []) if isinstance(s, dict)]
+    display_slices: list[dict[str, Any]] = []
+    minor_pct = 0.0
+    minor_tok = 0
+    for sl in raw_slices:
+        sid = str(sl.get("id") or "")
+        role = str(sl.get("role") or "horizontal")
+        tok = int(sl.get("tokens") or 0)
+        pct = (100.0 * tok / denom_tok) if (tok > 0 and denom_tok > 0) else float(sl.get("pct") or 0.0)
+        if sid == "minor_shared" or role in ("minor", "horizontal_minor"):
+            minor_pct += pct
+            minor_tok += tok
+        elif sid != "novel" and role != "primary" and pct < MINOR_SLICE_FOLD_PCT:
+            minor_pct += pct
+            minor_tok += tok
+        else:
+            display_slices.append(
+                {
+                    "id": sid,
+                    "label": str(sl.get("label") or sid),
+                    "role": role,
+                    "tokens": tok,
+                    "pct": pct,
+                }
+            )
+    if minor_pct >= 0.05:
+        display_slices.append(
+            {
+                "id": "minor_shared",
+                "label": "Minor shared",
+                "role": "minor",
+                "tokens": minor_tok,
+                "pct": minor_pct,
+            }
+        )
+    # Sort: novel first, then primary, then descending pct.
+    display_slices.sort(
+        key=lambda s: (
+            0 if s["id"] == "novel" else (1 if s["role"] == "primary" else 2),
+            -float(s["pct"]),
+        )
+    )
+
+    def _bar(pct_val: float, width: int = 12) -> str:
+        filled = max(0, min(width, int(round(pct_val / 100.0 * width))))
+        return "█" * filled + "░" * (width - filled)
+
+    comp_lines: list[str] = []
+    for sl in display_slices[:10]:
+        pct_v = float(sl["pct"])
+        if pct_v < 0.05 and sl["id"] != "novel":
+            continue
+        role_tag = f" *({sl['role'].replace('_', ' ')})*" if sl["role"] not in ("novel", "minor") else ""
+        comp_lines.append(f"`{_bar(pct_v)}` **{pct_v:5.1f}%** — **{sl['label']}**{role_tag}")
+    if not comp_lines:
+        comp_lines.append("No token attribution slices recorded.")
+
+    state_label = lineage_state.replace("_", " ")
+    summary_parts = [f"**Novel Code:** `{novel_pct:.1f}%`"]
+    if denom_tok > 0:
+        summary_parts.append(f"(`{novel_tok:,}` / `{denom_tok:,}` tokens)")
+    summary_parts.append(f"· **State:** `{state_label}`")
+    if primary_parent:
+        summary_parts.append(f"\n**Primary Parent:** `{primary_parent}`")
+
+    fields: list[dict[str, Any]] = [
+        {
+            "name": "Code Composition (Deterministic Provenance)",
+            "value": "\n".join(comp_lines),
+            "inline": False,
+        }
+    ]
+
+    rel_lines: list[str] = []
+    for edge in (preds or [])[:4]:
+        from_k = getattr(edge, "from_repo_key", "") or ""
+        reason = getattr(edge, "reason", "relocated") or "relocated"
+        if from_k:
+            rel_lines.append(f"• Moved from `{from_k}` (*{reason}*)")
+    for edge in (succs or [])[:4]:
+        to_k = getattr(edge, "to_repo_key", "") or ""
+        reason = getattr(edge, "reason", "relocated") or "relocated"
+        if to_k:
+            rel_lines.append(f"• Moved to `{to_k}` (*{reason}*)")
+    if rel_lines:
+        fields.append(
+            {
+                "name": "Relocation / DMCA Chain",
+                "value": "\n".join(rel_lines),
+                "inline": False,
+            }
+        )
+
+    footer_bits: list[str] = []
+    if commit_sha:
+        footer_bits.append(f"HEAD {commit_sha[:12]}")
+    if fp_ver:
+        footer_bits.append(f"fp_v{fp_ver}")
+    footer_bits.append("axion-provenance.db • builds.dumawtf.com")
+
+    color = 0x2ECC71 if novel_pct >= 70.0 else (0xF39C12 if novel_pct >= 30.0 else 0xE74C3C)
+    embed: dict[str, Any] = {
+        "author": {"name": "Axion Provenance • Lineage"},
+        "title": title,
+        "description": " ".join(summary_parts),
+        "color": color,
+        "fields": fields,
+        "footer": {"text": " · ".join(footer_bits)},
+    }
+    if report_url or repo_url:
+        embed["url"] = report_url or repo_url
+    return embed
+
+
 def format_help_embed(
     *,
     is_external_guild: bool = False,
@@ -1266,9 +1439,10 @@ def format_help_embed(
 
     fields: list[dict[str, Any]] = [
         {
-            "name": "Repository Validator",
+            "name": "Repository Validator & Lineage",
             "value": (
                 f"• `{prefix}!validate [--dev] <repo>` — audit Hardware Fidelity, DMCA Risk, Provenance Overlap, and AI Deep Audit (pass `--dev` for concrete remediation advice).\n"
+                f"• `{prefix}!lineage <repo_or_url>` — instant deterministic lineage & code-origin breakdown from `axion-provenance.db` (no rescan).\n"
                 "• **Supported hosts:** GitHub (`owner/repo`, `owner/repo@branch`), GitLab (`https://gitlab.com/...`), "
                 "Forgejo/Gitea (`https://codeberg.org/owner/repo`), and Radicle (`https://radicle.network/nodes/<seed>/rad:<rid>` or `rad:<rid>`)."
             ),
