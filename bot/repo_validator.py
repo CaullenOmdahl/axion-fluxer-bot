@@ -4823,6 +4823,36 @@ class PublicRepoValidator:
                 )
                 if not gl_probe.error or "not found" not in gl_probe.error.lower():
                     return gl_probe
+                # Transparent fallback for `git-bt` hosts (e.g. `git.dumawtf.com/<owner>/<repo>`)
+                # that expose a `.torrent` with an HTTPS webseed `l0.bundle`.
+                from .git_source import fetch_bt_webseed_bundle
+
+                bt_res = await fetch_bt_webseed_bundle(host, slug, client)
+                if bt_res is not None:
+                    bt_tmp, bt_bundle, bt_branch = bt_res
+                    try:
+                        return await self._check_repository(
+                            host=host,
+                            repo=slug,
+                            git_url=str(bt_bundle),
+                            branch=requested_branch or bt_branch,
+                            branch_requested=bool(requested_branch),
+                            license_spdx="",
+                            description="",
+                            parent_spec="",
+                            deep=deep,
+                            deepseek=deepseek,
+                            extra_anchors=extra_anchors,
+                            mode=mode,
+                            allow_mod_scans=allow_mod_scans,
+                            dev_mode=dev_mode,
+                            display=slug,
+                            url=f"https://{host}/{slug}",
+                            details_known=False,
+                            force_refresh=force_refresh,
+                        )
+                    finally:
+                        bt_tmp.cleanup()
             if meta_resp.status_code == 404:
                 return ValidationReport(
                     repo=slug, default_branch="", license_spdx="", files_scanned=0, tree_entries=0,

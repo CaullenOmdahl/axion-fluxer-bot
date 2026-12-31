@@ -23,7 +23,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Any, Iterable, Iterator
 from urllib.parse import urlsplit
 
 from . import net_guard
@@ -202,7 +202,8 @@ class GitRepo:
                 obj_fmt = "sha256" if _SHA256_RE.fullmatch(ref) else "sha1"
                 await _git("init", "--quiet", "--bare", f"--object-format={obj_fmt}", str(self._folder))
             pin = await _pin_remote_url(self.url)
-            await _git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", f"--depth={depth}", "--", self.url, ref,
+            depth_args = (f"--depth={depth}",) if "://" in self.url else ()
+            await _git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", *depth_args, "--", self.url, ref,
                        folder=self._folder, seconds=FETCH_SECONDS, extra_cfg=pin)
             return (await _git("rev-parse", "FETCH_HEAD^{commit}", folder=self._folder)).decode().strip()
 
@@ -272,3 +273,125 @@ class GitRepo:
         earlier = [line.split(" ", 1) for line in log.splitlines()][1:]
         releases = [row[0] for row in earlier if len(row) == 2 and _RELEASE_RE.search(row[1])]
         return releases[:3] or [earlier[i][0] for i in (9, 21, 34) if i < len(earlier)]
+
+
+_BT_TORRENT_HREF_RE = re.compile(r'href="(/api/v1/bt/torrent/[^"]+/l0\.torrent)"', re.IGNORECASE)
+_MAX_BT_BUNDLE_BYTES = 100 * 1024 * 1024  # 100 MiB safety cap
+
+
+def _bdecode_at(data: bytes, idx: int) -> tuple[Any, int]:
+    """Minimal pure-Python bencode decoder for `.torrent` webseed extraction."""
+    ch = data[idx : idx + 1]
+    if ch == b"i":
+        end = data.index(b"e", idx + 1)
+        return int(data[idx + 1 : end]), end + 1
+    if ch == b"l":
+        out = []
+        idx += 1
+        while data[idx : idx + 1] != b"e":
+            val, idx = _bdecode_at(data, idx)
+            out.append(val)
+        return out, idx + 1
+    if ch == b"d":
+        out_d: dict[bytes, Any] = {}
+        idx += 1
+        while data[idx : idx + 1] != b"e":
+            k, idx = _bdecode_at(data, idx)
+            v, idx = _bdecode_at(data, idx)
+            out_d[k] = v
+        return out_d, idx + 1
+    colon = data.index(b":", idx)
+    length = int(data[idx:colon])
+    start = colon + 1
+    return data[start : start + length], start + length
+
+
+def extract_torrent_webseed_url(torrent_bytes: bytes) -> str:
+    """Return the HTTPS webseed bundle URL from a `.torrent` file, or `""` if none."""
+    try:
+        parsed, _ = _bdecode_at(torrent_bytes, 0)
+    except Exception:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    url_list = parsed.get(b"url-list")
+    if isinstance(url_list, list) and url_list:
+        url_list = url_list[0]
+    if not isinstance(url_list, bytes):
+        return ""
+    base = url_list.decode("utf-8", "replace").strip()
+    if not base.startswith("https://"):
+        return ""
+    info = parsed.get(b"info")
+    name = (
+        info.get(b"name", b"").decode("utf-8", "replace").strip()
+        if isinstance(info, dict) and isinstance(info.get(b"name"), bytes)
+        else ""
+    )
+    if name and not base.endswith(f"/{name}"):
+        return f"{base.rstrip('/')}/{name.lstrip('/')}"
+    return base
+
+
+async def fetch_bt_webseed_bundle(
+    host: str, slug: str, client: Any
+) -> tuple[tempfile.TemporaryDirectory[str], Path, str] | None:
+    """Resolve a `git-bt` web host (e.g. `git.dumawtf.com/<owner>/<repo>`) via its HTTPS webseed `l0.bundle`.
+
+    Returns `(tempdir, bundle_path, default_branch)` or `None` if the host does not serve a `git-bt` torrent.
+    All outbound requests are vetted through `net_guard.safe_http_get` (HTTPS port 443 only).
+    """
+    page_url = f"https://{host}/{slug.strip('/')}"
+    try:
+        page_resp = await net_guard.safe_http_get(
+            client, page_url, max_redirects=2, allowed_schemes=("https",), allowed_ports=(443,),
+        )
+    except Exception:
+        return None
+    if page_resp.status_code != 200:
+        return None
+    m = _BT_TORRENT_HREF_RE.search(page_resp.text)
+    if not m:
+        return None
+    torrent_url = f"https://{host}{m.group(1)}"
+    try:
+        tor_resp = await net_guard.safe_http_get(
+            client, torrent_url, max_redirects=2, allowed_schemes=("https",), allowed_ports=(443,),
+        )
+    except Exception:
+        return None
+    if tor_resp.status_code != 200 or not tor_resp.content:
+        return None
+    bundle_url = extract_torrent_webseed_url(tor_resp.content)
+    if not bundle_url:
+        return None
+    try:
+        bun_resp = await net_guard.safe_http_get(
+            client, bundle_url, max_redirects=2, allowed_schemes=("https",), allowed_ports=(443,),
+        )
+    except Exception:
+        return None
+    if bun_resp.status_code != 200 or not bun_resp.content or len(bun_resp.content) > _MAX_BT_BUNDLE_BYTES:
+        return None
+    tmp = tempfile.TemporaryDirectory(prefix="axion-bt-bundle-", ignore_cleanup_errors=True)
+    bundle_path = Path(tmp.name) / "l0.bundle"
+    bundle_path.write_bytes(bun_resp.content)
+    try:
+        refs = await remote_refs(str(bundle_path))
+    except GitError:
+        tmp.cleanup()
+        return None
+    default_br = ""
+    for ref_name in ("refs/heads/main", "refs/heads/master"):
+        if ref_name in refs:
+            default_br = ref_name.split("refs/heads/", 1)[1]
+            break
+    if not default_br:
+        for ref_name in refs:
+            if ref_name.startswith("refs/heads/"):
+                default_br = ref_name.split("refs/heads/", 1)[1]
+                break
+    if not default_br:
+        tmp.cleanup()
+        return None
+    return tmp, bundle_path, default_br
