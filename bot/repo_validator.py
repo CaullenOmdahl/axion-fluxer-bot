@@ -1271,6 +1271,107 @@ def parse_lineage_command(
     return arg
 
 
+LINEAGE_PICKER_EMOJIS: tuple[str, ...] = (
+    "\U0001f1e6",  # 🇦
+    "\U0001f1e7",  # 🇧
+    "\U0001f1e8",  # 🇨
+    "\U0001f1e9",  # 🇩
+    "\U0001f1ea",  # 🇪
+    "\U0001f1eb",  # 🇫
+    "\U0001f1ec",  # 🇬
+    "\U0001f1ed",  # 🇭
+)
+
+
+def match_lineage_candidates(
+    query: str,
+    all_mat: dict[str, dict[str, Any]],
+    *,
+    canonical_hint: str = "",
+    limit: int = len(LINEAGE_PICKER_EMOJIS),
+) -> tuple[list[str], bool]:
+    """Rank materialized `repo_id` candidates matching `query` (exact, partial, or fuzzy).
+
+    Returns `(repo_ids, is_exact)` where `is_exact` is True when a single unambiguous exact match
+    was found (full canonical ID, unique `owner/repo` suffix, or unique repo short-name).
+    """
+    from difflib import SequenceMatcher
+
+    q_raw = (query or "").strip().strip("/")
+    q_low = q_raw.lower()
+    if not q_low or not all_mat:
+        return [], False
+
+    # 1. Direct canonical exact match
+    hint_low = (canonical_hint or "").strip().lower()
+    if hint_low and hint_low in all_mat:
+        return [hint_low], True
+    if q_low in all_mat:
+        return [q_low], True
+
+    # Normalize each candidate into (repo_id, owner_repo, short_name)
+    entries: list[tuple[str, str, str]] = []
+    for rid in all_mat:
+        rid_l = rid.lower().strip("/")
+        parts = rid_l.split("/")
+        short = parts[-1] if parts else rid_l
+        owner_repo = "/".join(parts[-2:]) if len(parts) >= 2 else rid_l
+        entries.append((rid, owner_repo, short))
+
+    # 2. Exact `owner/repo` suffix match (unambiguous if 1)
+    if "/" in q_low:
+        exact_or = [rid for rid, owner_repo, _ in entries if owner_repo == q_low or rid.lower().endswith("/" + q_low)]
+        if len(exact_or) == 1:
+            return exact_or, True
+        if len(exact_or) > 1:
+            return sorted(exact_or)[:limit], False
+
+    # 3. Ranked partial + fuzzy match (exact short-name ranks first, while still surfacing family forks/variants)
+    # Lower tier tuple sorts first: (tier, -ratio, len(short), rid)
+    scored: dict[str, tuple[int, float, int, str]] = {}
+    for rid, owner_repo, short in entries:
+        rid_l = rid.lower()
+        if short == q_low:
+            scored[rid] = (0, -1.0, len(short), rid)
+        elif short.startswith(q_low):
+            scored[rid] = (1, -len(q_low) / max(len(short), 1), len(short), rid)
+        elif q_low in short:
+            scored[rid] = (2, -len(q_low) / max(len(short), 1), len(short), rid)
+        elif q_low in owner_repo or q_low in rid_l:
+            scored[rid] = (3, -len(q_low) / max(len(owner_repo), 1), len(owner_repo), rid)
+        else:
+            ratio_short = SequenceMatcher(None, q_low, short).ratio()
+            ratio_or = SequenceMatcher(None, q_low, owner_repo).ratio()
+            best_r = max(ratio_short, ratio_or)
+            if best_r >= 0.58:
+                scored[rid] = (4, -best_r, len(short), rid)
+
+    ranked = [rid for rid, _ in sorted(scored.items(), key=lambda kv: kv[1])[:limit]]
+    return ranked, False
+
+
+def format_lineage_picker_message(
+    query: str,
+    author_id: str,
+    candidates: list[tuple[str, str, str, dict[str, Any]]],
+) -> str:
+    """Format the reaction-selection prompt for ambiguous `!lineage` queries.
+
+    Each tuple in `candidates` is `(emoji, repo_id, display_repo, mat_summary)`.
+    """
+    lines = [
+        f"<@{author_id}> Multiple repositories match **`{query}`** — click a reaction below to view its lineage:"
+    ]
+    for emoji, rid, display_repo, mat in candidates:
+        host = rid.split("/", 1)[0] if "/" in rid else ""
+        label = display_repo or (rid.split("/", 1)[1] if "/" in rid else rid)
+        novel_pct = mat.get("novel_pct")
+        novel_bit = f" — `{float(novel_pct):.1f}%` novel" if novel_pct is not None else ""
+        host_bit = f" (`{host}`)" if host else ""
+        lines.append(f"{emoji} **{label}**{host_bit}{novel_bit}")
+    return "\n".join(lines)
+
+
 def format_lineage_embed(
     mat: dict[str, Any],
     *,

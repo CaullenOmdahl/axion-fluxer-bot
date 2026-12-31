@@ -262,3 +262,52 @@ class LineageCommandTests(unittest.TestCase):
         self.assertNotIn("Dust1", comp)
         self.assertEqual(embed["fields"][1]["name"], "Relocation / DMCA Chain")
         self.assertIn("github.com/enginehook6/enginehook", embed["fields"][1]["value"])
+
+    def test_match_lineage_candidates_and_picker(self) -> None:
+        from bot.repo_validator import (
+            LINEAGE_PICKER_EMOJIS,
+            format_lineage_picker_message,
+            match_lineage_candidates,
+        )
+
+        corpus = {
+            "github.com/alice/larp": {"novel_pct": 85.0},
+            "github.com/bob/larp-fork": {"novel_pct": 22.5},
+            "codeberg.org/carol/larp-next": {"novel_pct": 64.0},
+            "codefloe.com/shadowdev002/enginehook": {"novel_pct": 90.0},
+        }
+        # Ambiguous family query returns ranked matches (exact short name first)
+        matches, exact = match_lineage_candidates("larp", corpus)
+        self.assertFalse(exact)
+        self.assertEqual(
+            matches,
+            [
+                "github.com/alice/larp",
+                "codeberg.org/carol/larp-next",
+                "github.com/bob/larp-fork",
+            ],
+        )
+        # Explicit owner/repo resolves unambiguously
+        matches_exact, is_exact = match_lineage_candidates("bob/larp-fork", corpus)
+        self.assertTrue(is_exact)
+        self.assertEqual(matches_exact, ["github.com/bob/larp-fork"])
+        # Unique short name returns single match immediately
+        matches_single, _ = match_lineage_candidates("enginehook", corpus)
+        self.assertEqual(matches_single, ["codefloe.com/shadowdev002/enginehook"])
+        # Typo fuzzy match still finds enginehook
+        matches_typo, _ = match_lineage_candidates("enginhook", corpus)
+        self.assertEqual(matches_typo, ["codefloe.com/shadowdev002/enginehook"])
+
+        # Picker message formatting
+        picker_text = format_lineage_picker_message(
+            "larp",
+            "999",
+            [
+                (LINEAGE_PICKER_EMOJIS[0], "github.com/alice/larp", "alice/larp", corpus["github.com/alice/larp"]),
+                (LINEAGE_PICKER_EMOJIS[1], "github.com/bob/larp-fork", "bob/larp-fork", corpus["github.com/bob/larp-fork"]),
+            ],
+        )
+        self.assertIn(LINEAGE_PICKER_EMOJIS[0], picker_text)
+        self.assertIn(LINEAGE_PICKER_EMOJIS[1], picker_text)
+        self.assertIn("alice/larp", picker_text)
+        self.assertIn("85.0%", picker_text)

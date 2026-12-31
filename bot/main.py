@@ -55,11 +55,13 @@ from bot.repo_ledger import (
 )
 from bot.repo_merger import review_merge_candidates
 from bot.repo_validator import (
+    LINEAGE_PICKER_EMOJIS,
     MAX_CUSTOM_ANCHORS,
     REFERENCE_REPOS,
     PublicRepoValidator,
     format_help_embed,
     format_lineage_embed,
+    format_lineage_picker_message,
     fits_one_card,
     format_validation_details,
     format_validation_embed,
@@ -67,6 +69,7 @@ from bot.repo_validator import (
     has_anchor_admin_role,
     has_validator_role,
     is_help_command,
+    match_lineage_candidates,
     parse_anchor_args,
     parse_lineage_command,
     parse_validate_options,
@@ -152,6 +155,8 @@ class AxionBot:
         self._upstream_queue: asyncio.Queue[str] = asyncio.Queue()
         self._upstream_queued_keys: set[str] = set()
         self._upstream_worker_task: asyncio.Task[None] | None = None
+        # Reaction-based `!lineage` disambiguation pickers keyed by bot message_id (5-min TTL).
+        self._lineage_pickers: dict[str, dict[str, Any]] = {}
 
     async def close(self) -> None:
         if self._upstream_worker_task is not None and not self._upstream_worker_task.done():
@@ -350,7 +355,74 @@ class AxionBot:
         """
         return f"{channel_id}:{author_id}" if tier >= Tier.MODERATOR else channel_id
 
+    def _build_lineage_embed_for_repo(self, mat: dict[str, Any], fallback_key: str = "") -> dict[str, Any]:
+        """Build a `!lineage` embed enriched with ledger metadata and relocation links."""
+        resolved_key = str(mat.get("repo_id") or fallback_key)
+        resolved_display = resolved_key.split("/", 1)[1] if "/" in resolved_key else resolved_key
+        resolved_url = ""
+        ledger_entry = self.memory.get_ledger_entry(resolved_key) or (
+            self.memory.get_ledger_entry(fallback_key) if fallback_key else None
+        )
+        if ledger_entry is not None:
+            resolved_key = ledger_entry.repo_key
+            resolved_display = ledger_entry.display_repo or resolved_display
+            resolved_url = ledger_entry.url or resolved_url
+        preds, succs = self.memory.get_repo_lineage(resolved_key) if resolved_key else ([], [])
+        base_url = (self.cfg.public_base_url or "").rstrip("/")
+        report_url = f"{base_url}/build/{resolved_key}" if (base_url and resolved_key) else ""
+        return format_lineage_embed(
+            mat,
+            display_repo=resolved_display,
+            repo_url=resolved_url,
+            report_url=report_url,
+            preds=preds,
+            succs=succs,
+        )
+
+    def _prune_lineage_pickers(self) -> None:
+        now = time.monotonic()
+        expired = [mid for mid, p in self._lineage_pickers.items() if now - float(p.get("created_at", 0.0)) > 300.0]
+        for mid in expired:
+            self._lineage_pickers.pop(mid, None)
+        while len(self._lineage_pickers) > 100:
+            oldest = min(self._lineage_pickers, key=lambda k: float(self._lineage_pickers[k].get("created_at", 0.0)))
+            self._lineage_pickers.pop(oldest, None)
+
+    async def _handle_lineage_reaction(self, data: dict[str, Any]) -> None:
+        """Handle reaction clicks on `!lineage` disambiguation pickers."""
+        user_id = str(data.get("user_id") or "")
+        if not user_id or user_id == (self.fluxer.bot_user_id or ""):
+            return
+        message_id = str(data.get("message_id") or "")
+        if not message_id:
+            return
+        self._prune_lineage_pickers()
+        picker = self._lineage_pickers.get(message_id)
+        if not picker:
+            return
+        is_owner = bool(self.admin.owner_id and user_id == self.admin.owner_id)
+        if user_id != picker.get("author_id") and not is_owner:
+            return
+        emoji_obj = data.get("emoji") or {}
+        emoji_name = str(emoji_obj.get("name") or "") if isinstance(emoji_obj, dict) else str(emoji_obj)
+        chosen_rid = (picker.get("options") or {}).get(emoji_name)
+        if not chosen_rid:
+            return
+        mat = self.provenance.load_materialized_build(chosen_rid)
+        if not mat:
+            return
+        embed = self._build_lineage_embed_for_repo(mat, fallback_key=chosen_rid)
+        ch_id = str(data.get("channel_id") or picker.get("channel_id") or "")
+        if not ch_id:
+            return
+        replaced = await self.fluxer.replace_with_card(ch_id, message_id, embed)
+        if not replaced:
+            await self.fluxer.send_message(ch_id, "", embeds=[embed], reply_to_message_id=message_id)
+
     async def handle_event(self, event_name: str, data: dict[str, Any]) -> None:
+        if event_name == "MESSAGE_REACTION_ADD":
+            await self._handle_lineage_reaction(data)
+            return
         if event_name not in ("MESSAGE_CREATE", "MESSAGE_UPDATE"):
             return
 
@@ -377,7 +449,7 @@ class AxionBot:
                 bot_id = self.fluxer.bot_user_id or ""
                 invoked = bool(
                     (bot_id and (f"<@{bot_id}>" in content or f"<@!{bot_id}>" in content))
-                    or re.search(r"(?:^|\s)(?:@axion\b|!(?:validate|anchor|ledger|help)\b)", content, re.IGNORECASE)
+                    or re.search(r"(?:^|\s)(?:@axion\b|!(?:validate|lineage|anchor|ledger|help)\b)", content, re.IGNORECASE)
                 )
                 if invoked:
                     await self.fluxer.send_message(
@@ -710,25 +782,17 @@ class AxionBot:
                 from bot.provenance.constants import canonical_repo_id
 
                 ident = canonical_repo_identity(lineage_arg)
-                mat: dict[str, Any] | None = None
-                resolved_key = ident[0] if ident else ""
-                resolved_display = ident[1] if ident else lineage_arg
-                resolved_url = ident[3] if ident else ""
-
+                canonical_hint = ""
                 if ident:
-                    cand_rid = canonical_repo_id(ident[2], ident[1], url=ident[3])
-                    mat = self.provenance.load_materialized_build(cand_rid) or self.provenance.load_materialized_build(ident[0])
-                if mat is None:
-                    # Fallback: match by exact repo_id, owner/repo suffix, or short repo name across materialized builds.
-                    q_low = lineage_arg.strip().strip("/").lower()
-                    all_mat = self.provenance.load_materialized_builds()
-                    for rid, row in all_mat.items():
-                        rid_l = rid.lower()
-                        if rid_l == q_low or rid_l.endswith("/" + q_low):
-                            mat = row
-                            resolved_key = rid
-                            break
-                if mat is None:
+                    canonical_hint = canonical_repo_id(ident[2], ident[1], url=ident[3])
+                all_mat = self.provenance.load_materialized_builds()
+                matched_rids, _is_exact = match_lineage_candidates(
+                    lineage_arg,
+                    all_mat,
+                    canonical_hint=canonical_hint,
+                    limit=len(LINEAGE_PICKER_EMOJIS),
+                )
+                if not matched_rids:
                     prefix_hint = "@Axion " if is_external_guild else ""
                     await self.fluxer.send_message(
                         channel_id,
@@ -737,29 +801,42 @@ class AxionBot:
                     )
                     return
 
-                mat_rid = str(mat.get("repo_id") or resolved_key)
-                ledger_entry = self.memory.get_ledger_entry(resolved_key) or self.memory.get_ledger_entry(mat_rid)
-                if ledger_entry is not None:
-                    resolved_key = ledger_entry.repo_key
-                    resolved_display = ledger_entry.display_repo or resolved_display
-                    resolved_url = ledger_entry.url or resolved_url
-                preds, succs = self.memory.get_repo_lineage(resolved_key) if resolved_key else ([], [])
-                base_url = (self.cfg.public_base_url or "").rstrip("/")
-                report_url = f"{base_url}/build/{resolved_key}" if (base_url and resolved_key) else ""
-                embed = format_lineage_embed(
-                    mat,
-                    display_repo=resolved_display,
-                    repo_url=resolved_url,
-                    report_url=report_url,
-                    preds=preds,
-                    succs=succs,
-                )
-                await self.fluxer.send_message(
+                if len(matched_rids) == 1:
+                    rid = matched_rids[0]
+                    embed = self._build_lineage_embed_for_repo(all_mat[rid], fallback_key=rid)
+                    await self.fluxer.send_message(
+                        channel_id,
+                        "",
+                        embeds=[embed],
+                        reply_to_message_id=message_id,
+                    )
+                    return
+
+                # Multiple matches: send reaction-selectable picker and pre-click every listed emoji.
+                picker_items: list[tuple[str, str, str, dict[str, Any]]] = []
+                options_map: dict[str, str] = {}
+                for emoji, rid in zip(LINEAGE_PICKER_EMOJIS, matched_rids):
+                    entry = self.memory.get_ledger_entry(rid)
+                    disp = entry.display_repo if (entry and entry.display_repo) else ""
+                    picker_items.append((emoji, rid, disp, all_mat[rid]))
+                    options_map[emoji] = rid
+                picker_text = format_lineage_picker_message(lineage_arg, author_id, picker_items)
+                sent = await self.fluxer.send_message(
                     channel_id,
-                    "",
-                    embeds=[embed],
+                    picker_text,
                     reply_to_message_id=message_id,
                 )
+                picker_msg_id = str(sent.get("id") or "") if isinstance(sent, dict) else ""
+                if picker_msg_id:
+                    self._prune_lineage_pickers()
+                    self._lineage_pickers[picker_msg_id] = {
+                        "author_id": author_id,
+                        "channel_id": channel_id,
+                        "options": options_map,
+                        "created_at": time.monotonic(),
+                    }
+                    for emoji, _, _, _ in picker_items:
+                        await self.fluxer.add_reaction(channel_id, picker_msg_id, emoji)
                 return
 
         # --- Public Repo Validation (`@bot !validate owner/repo`) ---
