@@ -876,6 +876,14 @@ class SubmissionManager:
         repo_spec = parsed[0]
         ident = canonical_repo_identity(repo_spec)
         norm_repo = ident[0] if ident else repo_spec.lower()
+        from .repo_validator import is_off_topic_blocklisted
+        if is_off_topic_blocklisted(norm_repo):
+            return (
+                400,
+                "Bad Request",
+                {"error": "Rejected: general-purpose upstream projects (e.g. Proton, Wine, DXVK, Mesa) are not tracked here."},
+                {},
+            )
 
         # Single-flight dedup: return the existing queued/running job without consuming rate limit.
         existing_id = self._active_by_repo.get(norm_repo)
@@ -1022,6 +1030,7 @@ class SubmissionManager:
                     deepseek=self.deepseek,
                     extra_anchors=self.memory.list_anchors(),
                     force_refresh=force_refresh,
+                    require_ecosystem_relevance=not force_refresh,
                 )
                 if getattr(report, "error", ""):
                     err_text = str(report.error)

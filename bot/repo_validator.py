@@ -25,6 +25,7 @@ import logging
 import re
 import time
 from collections import Counter
+import contextvars
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
@@ -1944,6 +1945,114 @@ def scan_tree_and_files(
     report.release_provenance = prov
     report.compatibility = platform_compat.detect_platform_compatibility(tree_paths, file_contents, is_mod=False)
     return report
+
+
+_REQUIRE_ECOSYSTEM_RELEVANCE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_REQUIRE_ECOSYSTEM_RELEVANCE", default=False
+)
+
+# Well-known general-purpose upstream projects that are NOT Xbox/console compatibility
+# runners/mods and frequently appear in READMEs as dependencies or comparisons.
+# Never accept these via public submission or auto-adopt them as README mirror relocations.
+OFF_TOPIC_REPO_BLOCKLIST: frozenset[str] = frozenset({
+    "gloriouseggroll/proton-ge-custom",
+    "valvesoftware/proton",
+    "hanskristian-work/vkd3d-proton",
+    "doitsujin/dxvk",
+    "wine-mirror/wine",
+    "mesa3d/mesa",
+    "microsoft/directx-headers",
+    "microsoft/directxshadercompiler",
+    "khronosgroup/vulkan-headers",
+    "khronosgroup/spirv-tools",
+    "rust-lang/rust",
+    "llvm/llvm-project",
+    "torvalds/linux",
+    "libsdl-org/sdl",
+    "glfw/glfw",
+    "ocornut/imgui",
+    "ffmpeg/ffmpeg",
+    "python/cpython",
+    "nodejs/node",
+})
+
+# Concrete technical markers indicating a repository belongs to the Xbox / console
+# compatibility runtime, emulator, launcher, or mod ecosystem (never matches generic web/CLI apps).
+_ECOSYSTEM_DOMAIN_MARKER_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("d3d12x", re.compile(r"\bd3d12_?x(?:s)?\b|\bxgtexture|\bxgcompute|\bxgmemory|\bd3d12x_", re.IGNORECASE)),
+    ("xbox_hw", re.compile(r"\bxbox\s*(?:series|one|360|gdk|xdk|live)\b|\b(?:scarlett|durango|anaconda|lockhart|eraos)\b", re.IGNORECASE)),
+    ("gdk_xdk", re.compile(r"\b(?:wingdk|xgdk|xgameruntime|xstorage|xuser|xaudio2|xma2|gameinput|msixvc|microsoftgame\.config)\b", re.IGNORECASE)),
+    ("xvd_pkg", re.compile(r"\b(?:xvdfs|xvd|xvc|appxmanifest|titleid|scid)\b", re.IGNORECASE)),
+    ("gpu_lowlevel", re.compile(r"\b(?:rdna2|pm4|dxil|spir-?v|vkd3d|d3d12|direct3d\s*12|vulkan)\b", re.IGNORECASE)),
+    ("console_emu", re.compile(r"\b(?:compatibility\s+layer|static\s+recompil|hle\b|syscall|virtual\s+memory|shader\s+translat|game\s+launcher|mod\s+loader|asi\s+loader|hook\s+engine)\b", re.IGNORECASE)),
+    ("ecosystem_family", re.compile(r"\b(?:axion|boxon|revictory|marvisak|larpcity|larpsandwich|cointosser|xbox2windows|tuxbox|pengvin|kelvaroq|leonida|virage|enginehook)\b", re.IGNORECASE)),
+)
+
+
+def is_off_topic_blocklisted(host_or_key: str, slug: str = "") -> bool:
+    """Return True when a repo key or `(host, slug)` matches a known general-purpose off-topic project."""
+    raw = f"{slug}" if slug else (host_or_key or "")
+    s = raw.strip().lower().strip("/")
+    for prefix in ("https://", "http://"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+    if s.endswith(".git"):
+        s = s[:-4]
+    parts = [p for p in s.split("/") if p]
+    if len(parts) >= 3 and ("." in parts[0] or ":" in parts[0]):
+        owner_repo = f"{parts[1]}/{parts[2]}"
+    elif len(parts) >= 2:
+        owner_repo = f"{parts[0]}/{parts[1]}"
+    else:
+        return False
+    return owner_repo in OFF_TOPIC_REPO_BLOCKLIST
+
+
+def is_ecosystem_relevant_repo(
+    *,
+    host: str,
+    repo: str,
+    display: str,
+    description: str,
+    tree_paths: list[str],
+    file_contents: dict[str, str],
+    overlap_matches: list[Any],
+    is_mod: bool = False,
+) -> tuple[bool, str]:
+    """Deterministic domain-relevance gate rejecting obviously unrelated repositories.
+
+    Returns `(True, reason)` for legitimate Xbox/console runtimes, mods, launchers, or
+    anything sharing >=3% code with tracked ecosystem anchors; returns `(False, reason)`
+    for off-topic projects so they are never added to `repo_ledger` or `axion-provenance.db`.
+    """
+    if is_off_topic_blocklisted(host, repo) or is_off_topic_blocklisted(display):
+        return False, "general-purpose upstream project"
+    from .provenance.constants import TIER0_BY_REPO_ID, canonical_repo_id
+    rid = canonical_repo_id(host, repo)
+    if rid in TIER0_BY_REPO_ID:
+        return True, "tier0"
+    for m in overlap_matches or ():
+        pct = float(m[4]) if isinstance(m, (tuple, list)) and len(m) >= 5 else float(getattr(m, "shared_pct", 0.0) or 0.0)
+        if pct >= 3.0:
+            return True, f"overlap:{pct:.1f}%"
+
+    haystack_parts: list[str] = [display or "", repo or "", description or ""]
+    haystack_parts.extend(tree_paths[:500])
+    # Scan READMEs + manifests + up to 40 sampled source files (capped to keep CPU <5ms).
+    for path, text in list(file_contents.items())[:60]:
+        if text:
+            haystack_parts.append(text[:12000])
+    haystack = "\n".join(haystack_parts)
+
+    matched_cats: set[str] = set()
+    for cat, pat in _ECOSYSTEM_DOMAIN_MARKER_RES:
+        if pat.search(haystack):
+            matched_cats.add(cat)
+            if len(matched_cats) >= 2:
+                return True, ",".join(sorted(matched_cats))
+    if is_mod and len(matched_cats) >= 1:
+        return True, f"mod:{next(iter(matched_cats))}"
+    return False, f"insufficient_markers({','.join(sorted(matched_cats)) or 'none'})"
 
 
 def _is_mod_repo(tree_paths: list[str], file_contents: dict[str, str], repo: str = "") -> bool:
@@ -5101,8 +5210,47 @@ class PublicRepoValidator:
         allow_mod_scans: bool = True,
         dev_mode: bool = False,
         force_refresh: bool = False,
+        require_ecosystem_relevance: bool = False,
     ) -> ValidationReport:
         """Fetch metadata/tree/key files and run Axion's validation rules."""
+        if is_off_topic_blocklisted(repo_slug):
+            return ValidationReport(
+                repo=repo_slug,
+                default_branch="",
+                license_spdx="",
+                files_scanned=0,
+                tree_entries=0,
+                error="Rejected: this is a general-purpose upstream project, not an Xbox/console compatibility runtime or mod.",
+            )
+        tok = _REQUIRE_ECOSYSTEM_RELEVANCE.set(bool(require_ecosystem_relevance))
+        try:
+            return await self._validate_inner(
+                repo_slug,
+                channel_id=channel_id,
+                deep=deep,
+                deepseek=deepseek,
+                extra_anchors=extra_anchors,
+                mode=mode,
+                allow_mod_scans=allow_mod_scans,
+                dev_mode=dev_mode,
+                force_refresh=force_refresh,
+            )
+        finally:
+            _REQUIRE_ECOSYSTEM_RELEVANCE.reset(tok)
+
+    async def _validate_inner(
+        self,
+        repo_slug: str,
+        *,
+        channel_id: str = "",
+        deep: bool = False,
+        deepseek: Any = None,
+        extra_anchors: list[tuple[str, str]] | None = None,
+        mode: str = "auto",
+        allow_mod_scans: bool = True,
+        dev_mode: bool = False,
+        force_refresh: bool = False,
+    ) -> ValidationReport:
         if channel_id:
             self._last_run[channel_id] = time.monotonic()
 
@@ -5433,6 +5581,9 @@ class PublicRepoValidator:
         for cand in candidates:
             if not source_resolver.is_safe_public_host(cand.host):
                 continue
+            if is_off_topic_blocklisted(cand.host, cand.slug):
+                logger.info("Skipping off-topic README mirror candidate %s/%s for %s/%s", cand.host, cand.slug, host, repo)
+                continue
             # Prefer a named source release archive on the mirror (handles repos where the git tree is stale/empty).
             cand_arch = await _try_release_archive(cand.host, cand.slug, scheme=cand.scheme, is_mirror=True)
             if cand_arch is not None:
@@ -5615,6 +5766,25 @@ class PublicRepoValidator:
         report.dev_mode = dev_mode
         report.source_files = len(source_blobs)
         report.parent_spec = parent_spec
+        if _REQUIRE_ECOSYSTEM_RELEVANCE.get():
+            rel_ok, rel_reason = is_ecosystem_relevant_repo(
+                host=host,
+                repo=repo,
+                display=display,
+                description=description,
+                tree_paths=tree_paths,
+                file_contents=file_contents,
+                overlap_matches=report.overlap_matches,
+                is_mod=report.is_mod,
+            )
+            if not rel_ok:
+                logger.info("Rejected off-topic submission %s/%s (%s)", host, repo, rel_reason)
+                return _failed(
+                    "Rejected: this repository does not appear to be an Xbox / console compatibility "
+                    "runtime, launcher, or mod (no Xbox/GDK/D3D12X/ecosystem markers or corpus overlap found).",
+                    files_scanned=len(file_contents),
+                    tree_entries=len(tree_paths),
+                )
         return await self._finish_run(
             run, report, scan, file_contents, deepseek,
             host=host, repo=repo, tree_paths=tree_paths, source_blobs=source_blobs,

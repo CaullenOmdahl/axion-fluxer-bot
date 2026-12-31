@@ -869,3 +869,48 @@ impl DarnerGpuScheduler {
         assert rep.novel_pct > 10.0  # Darner keeps its own `darner_sched.rs` as Original!
     finally:
         store.close()
+
+
+def test_off_topic_blocklist_and_ecosystem_relevance_gate() -> None:
+    """Obviously unrelated projects (Proton, generic web/CLI apps) are rejected while clean-room runtimes pass."""
+    from bot.repo_validator import is_ecosystem_relevant_repo, is_off_topic_blocklisted
+
+    assert is_off_topic_blocklisted("https://github.com/GloriousEggroll/proton-ge-custom")
+    assert is_off_topic_blocklisted("github.com", "ValveSoftware/Proton")
+    assert not is_off_topic_blocklisted("github.com", "AxionRuntime/Axion")
+
+    # Generic unrelated React/Python app -> rejected
+    ok, _reason = is_ecosystem_relevant_repo(
+        host="github.com",
+        repo="someone/weather-dashboard",
+        display="someone/weather-dashboard",
+        description="A simple React weather forecast dashboard",
+        tree_paths=["package.json", "src/App.tsx", "src/WeatherCard.tsx", "README.md"],
+        file_contents={"README.md": "# Weather Dashboard\nShows local temperatures using OpenWeatherMap API."},
+        overlap_matches=[],
+    )
+    assert not ok
+
+    # Clean-room Xbox Series / D3D12X / GDK runtime with 0% overlap -> accepted
+    ok_rt, _reason_rt = is_ecosystem_relevant_repo(
+        host="github.com",
+        repo="newdev/clean-era-runtime",
+        display="newdev/clean-era-runtime",
+        description="Clean-room Xbox Series compatibility layer with D3D12X to Vulkan translation",
+        tree_paths=["Cargo.toml", "src/d3d12x/mod.rs", "src/xgameruntime.rs"],
+        file_contents={"README.md": "Translates D3D12_X and WinGDK calls to Vulkan on RDNA2."},
+        overlap_matches=[],
+    )
+    assert ok_rt
+
+    # Blocklisted upstream project -> always rejected even if it mentions Vulkan/D3D12
+    ok_proton, _reason_p = is_ecosystem_relevant_repo(
+        host="github.com",
+        repo="GloriousEggroll/proton-ge-custom",
+        display="GloriousEggroll/proton-ge-custom",
+        description="Compatibility tool for Steam Play based on Wine and DXVK/vkd3d-proton",
+        tree_paths=["Makefile", "README.md"],
+        file_contents={"README.md": "Custom Proton build with vkd3d-proton and Vulkan."},
+        overlap_matches=[],
+    )
+    assert not ok_proton
