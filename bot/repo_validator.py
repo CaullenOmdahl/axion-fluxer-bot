@@ -1235,40 +1235,89 @@ def is_help_command(
     return cleaned.lower() == "!help"
 
 
-def format_help_embed(*, is_external_guild: bool = False) -> dict[str, Any]:
-    """Build a Fluxer rich embed listing available bot commands."""
+def format_help_embed(
+    *,
+    is_external_guild: bool = False,
+    is_dm: bool = False,
+    is_owner: bool = False,
+    is_staff: bool = False,
+    can_manage_anchors: bool = False,
+) -> dict[str, Any]:
+    """Build a Fluxer rich embed listing commands scoped to the requester and channel context.
+
+    // INVARIANT (scoped-help): never leak staff/owner moderation commands or cross-server
+    // Portwatch triage flags in external guilds or to non-staff/non-owner users.
+    """
     prefix = "@Axion " if is_external_guild else ""
+    can_write_meta = is_owner or is_staff or can_manage_anchors
+
+    anchor_lines = [f"• `{prefix}!anchor list` — show built-in and custom anchor repos."]
+    if can_write_meta:
+        anchor_lines.append(f"• `{prefix}!anchor add [label] <repo_or_url>` — add a GitHub, GitLab, Forgejo, or Radicle anchor.")
+        anchor_lines.append(f"• `{prefix}!anchor remove <label>` — remove a custom anchor.")
+
+    ledger_lines = [
+        f"• `{prefix}!ledger [list [status]]` — list tracked repos, lifecycle states, and last validation scores.",
+        f"• `{prefix}!ledger show <repo_or_url>` — inspect one repo's ledger state and relocation lineage.",
+    ]
+    if can_write_meta:
+        ledger_lines.append(f"• `{prefix}!ledger status <repo> <active|dmca|relocated|archived|private|unreachable> [notes]` — update repo state.")
+        ledger_lines.append(f"• `{prefix}!ledger link <old_repo> <new_repo> [reason]` — cross-link a repo after relocation / DMCA move.")
+
     fields: list[dict[str, Any]] = [
         {
             "name": "Repository Validator",
             "value": (
-                f"• `{prefix}!validate [--dev] <repo>` — audit Hardware Fidelity, DMCA Risk, Line-Verified Shared LOC, and AI Deep Audit (pass `--dev` for concrete issue remediation advice; auto-detects mods/plugins where enabled).\n"
+                f"• `{prefix}!validate [--dev] <repo>` — audit Hardware Fidelity, DMCA Risk, Provenance Overlap, and AI Deep Audit (pass `--dev` for concrete remediation advice).\n"
                 "• **Supported hosts:** GitHub (`owner/repo`, `owner/repo@branch`), GitLab (`https://gitlab.com/...`), "
-                "Forgejo/Gitea (`https://codeberg.org/owner/repo`), and Radicle (`https://radicle.network/nodes/<seed>/rad:<rid>` or `rad:<rid>`).\n"
-                "• **Roles:** Helper, Moderator, Admin, Lead Dev, Veteran Tester, or bot owner."
+                "Forgejo/Gitea (`https://codeberg.org/owner/repo`), and Radicle (`https://radicle.network/nodes/<seed>/rad:<rid>` or `rad:<rid>`)."
             ),
             "inline": False,
         },
         {
-            "name": "Anchor Repos (LOC Overlap)",
-            "value": (
-                f"• `{prefix}!anchor list` — show built-in (`Vodka`, `Larp`) and custom anchor repos.\n"
-                f"• `{prefix}!anchor add [label] <repo_or_url>` — add a GitHub, GitLab, Forgejo, or Radicle anchor *(Moderator / Admin / Lead Dev)*.\n"
-                f"• `{prefix}!anchor remove <label>` — remove a custom anchor *(Moderator / Admin / Lead Dev)*."
-            ),
+            "name": "Anchor Repos",
+            "value": "\n".join(anchor_lines),
             "inline": False,
         },
         {
-            "name": "Repository Ledger & Relocation Linking",
-            "value": (
-                f"• `{prefix}!ledger [list [status]]` — list all tracked repos, lifecycle states, and last validation scores.\n"
-                f"• `{prefix}!ledger show <repo_or_url>` — inspect one repo's ledger state and full relocation lineage.\n"
-                f"• `{prefix}!ledger status <repo> <active|dmca|relocated|archived|private|unreachable> [notes]` — update repo state.\n"
-                f"• `{prefix}!ledger link <old_repo> <new_repo> [reason]` — cross-link a repo after relocation / DMCA move (e.g. `dmca`)."
-            ),
+            "name": "Repository Ledger & Relocations",
+            "value": "\n".join(ledger_lines),
             "inline": False,
         },
     ]
+
+    # Personal Owner DM scope: full cross-server read-only triage (Portwatch + Axion) + Axion staff commands.
+    if is_dm and is_owner:
+        fields.append(
+            {
+                "name": "Personal Moderation & Triage (Owner DM)",
+                "value": (
+                    "• `!modbrief [hours] [portwatch|axion]` — N-hour incident briefing (busiest channels, active timeouts, new accounts `<7d`, flagged mod/dispute mentions).\n"
+                    "• `!moddossier <user> [hours] [portwatch|axion]` — user metadata, snowflake age, join date, active timeout, cross-channel history, ledger matches & alt signals.\n"
+                    "• `!modtimeline <user_or_query> [hours] [portwatch|axion]` — chronological cross-channel message search.\n"
+                    "• `!modaudit [hours] [action] [axion]` — guild audit log, bans, and active timeouts *(Portwatch is strictly read-only)*.\n"
+                    "• `!strikes <user>` — check 30-day strike count | `!modstatus` — bot runtime status.\n"
+                    "• Plain DM message — natural-language owner/admin assistant."
+                ),
+                "inline": False,
+            }
+        )
+    # Axion home guild staff scope (never leaked in external guilds or to non-staff).
+    elif (not is_external_guild) and (not is_dm) and (is_staff or is_owner):
+        fields.append(
+            {
+                "name": "Axion Staff Moderation",
+                "value": (
+                    "• `!modbrief [hours]` — N-hour Axion incident briefing.\n"
+                    "• `!moddossier <user> [hours]` — user metadata, history, ledger matches & alt signals.\n"
+                    "• `!modtimeline <user_or_query> [hours]` — chronological cross-channel search.\n"
+                    "• `!modaudit [hours] [action]` — Axion audit log, bans, and active timeouts.\n"
+                    "• `!strikes <user>` — check 30-day strike count | `!modstatus` — bot runtime status."
+                ),
+                "inline": False,
+            }
+        )
+
     if not is_external_guild:
         fields.append(
             {
@@ -1277,19 +1326,27 @@ def format_help_embed(*, is_external_guild: bool = False) -> dict[str, Any]:
                     "• `!link <github_username>` — link Fluxer ↔ GitHub and mint a Contributor Kit code (best in DM).\n"
                     "• `!whoami` — show your linked GitHub account.\n"
                     "• `!mystrikes` — check your moderation strike count.\n"
-                    "• Mention `@Axion` with a question to ask the Axion help-desk assistant."
-                ),
+                    + ("" if is_dm else "• Mention `@Axion` with a question to ask the Axion help-desk assistant.")
+                ).rstrip(),
                 "inline": False,
             }
         )
+
+    scope_label = (
+        "Owner DM" if (is_dm and is_owner)
+        else "Direct Message" if is_dm
+        else "External Server" if is_external_guild
+        else "Axion Staff" if (is_staff or is_owner)
+        else "Axion Server"
+    )
     return {
-        "author": {"name": "Axion Validator"},
+        "author": {"name": f"Axion Bot • {scope_label}"},
         "title": "Command Reference",
         "url": "https://github.com/CaullenOmdahl/axion-fluxer-bot",
         "color": 0x3498DB,
         "fields": fields,
         "footer": {
-            "text": "Open-source rubric & code: github.com/CaullenOmdahl/axion-fluxer-bot"
+            "text": "Scoped to your role & channel • github.com/CaullenOmdahl/axion-fluxer-bot"
         },
     }
 

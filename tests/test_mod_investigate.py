@@ -172,3 +172,33 @@ class ModInvestigateTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HelpScopingTests(unittest.TestCase):
+    def test_help_is_strictly_scoped_by_user_and_place(self) -> None:
+        from bot.repo_validator import format_help_embed
+
+        # 1. Owner DM: shows full personal cross-server triage + Axion community
+        owner_dm = str(format_help_embed(is_dm=True, is_owner=True, is_staff=True, can_manage_anchors=True))
+        self.assertIn("Personal Moderation & Triage (Owner DM)", owner_dm)
+        self.assertIn("!modbrief [hours] [portwatch|axion]", owner_dm)
+        self.assertIn("!anchor add", owner_dm)
+
+        # 2. External guild (even for owner!): NEVER leaks mod/triage or Axion community commands
+        ext_owner = str(format_help_embed(is_external_guild=True, is_owner=True, is_staff=True, can_manage_anchors=True))
+        self.assertNotIn("!modbrief", ext_owner)
+        self.assertNotIn("!mystrikes", ext_owner)
+        self.assertIn("@Axion !validate", ext_owner)
+
+        # 3. Axion staff in home guild: shows Axion Staff Moderation without Portwatch cross-server flags
+        axion_staff = str(format_help_embed(is_external_guild=False, is_dm=False, is_owner=False, is_staff=True))
+        self.assertIn("Axion Staff Moderation", axion_staff)
+        self.assertIn("!modbrief [hours]", axion_staff)
+        self.assertNotIn("portwatch", axion_staff.lower())
+
+        # 4. Non-staff validator user in DM or Axion: no mod commands, no anchor add/remove
+        regular = str(format_help_embed(is_external_guild=False, is_dm=False, is_owner=False, is_staff=False, can_manage_anchors=False))
+        self.assertNotIn("!modbrief", regular)
+        self.assertNotIn("!anchor add", regular)
+        self.assertNotIn("!ledger status", regular)
+        self.assertIn("!validate", regular)

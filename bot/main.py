@@ -398,10 +398,24 @@ class AxionBot:
                     reply_to_message_id=message_id,
                 )
                 return
+            if not self.admin.owner_id and self.cfg.guild_id:
+                self.admin.owner_id = await self.fluxer.get_owner_id(self.cfg.guild_id)
+            help_is_owner = bool(self.admin.owner_id and author_id == self.admin.owner_id)
+            help_roles = self._member_roles(data) if not is_dm else set()
+            help_is_staff = help_is_owner or ((not is_dm) and (not is_external_guild) and self._is_staff(help_roles))
+            help_can_anchors = await self._can_manage_anchors(guild_id, author_id, data, is_dm)
             await self.fluxer.send_message(
                 channel_id,
                 "",
-                embeds=[format_help_embed(is_external_guild=is_external_guild)],
+                embeds=[
+                    format_help_embed(
+                        is_external_guild=is_external_guild,
+                        is_dm=is_dm,
+                        is_owner=help_is_owner,
+                        is_staff=help_is_staff,
+                        can_manage_anchors=help_can_anchors,
+                    )
+                ],
                 reply_to_message_id=message_id,
             )
             return
@@ -741,9 +755,12 @@ class AxionBot:
         attachments = [str(a.get("filename", "")) for a in raw_attachments if a.get("filename")]
 
         roles = self._member_roles(data) if not is_dm else set()
+        if not self.admin.owner_id and self.cfg.guild_id:
+            self.admin.owner_id = await self.fluxer.get_owner_id(self.cfg.guild_id)
+        is_owner = bool(self.admin.owner_id and author_id == self.admin.owner_id)
         # These two only steer the message filter and the ! commands below. What the assistant
         # may do is decided by `_tier`, which also works in DMs.
-        is_staff = (not is_dm) and self._is_staff(roles)
+        is_staff = is_owner or ((not is_dm) and self._is_staff(roles))
         is_contributor = (not is_dm) and self._is_contributor(roles)
 
         # --- #verify self-verification flow ---
@@ -884,7 +901,8 @@ class AxionBot:
                     rest: list[str] = []
                     for tok in tokens:
                         tl = tok.lower()
-                        if tl in ("portwatch", "pw", "axion") or (tl.isdigit() and len(tl) >= 17 and gid_out == target_gid):
+                        # Only the bot owner may target external guilds (e.g. portwatch); non-owner staff stay scoped to Axion.
+                        if is_owner and (tl in ("portwatch", "pw", "axion") or (tl.isdigit() and len(tl) >= 17 and gid_out == target_gid)):
                             gid_out = resolve_guild_id(tl, default_guild_id=target_gid)
                         elif tl.endswith("h") and tl[:-1].replace(".", "", 1).isdigit():
                             hrs_out = max(0.5, min(168.0, float(tl[:-1])))
@@ -907,14 +925,16 @@ class AxionBot:
                     elif cmd == "!moddossier":
                         g_id, hrs, rest = _pop_guild_and_hours(args, 72.0)
                         if not rest:
-                            text_out = "Usage: `!moddossier <username_or_id> [hours] [portwatch|axion]`"
+                            guild_hint = " [portwatch|axion]" if is_owner else ""
+                            text_out = f"Usage: `!moddossier <username_or_id> [hours]{guild_hint}`"
                         else:
                             rep = await mod_dossier(self.fluxer, g_id, rest[0], hours=hrs, memory=self.memory)
                             text_out = format_dossier(rep)
                     else:  # !modtimeline
                         g_id, hrs, rest = _pop_guild_and_hours(args, 24.0)
                         if not rest:
-                            text_out = "Usage: `!modtimeline <user_or_keyword> [hours] [portwatch|axion]`"
+                            guild_hint = " [portwatch|axion]" if is_owner else ""
+                            text_out = f"Usage: `!modtimeline <user_or_keyword> [hours]{guild_hint}`"
                         else:
                             q_str = " ".join(rest)
                             rep = await mod_timeline(self.fluxer, g_id, query=q_str, hours=hrs)
