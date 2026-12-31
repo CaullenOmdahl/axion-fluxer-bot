@@ -635,3 +635,49 @@ impl ChildTelemetry {
     finally:
         store.close()
         mem.close()
+
+
+def test_relocated_self_mirror_never_cannibalizes_novel_pct(tmp_path: Path) -> None:
+    """Regression (EngineHook): a repo linked via `repo_relocations` must never match 100% against its own mirror."""
+    from bot.memory import MemoryStore
+
+    mem_path = str(tmp_path / "mem.db")
+    prov_path = str(tmp_path / "prov.db")
+    mem = MemoryStore(mem_path)
+    store = ProvenanceStore(mem_path, prov_path)
+    try:
+        code = _sample_gpu_rust("enginehook", "")
+        ingest_repository_snapshot(
+            store,
+            repo_id="codefloe.com/shadowdev002/enginehook",
+            display_repo="shadowdev002/EngineHook",
+            host="codefloe.com",
+            url="https://codefloe.com/shadowdev002/EngineHook",
+            branch="main",
+            head_sha="a" * 40,
+            files={"src/hook.rs": code},
+            observed_at=1767200000,
+        )
+        ingest_repository_snapshot(
+            store,
+            repo_id="git.gtahub.st/savagecore/enginehook",
+            display_repo="savagecore/EngineHook",
+            host="git.gtahub.st",
+            url="https://git.gtahub.st/savagecore/EngineHook",
+            branch="main",
+            head_sha="a" * 40,
+            files={"src/hook.rs": code},
+            observed_at=1767200000,
+        )
+        with store._write_lock:
+            store._mem_conn.execute(
+                "INSERT OR REPLACE INTO repo_relocations(from_repo_key, to_repo_key, reason, created_at) VALUES (?, ?, ?, ?)",
+                ("codefloe.com/shadowdev002/enginehook", "git.gtahub.st/savagecore/enginehook", "relocated", 1767200000),
+            )
+            store._mem_conn.commit()
+        rep = compute_provenance_for_repo(store, "codefloe.com/shadowdev002/enginehook")
+        assert rep.novel_pct == 100.0
+        assert all(s["id"] != "git.gtahub.st/savagecore/enginehook" for s in rep.slices)
+    finally:
+        store.close()
+        mem.close()

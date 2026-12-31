@@ -420,26 +420,39 @@ def compute_provenance_for_repo(
         if str(r[2]) == "commit":
             commit_receipts[(str(r[0]), str(r[1]), str(r[3]))] = (int(r[4]), r[5])
 
-    # Build relocation lower_bound(B) = min(created_at) across B's relocation chain (SPEC §2.4)
+    # Build relocation/mirror equivalence classes (SPEC Step 0):
+    # - `lower_bound(B) = min(created_at)` across B's relocation chain (SPEC §2.4).
+    # - `self_equiv_ids` = every relocated/merged/mirror alias of `target_repo_id` so a repo
+    #   NEVER cannibalizes its own `novel_pct` by matching 100% against its own mirror/relocation!
     reloc_adj: dict[str, set[str]] = defaultdict(set)
     for src, dst in reloc_rows:
-        s_l, d_l = str(src), str(dst)
+        s_l, d_l = str(src).strip(), str(dst).strip()
+        if not s_l or not d_l:
+            continue
         reloc_adj[s_l].add(d_l)
         reloc_adj[d_l].add(s_l)
+        if not s_l.startswith("rad:"):
+            reloc_adj[s_l.lower()].add(d_l if d_l.startswith("rad:") else d_l.lower())
+        if not d_l.startswith("rad:"):
+            reloc_adj[d_l.lower()].add(s_l if s_l.startswith("rad:") else s_l.lower())
 
-    def _lower_bound(rid: str) -> int | None:
+    def _equiv_component(rid: str) -> set[str]:
         visited: set[str] = set()
         stack = [rid]
-        vals: list[int] = []
+        if not rid.startswith("rad:"):
+            stack.append(rid.lower())
         while stack:
             cur = stack.pop()
             if cur in visited:
                 continue
             visited.add(cur)
-            c_ts = repo_created_at.get(cur)
-            if c_ts is not None:
-                vals.append(int(c_ts))
             stack.extend(reloc_adj.get(cur, ()))
+        return visited
+
+    self_equiv_ids = _equiv_component(target_repo_id)
+
+    def _lower_bound(rid: str) -> int | None:
+        vals = [int(repo_created_at[cur]) for cur in _equiv_component(rid) if repo_created_at.get(cur) is not None]
         return min(vals) if vals else None
 
     # Load target default head and deduplicated denominator-eligible files (path-filtered!)
@@ -520,7 +533,7 @@ def compute_provenance_for_repo(
         heads: dict[str, dict[str, Any]] = {}
         for r in rows:
             rid = str(r["repo_id"])
-            if rid in quarantined_set or rid in heads:
+            if rid in quarantined_set or rid in self_equiv_ids or rid in heads:
                 continue
             heads[rid] = {
                 "oid_algo": str(r["oid_algo"]),
@@ -706,7 +719,7 @@ def compute_provenance_for_repo(
             tuple[str, LoadedV1Snapshot, frozenset[str], dict[str, Counter[int]], dict[int, list[str]]]
         ] = []
         for v1_rid, v1_snap in v1_snapshots.items():
-            if v1_rid == target_repo_id:
+            if v1_rid in self_equiv_ids:
                 continue
             sha_set = frozenset(v1_snap.blob_shas.values())
             dist = _v1_distinctive_lines(v1_snap)
@@ -918,12 +931,12 @@ def compute_provenance_for_repo(
 
         total_novel_tokens += interval_length(uncovered)
 
-    # Fold sub-0.5% horizontal donors into honest `minor_shared` slice (never into "original"!).
+    # Fold sub-0.5% horizontal / co-origin donors into honest `minor_shared` slice (never into "original"!).
     final_bucket_tokens: dict[str, int] = {}
     minor_shared_tokens = 0
     for rid, toks in bucket_tokens.items():
         pct = (100.0 * toks) / denom_tokens
-        if bucket_role.get(rid) == "horizontal" and pct < MINOR_SLICE_FOLD_PCT:
+        if bucket_role.get(rid) in ("horizontal", "co_origin") and pct < MINOR_SLICE_FOLD_PCT:
             minor_shared_tokens += toks
         else:
             final_bucket_tokens[rid] = toks
