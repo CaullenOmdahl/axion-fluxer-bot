@@ -133,10 +133,17 @@ async def _pin_remote_url(url: str) -> tuple[str, ...]:
     return ()
 
 
-async def _git(*args: str, folder: Path | None = None, seconds: float = QUERY_SECONDS, extra_cfg: tuple[str, ...] = ()) -> bytes:
+async def _git(
+    *args: str,
+    folder: Path | None = None,
+    seconds: float = QUERY_SECONDS,
+    extra_cfg: tuple[str, ...] = (),
+    allow_local_bundle: bool = False,
+) -> bytes:
     where = ("--git-dir", str(folder)) if folder else ()
+    env = {**_env(), "GIT_ALLOW_PROTOCOL": "file"} if allow_local_bundle else _env()
     process = await asyncio.create_subprocess_exec(
-        *_GIT, *extra_cfg, *where, *args, env=_env(), start_new_session=True,
+        *_GIT, *extra_cfg, *where, *args, env=env, start_new_session=True,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     output = asyncio.ensure_future(process.communicate())
     deadline = time.monotonic() + seconds
@@ -157,10 +164,15 @@ async def _git(*args: str, folder: Path | None = None, seconds: float = QUERY_SE
     return out
 
 
+def _is_local_bundle(url: str) -> bool:
+    """True only for local `.bundle` files created inside our own temp dir by `fetch_bt_webseed_bundle`."""
+    return "://" not in url and url.endswith(".bundle") and "axion-bt-bundle-" in url
+
+
 async def remote_refs(url: str, *patterns: str) -> dict[str, str]:
     """`ref name -> commit` for exact names or patterns, in the host's order (`git ls-remote`)."""
     pin = await _pin_remote_url(url)
-    out = await _git("ls-remote", "--", url, *patterns, extra_cfg=pin)
+    out = await _git("ls-remote", "--", url, *patterns, extra_cfg=pin, allow_local_bundle=_is_local_bundle(url))
     rows = (line.split("\t", 1) for line in out.decode("utf-8", "replace").splitlines() if "\t" in line)
     return {name: sha for sha, name in rows}
 
@@ -202,9 +214,10 @@ class GitRepo:
                 obj_fmt = "sha256" if _SHA256_RE.fullmatch(ref) else "sha1"
                 await _git("init", "--quiet", "--bare", f"--object-format={obj_fmt}", str(self._folder))
             pin = await _pin_remote_url(self.url)
-            depth_args = (f"--depth={depth}",) if "://" in self.url else ()
+            is_bundle = _is_local_bundle(self.url)
+            depth_args = () if is_bundle or "://" not in self.url else (f"--depth={depth}",)
             await _git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", *depth_args, "--", self.url, ref,
-                       folder=self._folder, seconds=FETCH_SECONDS, extra_cfg=pin)
+                       folder=self._folder, seconds=FETCH_SECONDS, extra_cfg=pin, allow_local_bundle=is_bundle)
             return (await _git("rev-parse", "FETCH_HEAD^{commit}", folder=self._folder)).decode().strip()
 
     async def files(self, commit: str) -> list[RepoFile]:
@@ -264,7 +277,7 @@ class GitRepo:
     async def older_versions(self, commit: str) -> list[str]:
         """Up to 3 earlier versions: newest release tags, else release commits, else spaced commits."""
         pin = await _pin_remote_url(self.url)
-        tags = (await _git("ls-remote", "--tags", "--refs", "--sort=-v:refname", "--", self.url, extra_cfg=pin)).decode("utf-8", "replace")
+        tags = (await _git("ls-remote", "--tags", "--refs", "--sort=-v:refname", "--", self.url, extra_cfg=pin, allow_local_bundle=_is_local_bundle(self.url))).decode("utf-8", "replace")
         names = [line.split("\t", 1)[1] for line in tags.splitlines() if "\t" in line]
         if names:
             return names[:3]
