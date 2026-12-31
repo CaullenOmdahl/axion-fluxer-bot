@@ -626,42 +626,53 @@ def compute_provenance_for_repo(
             blob_cache[bid] = val
             return val
 
+        _MAX_CANDIDATE_QUERY_HASHES = 512
+
         for tf in target_files:
             t_path = tf["path"]
             t_tok = tf["token_count"]
             t_raw = tf["raw_spans"]
             t_norm = tf["norm_spans"]
-            raw_q = list({u64_to_i64(s.hash64) for s in t_raw if s.hash64 not in raw_stoplist})
-            norm_q = list({u64_to_i64(s.hash64) for s in t_norm if s.hash64 not in norm_stoplist})
-            if not raw_q and not norm_q:
+            # Deterministic uniform stride for candidate narrowing ONLY on huge files (>512 spans),
+            # sorted by signed int64 hash64 so SQLite scans `kgram_index` leaf pages sequentially!
+            # Surviving candidates are ALWAYS matched against 100% of `t_raw` and `t_norm`.
+            raw_filtered = [u64_to_i64(s.hash64) for s in t_raw if s.hash64 not in raw_stoplist]
+            norm_filtered = [u64_to_i64(s.hash64) for s in t_norm if s.hash64 not in norm_stoplist]
+            if not raw_filtered and not norm_filtered:
                 continue
+
+            raw_stride = max(1, (len(raw_filtered) + _MAX_CANDIDATE_QUERY_HASHES - 1) // _MAX_CANDIDATE_QUERY_HASHES)
+            norm_stride = max(1, (len(norm_filtered) + _MAX_CANDIDATE_QUERY_HASHES - 1) // _MAX_CANDIDATE_QUERY_HASHES)
+            raw_q = sorted(set(raw_filtered[::raw_stride]))
+            norm_q = sorted(set(norm_filtered[::norm_stride]))
+            raw_min_hits = 1 if raw_stride >= 4 else (2 if raw_stride >= 2 else MIN_CONTIGUOUS_RUN_M)
+            norm_min_hits = 1 if norm_stride >= 4 else (2 if norm_stride >= 2 else MIN_CONTIGUOUS_RUN_M)
 
             raw_counts: Counter[int] = Counter()
             norm_counts: Counter[int] = Counter()
-            for ch, hlist, bucket in ((0, raw_q, raw_counts), (1, norm_q, norm_counts)):
-                if not hlist:
-                    continue
-                for i in range(0, len(hlist), 400):
-                    chunk = hlist[i : i + 400]
-                    q = ",".join("?" * len(chunk))
-                    rows = p.execute(
-                        f"""
-                        SELECT blob_id, COUNT(*) AS cnt
-                        FROM kgram_index
-                        WHERE fp_version = ? AND channel = ? AND hash64 IN ({q})
-                        GROUP BY blob_id
-                        """,
-                        [FP_VERSION, ch, *chunk],
-                    ).fetchall()
-                    for bid, cnt in rows:
-                        bucket[int(bid)] += int(cnt)
+            prev_rf = p.row_factory
+            p.row_factory = None
+            try:
+                for ch, hlist, bucket in ((0, raw_q, raw_counts), (1, norm_q, norm_counts)):
+                    if not hlist:
+                        continue
+                    for i in range(0, len(hlist), 400):
+                        chunk = hlist[i : i + 400]
+                        q = ",".join("?" * len(chunk))
+                        for (bid,) in p.execute(
+                            f"SELECT blob_id FROM kgram_index WHERE fp_version = ? AND channel = ? AND hash64 IN ({q})",
+                            [FP_VERSION, ch, *chunk],
+                        ):
+                            bucket[bid] += 1
+            finally:
+                p.row_factory = prev_rf
 
             survivor_scores: dict[int, int] = {}
             for bid, cnt in raw_counts.items():
-                if cnt >= MIN_CONTIGUOUS_RUN_M:
+                if cnt >= raw_min_hits:
                     survivor_scores[bid] = max(survivor_scores.get(bid, 0), cnt)
             for bid, cnt in norm_counts.items():
-                if cnt >= MIN_CONTIGUOUS_RUN_M:
+                if cnt >= norm_min_hits:
                     survivor_scores[bid] = max(survivor_scores.get(bid, 0), cnt)
             if not survivor_scores:
                 continue
