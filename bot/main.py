@@ -390,8 +390,12 @@ class AxionBot:
             oldest = min(self._lineage_pickers, key=lambda k: float(self._lineage_pickers[k].get("created_at", 0.0)))
             self._lineage_pickers.pop(oldest, None)
 
-    async def _handle_lineage_reaction(self, data: dict[str, Any]) -> None:
-        """Handle reaction clicks on `!lineage` disambiguation pickers."""
+    async def _handle_lineage_reaction(self, data: dict[str, Any], *, removed: bool = False) -> None:
+        """Handle reaction add/remove on `!lineage` disambiguation pickers (invoker-only).
+
+        // INVARIANT (lineage-picker-owner): only the user who invoked `!lineage` may select or
+        // unselect options on that picker; unselecting resets back to the query screen.
+        """
         user_id = str(data.get("user_id") or "")
         if not user_id or user_id == (self.fluxer.bot_user_id or ""):
             return
@@ -402,32 +406,53 @@ class AxionBot:
         picker = self._lineage_pickers.get(message_id)
         if not picker:
             return
-        is_owner = bool(self.admin.owner_id and user_id == self.admin.owner_id)
-        if user_id != picker.get("author_id") and not is_owner:
+        # Strictly respond ONLY to the person who invoked `!lineage`.
+        if user_id != str(picker.get("author_id") or ""):
             return
         emoji_obj = data.get("emoji") or {}
         emoji_name = str(emoji_obj.get("name") or "") if isinstance(emoji_obj, dict) else str(emoji_obj)
         emoji_norm = emoji_name.replace("\ufe0f", "")
         options = picker.get("options") or {}
-        chosen_rid = options.get(emoji_name) or options.get(emoji_norm)
+        matched_emoji = emoji_name if emoji_name in options else (emoji_norm if emoji_norm in options else "")
+        if not matched_emoji:
+            return
+        ch_id = str(data.get("channel_id") or picker.get("channel_id") or "")
+        if not ch_id:
+            return
+
+        selected: list[str] = picker.setdefault("selected", [])
+        if removed:
+            if matched_emoji in selected:
+                selected.remove(matched_emoji)
+            if not selected:
+                # Reset back to the original query picker screen.
+                await self.fluxer.replace_with_card(ch_id, message_id, None, content=str(picker.get("content") or ""))
+                return
+            target_emoji = selected[-1]
+        else:
+            if matched_emoji in selected:
+                selected.remove(matched_emoji)
+            selected.append(matched_emoji)
+            target_emoji = matched_emoji
+
+        chosen_rid = options.get(target_emoji)
         if not chosen_rid:
             return
         mat = self.provenance.load_materialized_build(chosen_rid)
         if not mat:
             return
         embed = self._build_lineage_embed_for_repo(mat, fallback_key=chosen_rid)
-        ch_id = str(data.get("channel_id") or picker.get("channel_id") or "")
-        if not ch_id:
-            return
-        # Keep the picker legend in `content` so the user can click other reactions to switch cards.
-        picker_content = str(picker.get("content") or "")
-        replaced = await self.fluxer.replace_with_card(ch_id, message_id, embed, content=picker_content)
+        header = f"Showing {target_emoji} — unselect {target_emoji} to return to matches, or click another letter to switch."
+        replaced = await self.fluxer.replace_with_card(ch_id, message_id, embed, content=header)
         if not replaced:
             await self.fluxer.send_message(ch_id, "", embeds=[embed], reply_to_message_id=message_id)
 
     async def handle_event(self, event_name: str, data: dict[str, Any]) -> None:
         if event_name == "MESSAGE_REACTION_ADD":
-            await self._handle_lineage_reaction(data)
+            await self._handle_lineage_reaction(data, removed=False)
+            return
+        if event_name == "MESSAGE_REACTION_REMOVE":
+            await self._handle_lineage_reaction(data, removed=True)
             return
         if event_name not in ("MESSAGE_CREATE", "MESSAGE_UPDATE"):
             return
@@ -840,6 +865,7 @@ class AxionBot:
                         "channel_id": channel_id,
                         "options": options_map,
                         "content": picker_text,
+                        "selected": [],
                         "created_at": time.monotonic(),
                     }
                     for emoji, _, _, _ in picker_items:

@@ -311,3 +311,67 @@ class LineageCommandTests(unittest.TestCase):
         self.assertIn(LINEAGE_PICKER_EMOJIS[1], picker_text)
         self.assertIn("alice/larp", picker_text)
         self.assertIn("85.0%", picker_text)
+
+
+class LineageReactionLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invoker_only_and_unselect_resets_to_query_screen(self) -> None:
+        import time
+        from unittest import mock
+        from bot.main import AxionBot
+        from bot.repo_validator import LINEAGE_PICKER_EMOJIS
+
+        bot = AxionBot.__new__(AxionBot)
+        bot.cfg = mock.Mock()
+        bot.fluxer = mock.Mock(bot_user_id="BOT_ID")
+        bot.fluxer.replace_with_card = mock.AsyncMock(return_value=True)
+        bot.fluxer.send_message = mock.AsyncMock(return_value={})
+        bot.memory = mock.Mock()
+        bot.memory.get_ledger_entry.return_value = None
+        bot.memory.get_repo_lineage.return_value = ([], [])
+        bot.provenance = mock.Mock()
+        bot.provenance.load_materialized_build.side_effect = lambda rid: {
+            "repo_id": rid,
+            "denom_tokens": 100,
+            "novel_tokens": 50,
+            "novel_pct": 50.0,
+            "lineage_state": "independent",
+            "slices": [{"id": "original", "label": "Novel", "role": "original", "tokens": 50, "pct": 50.0}],
+        }
+        a_emoji, b_emoji = LINEAGE_PICKER_EMOJIS[0], LINEAGE_PICKER_EMOJIS[1]
+        bot._lineage_pickers = {
+            "MSG_1": {
+                "author_id": "USER_A",
+                "channel_id": "CH_1",
+                "options": {a_emoji: "git.larpcity.xyz/larpcity/larp", b_emoji: "github.com/larpcity/larp"},
+                "content": "QUERY SCREEN TEXT",
+                "selected": [],
+                "created_at": time.monotonic(),
+            }
+        }
+
+        # 1. Another user reacting is ignored
+        await bot.handle_event(
+            "MESSAGE_REACTION_ADD",
+            {"user_id": "OTHER_USER", "message_id": "MSG_1", "channel_id": "CH_1", "emoji": {"name": a_emoji}},
+        )
+        self.assertEqual(bot.fluxer.replace_with_card.await_count, 0)
+
+        # 2. Invoker selects A -> shows A's card
+        await bot.handle_event(
+            "MESSAGE_REACTION_ADD",
+            {"user_id": "USER_A", "message_id": "MSG_1", "channel_id": "CH_1", "emoji": {"name": a_emoji}},
+        )
+        self.assertEqual(bot.fluxer.replace_with_card.await_count, 1)
+        args, kwargs = bot.fluxer.replace_with_card.call_args
+        self.assertIsNotNone(args[2])
+        self.assertIn(a_emoji, kwargs["content"])
+
+        # 3. Invoker unselects A -> resets back to query screen (embed=None, original content)
+        await bot.handle_event(
+            "MESSAGE_REACTION_REMOVE",
+            {"user_id": "USER_A", "message_id": "MSG_1", "channel_id": "CH_1", "emoji": {"name": a_emoji}},
+        )
+        self.assertEqual(bot.fluxer.replace_with_card.await_count, 2)
+        args, kwargs = bot.fluxer.replace_with_card.call_args
+        self.assertIsNone(args[2])
+        self.assertEqual(kwargs["content"], "QUERY SCREEN TEXT")

@@ -195,13 +195,14 @@ class FluxerClient:
         self,
         channel_id: str,
         message_id: str,
-        embed: dict[str, Any],
+        embed: dict[str, Any] | None,
         *,
         content: str = "",
     ) -> bool:
-        """Turn one of the bot's own messages into a card, optionally keeping `content`."""
+        """Turn one of the bot's own messages into a card (or reset to plain text when `embed is None`)."""
+        embeds = [embed] if embed is not None else []
         resp = await self._request(
-            "PATCH", f"/channels/{channel_id}/messages/{message_id}", json={"content": content, "embeds": [embed]}
+            "PATCH", f"/channels/{channel_id}/messages/{message_id}", json={"content": content, "embeds": embeds}
         )
         if resp.status_code != 200:
             logger.warning("replace_with_card(%s) failed: HTTP %s %s", message_id, resp.status_code, resp.text[:200])
