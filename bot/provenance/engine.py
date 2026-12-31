@@ -271,62 +271,103 @@ def freeze_phase_a_idf_clusters(
     total_clusters = len(set(repo_to_cluster.values()))
     cluster_cutoff = max(IDF_CLUSTER_MIN_ABS, math.ceil(IDF_CLUSTER_FRACTION * total_clusters))
 
-    # Persist `idf_clusters` FIRST, then compute stoplists directly in SQL (no full-corpus RAM blowup!).
-    def _persist_and_compute(_m: sqlite3.Connection, p: sqlite3.Connection) -> tuple[set[int], set[int]]:
+    # Compute stoplists OFF the write lock via a single linear PK-ordered scan of `kgram_index`:
+    # 1. Load compact `blob_id -> (frozenset[cluster_id], frozenset[repo_id])` (~45k blobs, <0.2s, ~5MB RAM).
+    # 2. Stream `kgram_index` in exact WITHOUT-ROWID PK order `(channel, hash64, blob_id)` (zero SQL joins,
+    #    zero sorts, zero temp B-trees) accumulating per-(channel, hash64) cluster DF & intra-repo blob count.
+    def _compute_stoplist_ro(p: sqlite3.Connection) -> list[tuple[str, int, int, int, str]]:
+        blob_clusters: dict[int, set[str]] = defaultdict(set)
+        blob_repos: dict[int, set[str]] = defaultdict(set)
+        for bid, rid in p.execute(
+            """
+            SELECT b.blob_id, bo.repo_id
+            FROM blobs b
+            JOIN blob_occurrences bo
+              ON bo.oid_algo = b.oid_algo AND bo.blob_sha = b.blob_sha AND bo.trust_tier IN (0, 1)
+            WHERE b.fp_version = ?
+            """,
+            (FP_VERSION,),
+        ):
+            rid_s = str(rid)
+            cid = repo_to_cluster.get(rid_s)
+            if cid is not None:
+                bid_i = int(bid)
+                blob_clusters[bid_i].add(cid)
+                blob_repos[bid_i].add(rid_s)
+
+        stoplist_rows: list[tuple[str, int, int, int, str]] = []
+        cur_ch = -1
+        cur_h64 = 0
+        c_seen: set[str] = set()
+        r_counts: Counter[str] = Counter()
+
+        def _flush() -> None:
+            if cur_ch < 0:
+                return
+            cdf = len(c_seen)
+            if cdf > cluster_cutoff:
+                stoplist_rows.append((epoch, cur_ch, cur_h64, cdf, "cross_cluster_df"))
+            elif r_counts and max(r_counts.values()) > IDF_MAX_INTRA_REPO_BLOBS:
+                stoplist_rows.append((epoch, cur_ch, cur_h64, 1, "intra_repo_boilerplate"))
+
+        # Streaming PK-ordered scan: `PRIMARY KEY (fp_version, channel, hash64, blob_id) WITHOUT ROWID`
+        # Use raw tuple row_factory for ~3x faster streaming across 40M+ rows.
+        prev_rf = p.row_factory
+        p.row_factory = None
+        try:
+            cur = p.execute(
+                "SELECT channel, hash64, blob_id FROM kgram_index WHERE fp_version = ?",
+                (FP_VERSION,),
+            )
+            while True:
+                batch = cur.fetchmany(50_000)
+                if not batch:
+                    break
+                for ch, h64_i, bid in batch:
+                    if ch != cur_ch or h64_i != cur_h64:
+                        _flush()
+                        cur_ch = ch
+                        cur_h64 = h64_i
+                        c_seen.clear()
+                        r_counts.clear()
+                    cs = blob_clusters.get(bid)
+                    if cs:
+                        c_seen.update(cs)
+                    rs = blob_repos.get(bid)
+                    if rs:
+                        for r in rs:
+                            r_counts[r] += 1
+        finally:
+            p.row_factory = prev_rf
+        _flush()
+        return stoplist_rows
+
+    stoplist_rows = store.run_read_provenance(_compute_stoplist_ro)
+
+    # Persist `idf_clusters` + `idf_stoplist` in a single fast (<50ms) write transaction.
+    def _persist(_m: sqlite3.Connection, p: sqlite3.Connection) -> tuple[set[int], set[int]]:
         p.execute("DELETE FROM idf_clusters WHERE idf_cluster_epoch = ?", (epoch,))
         p.execute("DELETE FROM idf_stoplist WHERE idf_cluster_epoch = ?", (epoch,))
         p.executemany(
             "INSERT INTO idf_clusters(idf_cluster_epoch, repo_id, cluster_id, evidence_source) VALUES (?, ?, ?, ?)",
             [(epoch, rid, cid, evidence_src[rid]) for rid, cid in repo_to_cluster.items()],
         )
-        # Cross-cluster DF stoplist in SQL
-        p.execute(
-            """
-            INSERT OR IGNORE INTO idf_stoplist(idf_cluster_epoch, channel, hash64, cluster_df, reason)
-            SELECT ?, ki.channel, ki.hash64, COUNT(DISTINCT ic.cluster_id) AS cdf, 'cross_cluster_df'
-            FROM kgram_index ki
-            JOIN blobs b
-              ON b.blob_id = ki.blob_id
-            JOIN blob_occurrences bo
-              ON bo.oid_algo = b.oid_algo AND bo.blob_sha = b.blob_sha AND bo.trust_tier IN (0, 1)
-            JOIN idf_clusters ic
-              ON ic.idf_cluster_epoch = ? AND ic.repo_id = bo.repo_id
-            WHERE ki.fp_version = ?
-            GROUP BY ki.channel, ki.hash64
-            HAVING COUNT(DISTINCT ic.cluster_id) > ?
-            """,
-            (epoch, epoch, FP_VERSION, cluster_cutoff),
-        )
-        # Intra-repo boilerplate stoplist in SQL
-        p.execute(
-            """
-            INSERT OR IGNORE INTO idf_stoplist(idf_cluster_epoch, channel, hash64, cluster_df, reason)
-            SELECT ?, ki.channel, ki.hash64, 1, 'intra_repo_boilerplate'
-            FROM kgram_index ki
-            JOIN blobs b
-              ON b.blob_id = ki.blob_id
-            JOIN blob_occurrences bo
-              ON bo.oid_algo = b.oid_algo AND bo.blob_sha = b.blob_sha AND bo.trust_tier IN (0, 1)
-            WHERE ki.fp_version = ?
-            GROUP BY bo.repo_id, ki.channel, ki.hash64
-            HAVING COUNT(DISTINCT ki.blob_id) > ?
-            """,
-            (epoch, FP_VERSION, IDF_MAX_INTRA_REPO_BLOBS),
-        )
+        if stoplist_rows:
+            p.executemany(
+                "INSERT OR IGNORE INTO idf_stoplist(idf_cluster_epoch, channel, hash64, cluster_df, reason) VALUES (?, ?, ?, ?, ?)",
+                stoplist_rows,
+            )
         p.execute(
             "INSERT OR REPLACE INTO provenance_meta(key, value) VALUES ('idf_cluster_epoch', ?)",
             (epoch,),
         )
         raw_s: set[int] = set()
         norm_s: set[int] = set()
-        for ch, h64_i in p.execute(
-            "SELECT channel, hash64 FROM idf_stoplist WHERE idf_cluster_epoch = ?",
-            (epoch,),
-        ):
+        for _ep, ch, h64_i, _cdf, _reason in stoplist_rows:
             (raw_s if int(ch) == 0 else norm_s).add(i64_to_u64(int(h64_i)))
         return raw_s, norm_s
 
-    raw_stop, norm_stop = store.run_write(_persist_and_compute)
+    raw_stop, norm_stop = store.run_write(_persist)
     return repo_to_cluster, frozenset(raw_stop), frozenset(norm_stop)
 
 

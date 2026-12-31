@@ -206,6 +206,9 @@ def ingest_repository_snapshot(
                     for h64 in norm_h:
                         kgram_batch.append((FP_VERSION, 1, h64, bid))
                 if kgram_batch:
+                    # Sort in exact WITHOUT-ROWID PK order `(fp_version, channel, hash64, blob_id)`
+                    # to avoid random B-tree page thrashing at >1GB index size.
+                    kgram_batch.sort()
                     p.executemany(
                         "INSERT OR IGNORE INTO kgram_index(fp_version, channel, hash64, blob_id) VALUES (?, ?, ?, ?)",
                         kgram_batch,
