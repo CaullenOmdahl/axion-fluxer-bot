@@ -681,3 +681,129 @@ def test_relocated_self_mirror_never_cannibalizes_novel_pct(tmp_path: Path) -> N
     finally:
         store.close()
         mem.close()
+
+
+def test_tier0_backbone_claims_before_sibling_fork_in_co_origin(tmp_path: Path) -> None:
+    """Regression (hyperport): Tier 0 backbone roots must claim shared intervals before a sibling fork."""
+    mem_path = str(tmp_path / "mem.db")
+    prov_path = str(tmp_path / "prov.db")
+    store = ProvenanceStore(mem_path, prov_path)
+    try:
+        base_code = _sample_gpu_rust("vodka_base", "")
+        sibling_extra = _sample_gpu_rust("sibling_extra", "extra")
+        target_novel = _sample_gpu_rust("hyperport_unique", "novel")
+
+        # Curated Tier 0 backbone node (`github.com/skuza-oss/vodka`) has base_code.
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/skuza-oss/vodka",
+            display_repo="skuza-oss/vodka",
+            host="github.com",
+            url="https://github.com/skuza-oss/vodka",
+            branch="main",
+            head_sha="1" * 40,
+            files={"src/core.rs": base_code},
+            observed_at=1767200000,
+        )
+        # Non-backbone sibling fork has base_code + sibling_extra (strictly MORE shared tokens with target!).
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/sibling/fork",
+            display_repo="sibling/fork",
+            host="github.com",
+            url="https://github.com/sibling/fork",
+            branch="main",
+            head_sha="2" * 40,
+            files={"src/core.rs": base_code, "src/extra.rs": sibling_extra},
+            observed_at=1767200000,
+        )
+        # Target shares base_code + sibling_extra + its own novel code, with overlapping timestamps.
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/mr-zetra/hyperport",
+            display_repo="mr-zetra/hyperport",
+            host="github.com",
+            url="https://github.com/mr-zetra/hyperport",
+            branch="main",
+            head_sha="3" * 40,
+            files={"src/core.rs": base_code, "src/extra.rs": sibling_extra, "src/novel.rs": target_novel},
+            observed_at=1767200000,
+        )
+
+        rep = compute_provenance_for_repo(store, "github.com/mr-zetra/hyperport")
+        by_id = {s["id"]: s for s in rep.slices}
+        assert "github.com/skuza-oss/vodka" in by_id, f"Tier 0 backbone missing from slices: {rep.slices}"
+        assert "github.com/sibling/fork" in by_id
+        assert by_id["github.com/skuza-oss/vodka"]["tokens"] > 0
+        # Vodka claims `src/core.rs` first; sibling only gets the remaining non-Vodka delta.
+        assert by_id["github.com/skuza-oss/vodka"]["tokens"] > by_id["github.com/sibling/fork"]["tokens"]
+        assert abs(sum(s["pct"] for s in rep.slices) - 100.0) < 1e-6
+    finally:
+        store.close()
+
+
+def test_dashboard_folds_legacy_dust_slices_and_assigns_distinct_colors(tmp_path: Path) -> None:
+    """Regression (hyperport UI): legacy <0.5% slices fold into minor_shared and co_origin slices get distinct colors."""
+    from bot.memory import MemoryStore
+    from bot.provenance.engine import AttributionReport
+    from bot.web_dashboard import build_dashboard_payload
+
+    mem_path = str(tmp_path / "mem.db")
+    prov_path = str(tmp_path / "prov.db")
+    mem = MemoryStore(mem_path)
+    store = ProvenanceStore(mem_path, prov_path)
+    try:
+        mem.record_ledger_validation(
+            repo_key="github.com/mr-zetra/hyperport",
+            display_repo="mr-zetra/hyperport",
+            host="github.com",
+            url="https://github.com/mr-zetra/hyperport",
+            verdict="WARN",
+            fidelity=75,
+            dmca_risk=10,
+            novel_pct=4.3,
+            license_spdx="MIT",
+            branch="main",
+            head_sha="a" * 40,
+        )
+        # Simulate a legacy pre-cc6866c materialized row with multiple co_origin slices + sub-0.5% dust.
+        rep = AttributionReport(
+            repo_id="github.com/mr-zetra/hyperport",
+            commit_sha="a" * 40,
+            provenance_epoch="59:4:deadbeef",
+            denom_tokens=10000,
+            denom_files=10,
+            novel_tokens=430,
+            novel_pct=4.3,
+            lineage_state="indeterminate_co_origin",
+            primary_parent_repo_id=None,
+            primary_evidence_class=None,
+            slices=[
+                {"v": 4, "id": "github.com/skuza-oss/vodka", "label": "github.com/skuza-oss/vodka", "role": "co_origin", "evidence_class": "blob_exact", "tokens": 8000, "pct": 80.0},
+                {"v": 4, "id": "github.com/dksus17/suspect", "label": "github.com/dksus17/suspect", "role": "co_origin", "evidence_class": "blob_exact", "tokens": 1000, "pct": 10.0},
+                {"v": 4, "id": "github.com/l3xphantom/phantom-source", "label": "github.com/l3xphantom/phantom-source", "role": "co_origin", "evidence_class": "blob_exact", "tokens": 500, "pct": 5.0},
+                {"v": 4, "id": "github.com/tiny/dust1", "label": "github.com/tiny/dust1", "role": "co_origin", "evidence_class": "blob_exact", "tokens": 30, "pct": 0.3},
+                {"v": 4, "id": "github.com/tiny/dust2", "label": "github.com/tiny/dust2", "role": "co_origin", "evidence_class": "blob_exact", "tokens": 20, "pct": 0.2},
+                {"v": 4, "id": "github.com/tiny/dust3", "label": "github.com/tiny/dust3", "role": "co_origin", "evidence_class": "blob_exact", "tokens": 20, "pct": 0.2},
+                {"v": 4, "id": "original", "label": "Not in Tracked Corpus (Novel)", "role": "original", "evidence_class": None, "tokens": 430, "pct": 4.3},
+            ],
+        )
+        store.save_materialized_build(rep, status="active", verdict="WARN")
+
+        dash = build_dashboard_payload(mem, provenance=store)
+        item = next(e for e in dash["entries"] if e["repo_key"] == "github.com/mr-zetra/hyperport")
+        comp = item["lineage"]["composition"]
+        ids = [s["id"] for s in comp]
+        assert "github.com/tiny/dust1" not in ids
+        assert "github.com/tiny/dust2" not in ids
+        assert "github.com/tiny/dust3" not in ids
+        assert "minor_shared" in ids
+        minor = next(s for s in comp if s["id"] == "minor_shared")
+        assert minor["pct"] == 0.7
+        assert minor["color"] == "#64748b"
+        # Every slice in the donut has a distinct color!
+        colors = [s["color"] for s in comp]
+        assert len(colors) == len(set(colors)), f"Duplicate slice colors in donut: {comp}"
+    finally:
+        store.close()
+        mem.close()

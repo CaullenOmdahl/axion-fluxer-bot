@@ -895,14 +895,34 @@ def compute_provenance_for_repo(
         _fam, rank = _tier0_rank(rid)
         return (rank if rank is not None else 99, peer_matched_upper_bound.get(rid, 1 << 60), rid)
 
+    def _horizontal_sort_key(rid: str) -> tuple[int, int, int, int, str]:
+        _fam, rank = _tier0_rank(rid)
+        return (
+            peer_matched_upper_bound.get(rid, 1 << 60),
+            0 if rank is not None else 1,
+            rank if rank is not None else 99,
+            -peer_stats[rid]["shared_tokens"],
+            rid,
+        )
+
+    def _co_origin_sort_key(rid: str) -> tuple[int, int, int, str]:
+        _fam, rank = _tier0_rank(rid)
+        # INVARIANT (tier0-backbone-precedence): Among co-origin peers whose temporal order
+        # is indeterminate, curated Tier 0 backbone nodes (`TIER0_BY_REPO_ID`) ALWAYS claim
+        # shared intervals before non-backbone sibling forks (ordered ancestor-first by
+        # `epoch_rank` ASC, matching `_primary_sort_key`). This ensures a Vodka fork credits
+        # its shared base to Victory -> Larp -> Vodka instead of whichever random sibling
+        # fork happened to have 1% more files, without inventing an unverified temporal edge.
+        return (0 if rank is not None else 1, rank if rank is not None else 99, -peer_stats[rid]["shared_tokens"], rid)
+
     ordered_primary = sorted(primary_set, key=_primary_sort_key)
     ordered_horizontal = sorted(
         (rid for rid, st in peer_stats.items() if rid not in primary_set and st["direction"].outcome == "a_before_b"),
-        key=lambda rid: (peer_matched_upper_bound.get(rid, 1 << 60), -peer_stats[rid]["shared_tokens"], rid),
+        key=_horizontal_sort_key,
     )
     ordered_co_origin = sorted(
         (rid for rid, st in peer_stats.items() if rid not in primary_set and st["direction"].outcome in ("mirror_co_origin", "indeterminate_co_origin")),
-        key=lambda rid: (-peer_stats[rid]["shared_tokens"], rid),
+        key=_co_origin_sort_key,
     )
 
     total_novel_tokens = 0

@@ -341,32 +341,98 @@ def build_dashboard_payload(
             mat = mat_by_rid.get(cand_rid) or mat_by_rid.get(e.repo_key)
         if mat and int(mat.get("denom_tokens") or 0) > 0 and isinstance(mat.get("slices"), list):
             mat_slices = mat["slices"]
-            _role_colors = {
-                "primary": "#3b82f6",
-                "co_origin": "#6366f1",
-                "horizontal": "#f59e0b",
-                "minor": "#64748b",
-                "original": "#22c55e",
-            }
-            comp_v4: list[dict[str, Any]] = []
+            denom_tok = int(mat.get("denom_tokens") or 0)
+            from .lineage import BACKBONE_NODES
+            from .provenance.constants import MINOR_SLICE_FOLD_PCT, TIER0_BY_REPO_ID
+
+            _backbone_color_by_node = {str(n.get("id") or ""): str(n.get("color") or "#3b82f6") for n in BACKBONE_NODES}
+            _peer_palette = (
+                "#f59e0b", "#ec4899", "#14b8a6", "#8b5cf6", "#ef4444",
+                "#06b6d4", "#eab308", "#f97316", "#a855f7", "#0ea5e9",
+            )
+            # Fold any legacy pre-fold `< 0.5%` co_origin/horizontal slices into `minor_shared`
+            # at display time so older materialized rows never render 30+ `0.0%` dust slices.
+            folded_slices: list[dict[str, Any]] = []
+            minor_extra_tokens = 0
+            minor_extra_pct = 0.0
+            minor_idx: int | None = None
             for sl in mat_slices:
+                sid = str(sl.get("id") or "")
+                role = str(sl.get("role") or "horizontal")
+                tok = int(sl.get("tokens") or 0)
+                pct_val = (100.0 * tok / denom_tok) if (tok > 0 and denom_tok > 0) else float(sl.get("pct") or 0.0)
+                if sid == "minor_shared" or role in ("minor", "horizontal_minor"):
+                    if minor_idx is None:
+                        minor_idx = len(folded_slices)
+                        folded_slices.append(dict(sl))
+                    else:
+                        folded_slices[minor_idx]["tokens"] = int(folded_slices[minor_idx].get("tokens") or 0) + tok
+                        folded_slices[minor_idx]["pct"] = float(folded_slices[minor_idx].get("pct") or 0.0) + pct_val
+                elif role in ("horizontal", "co_origin") and sid not in ("original", "backbone_self") and pct_val < MINOR_SLICE_FOLD_PCT:
+                    minor_extra_tokens += tok
+                    minor_extra_pct += pct_val
+                else:
+                    folded_slices.append(dict(sl))
+            if minor_extra_tokens > 0 or minor_extra_pct > 0.0:
+                if minor_idx is not None:
+                    folded_slices[minor_idx]["tokens"] = int(folded_slices[minor_idx].get("tokens") or 0) + minor_extra_tokens
+                    folded_slices[minor_idx]["pct"] = round(
+                        (100.0 * int(folded_slices[minor_idx]["tokens"]) / denom_tok)
+                        if denom_tok > 0
+                        else (float(folded_slices[minor_idx].get("pct") or 0.0) + minor_extra_pct),
+                        1,
+                    )
+                else:
+                    folded_slices.append({
+                        "v": 4,
+                        "id": "minor_shared",
+                        "label": "Minor Shared Upstream",
+                        "role": "horizontal_minor",
+                        "evidence_class": "kgram_dual",
+                        "tokens": minor_extra_tokens,
+                        "pct": round((100.0 * minor_extra_tokens / denom_tok) if denom_tok > 0 else minor_extra_pct, 1),
+                    })
+                # Keep `original` slice last in display order.
+                folded_slices.sort(key=lambda s: (s.get("id") == "original", s.get("id") == "minor_shared", -int(s.get("tokens") or 0)))
+
+            used_colors: set[str] = {"#22c55e", "#64748b"}
+            palette_cursor = 0
+            comp_v4: list[dict[str, Any]] = []
+            for sl in folded_slices:
                 sid = str(sl.get("id") or "")
                 role = str(sl.get("role") or "horizontal")
                 pct = round(float(sl.get("pct") or 0.0), 1)
                 if sid == "original":
                     lbl = "Original code"
-                elif sid == "minor_shared":
+                    color = "#22c55e"
+                elif sid == "minor_shared" or role in ("minor", "horizontal_minor"):
                     lbl = "Minor shared (<0.5%)"
+                    color = "#64748b"
                 elif sid == "backbone_self":
                     lbl = e.display_repo or sid
+                    prior = TIER0_BY_REPO_ID.get(canonical_repo_id(e.host or "", e.display_repo or e.repo_key, url=e.url or ""))
+                    color = _backbone_color_by_node.get(prior.node_id or "", "#3b82f6") if prior else "#3b82f6"
                 else:
                     lbl = sid.split("/", 1)[1] if "/" in sid and not sid.startswith("rad:") else sid
+                    prior = TIER0_BY_REPO_ID.get(sid)
+                    color = _backbone_color_by_node.get(prior.node_id or "", "") if prior else ""
+                    if not color or color in used_colors:
+                        for _ in range(len(_peer_palette)):
+                            cand = _peer_palette[palette_cursor % len(_peer_palette)]
+                            palette_cursor += 1
+                            if cand not in used_colors:
+                                color = cand
+                                break
+                        else:
+                            color = _peer_palette[palette_cursor % len(_peer_palette)]
+                            palette_cursor += 1
+                    used_colors.add(color)
                 comp_v4.append({
                     "id": sid,
                     "label": lbl,
                     "pct": pct,
                     "role": role,
-                    "color": _role_colors.get(role, "#3b82f6"),
+                    "color": color,
                     "v": 4,
                 })
             if comp_v4:
@@ -377,8 +443,8 @@ def build_dashboard_payload(
                 "fp_version": mat.get("fp_version", 4),
                 "lineage_state": mat.get("lineage_state", ""),
                 "primary_parent_repo_id": mat.get("primary_parent_repo_id"),
-                "denom_tokens": int(mat.get("denom_tokens") or 0),
-                "slices": mat_slices,
+                "denom_tokens": denom_tok,
+                "slices": folded_slices,
             }
         else:
             # INVARIANT (novel-donut-parity): keep the homepage table's `novel_pct` in lockstep with
