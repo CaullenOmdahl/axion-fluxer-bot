@@ -20,7 +20,7 @@ import struct
 import zlib
 from collections import Counter
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import Iterable, NamedTuple, Sequence
 
 from .constants import (
     KGRAM_K,
@@ -60,8 +60,7 @@ _KEEP_SMALL_NUMS = frozenset({"0", "1", "2", "4", "8", "16", "32", "64"})
 _ABI_STRINGS = frozenset({"C", "system", "stdcall", "fastcall", "cdecl", "win64", "sysv64"})
 
 
-@dataclass(frozen=True, slots=True)
-class WinnowSpan:
+class WinnowSpan(NamedTuple):
     """One winnowed k-gram fingerprint with its exact `[start_token, end_token)` range."""
 
     hash64: int       # unsigned 64-bit integer

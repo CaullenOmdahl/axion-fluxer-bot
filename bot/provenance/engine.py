@@ -33,6 +33,7 @@ from .constants import (
     IDF_CLUSTER_MIN_ABS,
     IDF_MAX_INTRA_REPO_BLOBS,
     MIN_CONTIGUOUS_RUN_M,
+    MIN_MATCH_SPAN_TOKENS,
     MINOR_SLICE_FOLD_PCT,
     PARTIAL_OVERLAP_MIN_PCT,
     PRIMARY_FAMILY_MIN_PCT,
@@ -626,15 +627,18 @@ def compute_provenance_for_repo(
             blob_cache[bid] = val
             return val
 
-        _MAX_CANDIDATE_QUERY_HASHES = 512
+        _MAX_CANDIDATE_QUERY_HASHES = 256
 
         for tf in target_files:
             t_path = tf["path"]
             t_tok = tf["token_count"]
+            if t_tok < MIN_MATCH_SPAN_TOKENS:
+                continue
             t_raw = tf["raw_spans"]
             t_norm = tf["norm_spans"]
-            # Deterministic uniform stride for candidate narrowing ONLY on huge files (>512 spans),
-            # sorted by signed int64 hash64 so SQLite scans `kgram_index` leaf pages sequentially!
+            # Deterministic uniform stride (<=256 hashes/channel) for candidate narrowing ONLY,
+            # sorted by signed int64 hash64 so SQLite scans `kgram_index` leaf pages sequentially
+            # in ONE `IN (...)` query with C-level `GROUP BY blob_id HAVING COUNT(*) >= min_hits`.
             # Surviving candidates are ALWAYS matched against 100% of `t_raw` and `t_norm`.
             raw_filtered = [u64_to_i64(s.hash64) for s in t_raw if s.hash64 not in raw_stoplist]
             norm_filtered = [u64_to_i64(s.hash64) for s in t_norm if s.hash64 not in norm_stoplist]
@@ -648,39 +652,31 @@ def compute_provenance_for_repo(
             raw_min_hits = 1 if raw_stride >= 4 else (2 if raw_stride >= 2 else MIN_CONTIGUOUS_RUN_M)
             norm_min_hits = 1 if norm_stride >= 4 else (2 if norm_stride >= 2 else MIN_CONTIGUOUS_RUN_M)
 
-            raw_counts: Counter[int] = Counter()
-            norm_counts: Counter[int] = Counter()
+            survivor_scores: dict[int, int] = {}
             prev_rf = p.row_factory
             p.row_factory = None
             try:
-                for ch, hlist, bucket in ((0, raw_q, raw_counts), (1, norm_q, norm_counts)):
+                for ch, hlist, min_h in ((0, raw_q, raw_min_hits), (1, norm_q, norm_min_hits)):
                     if not hlist:
                         continue
-                    for i in range(0, len(hlist), 400):
-                        chunk = hlist[i : i + 400]
-                        q = ",".join("?" * len(chunk))
-                        for (bid,) in p.execute(
-                            f"SELECT blob_id FROM kgram_index WHERE fp_version = ? AND channel = ? AND hash64 IN ({q})",
-                            [FP_VERSION, ch, *chunk],
-                        ):
-                            bucket[bid] += 1
+                    q = ",".join("?" * len(hlist))
+                    for bid, cnt in p.execute(
+                        f"SELECT blob_id, COUNT(*) FROM kgram_index "
+                        f"WHERE fp_version = ? AND channel = ? AND hash64 IN ({q}) "
+                        f"GROUP BY blob_id HAVING COUNT(*) >= ? ORDER BY COUNT(*) DESC LIMIT 24",
+                        [FP_VERSION, ch, *hlist, min_h],
+                    ):
+                        if cnt > survivor_scores.get(bid, 0):
+                            survivor_scores[bid] = cnt
             finally:
                 p.row_factory = prev_rf
-
-            survivor_scores: dict[int, int] = {}
-            for bid, cnt in raw_counts.items():
-                if cnt >= raw_min_hits:
-                    survivor_scores[bid] = max(survivor_scores.get(bid, 0), cnt)
-            for bid, cnt in norm_counts.items():
-                if cnt >= norm_min_hits:
-                    survivor_scores[bid] = max(survivor_scores.get(bid, 0), cnt)
             if not survivor_scores:
                 continue
 
-            # Keep top 64 highest-overlap candidate blobs per target file (deterministic tie-break by blob_id)
+            # Keep top 16 highest-overlap distinct candidate blobs per target file (each fans out to all repos holding it)
             top_bids = [
                 bid
-                for bid, _sc in sorted(survivor_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:64]
+                for bid, _sc in sorted(survivor_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:16]
             ]
             for bid in top_bids:
                 cached = _get_blob(bid)
