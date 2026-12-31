@@ -12,6 +12,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY bot/ ./bot/
+COPY scripts/ ./scripts/
 COPY docs_public/ ./docs_public/
 
 RUN useradd --create-home --shell /usr/sbin/nologin botuser \

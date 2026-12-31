@@ -860,6 +860,73 @@ class AxionBot:
                     reply_to_message_id=message_id,
                 )
                 return
+            if stripped.startswith(("!modbrief", "!moddossier", "!modtimeline", "!modaudit")):
+                from .mod_investigate import (
+                    format_audit,
+                    format_brief,
+                    format_dossier,
+                    format_timeline,
+                    mod_audit,
+                    mod_brief,
+                    mod_dossier,
+                    mod_timeline,
+                    resolve_guild_id,
+                )
+
+                parts = stripped.split()
+                cmd = parts[0].lower()
+                args = parts[1:]
+                target_gid = guild_id or self.cfg.guild_id
+
+                def _pop_guild_and_hours(tokens: list[str], default_h: float) -> tuple[str, float, list[str]]:
+                    gid_out = target_gid
+                    hrs_out = default_h
+                    rest: list[str] = []
+                    for tok in tokens:
+                        tl = tok.lower()
+                        if tl in ("portwatch", "pw", "axion") or (tl.isdigit() and len(tl) >= 17 and gid_out == target_gid):
+                            gid_out = resolve_guild_id(tl, default_guild_id=target_gid)
+                        elif tl.endswith("h") and tl[:-1].replace(".", "", 1).isdigit():
+                            hrs_out = max(0.5, min(168.0, float(tl[:-1])))
+                        elif tl.replace(".", "", 1).isdigit() and len(tl) <= 4:
+                            hrs_out = max(0.5, min(168.0, float(tl)))
+                        else:
+                            rest.append(tok)
+                    return gid_out, hrs_out, rest
+
+                try:
+                    if cmd == "!modbrief":
+                        g_id, hrs, _ = _pop_guild_and_hours(args, 12.0)
+                        rep = await mod_brief(self.fluxer, g_id, hours=hrs, memory=self.memory)
+                        text_out = format_brief(rep)
+                    elif cmd == "!modaudit":
+                        g_id, hrs, rest = _pop_guild_and_hours(args, 48.0)
+                        act = rest[0] if rest else None
+                        rep = await mod_audit(self.fluxer, g_id, hours=hrs, action=act)
+                        text_out = format_audit(rep)
+                    elif cmd == "!moddossier":
+                        g_id, hrs, rest = _pop_guild_and_hours(args, 72.0)
+                        if not rest:
+                            text_out = "Usage: `!moddossier <username_or_id> [hours] [portwatch|axion]`"
+                        else:
+                            rep = await mod_dossier(self.fluxer, g_id, rest[0], hours=hrs, memory=self.memory)
+                            text_out = format_dossier(rep)
+                    else:  # !modtimeline
+                        g_id, hrs, rest = _pop_guild_and_hours(args, 24.0)
+                        if not rest:
+                            text_out = "Usage: `!modtimeline <user_or_keyword> [hours] [portwatch|axion]`"
+                        else:
+                            q_str = " ".join(rest)
+                            rep = await mod_timeline(self.fluxer, g_id, query=q_str, hours=hrs)
+                            if not rep.get("events"):
+                                rep = await mod_timeline(self.fluxer, g_id, user=q_str, hours=hrs)
+                            text_out = format_timeline(rep, max_lines=15)
+                except Exception as exc:
+                    text_out = f"Mod investigation failed: `{type(exc).__name__}: {exc}`"
+                if len(text_out) > 1900:
+                    text_out = text_out[:1890] + "\n*(truncated)*"
+                await self.fluxer.send_message(channel_id, text_out, reply_to_message_id=message_id)
+                return
 
         # --- Layer 1: Deterministic anti-warez, link & attachment filter (server channels only) ---
         l1 = (

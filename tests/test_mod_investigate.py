@@ -1,0 +1,174 @@
+"""Unit tests for read-only cross-server moderation investigation toolset (`bot/mod_investigate.py`)."""
+
+from __future__ import annotations
+
+import datetime
+import unittest
+from typing import Any
+
+from bot.mod_investigate import (
+    format_audit,
+    format_brief,
+    format_dossier,
+    format_timeline,
+    mod_audit,
+    mod_brief,
+    mod_dossier,
+    mod_timeline,
+    resolve_guild_id,
+    snowflake_to_datetime,
+)
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload: Any) -> None:
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self) -> Any:
+        return self._payload
+
+
+class _FakeFluxer:
+    def __init__(self, *, allow_audit: bool = True) -> None:
+        self.allow_audit = allow_audit
+        now = datetime.datetime.now(datetime.timezone.utc)
+        self._now = now
+        ts_recent = (now - datetime.timedelta(hours=1)).isoformat()
+        ts_join = (now - datetime.timedelta(hours=2)).isoformat()
+        ts_timeout = (now + datetime.timedelta(hours=3)).isoformat()
+
+        self._channels = [
+            {"id": "100", "name": "general", "type": 0},
+            {"id": "101", "name": "nominations", "type": 0},
+            {"id": "102", "name": "Voice", "type": 2},
+        ]
+        self._messages = {
+            "100": [
+                {
+                    "id": "1588010000000000001",
+                    "timestamp": ts_recent,
+                    "author": {"id": "1587275874191806464", "username": "EngineHook", "discriminator": "2789"},
+                    "content": "Check out my build https://github.com/EngineHook6/EngineHook",
+                    "attachments": [],
+                    "embeds": [],
+                },
+                {
+                    "id": "1588010000000000002",
+                    "timestamp": ts_recent,
+                    "author": {"id": "2000000000000000002", "username": "Prime1997", "discriminator": "0"},
+                    "content": "Timed out for shilling and making an alt",
+                    "attachments": [],
+                    "embeds": [],
+                },
+            ],
+            "101": [
+                {
+                    "id": "1588010000000000003",
+                    "timestamp": ts_recent,
+                    "author": {"id": "1587275874191806464", "username": "EngineHook", "discriminator": "2789"},
+                    "content": "Nominating EngineHook build",
+                    "attachments": [],
+                    "embeds": [],
+                },
+            ],
+        }
+        self._members = [
+            {
+                "user": {"id": "1587275874191806464", "username": "EngineHook", "discriminator": "2789"},
+                "joined_at": ts_join,
+                "communication_disabled_until": ts_timeout,
+                "roles": ["r1"],
+            },
+            {
+                "user": {"id": "1587279999999999999", "username": "EngineHook2", "discriminator": "0001"},
+                "joined_at": ts_recent,
+                "communication_disabled_until": None,
+                "roles": [],
+            },
+        ]
+
+    async def list_all_members(self, guild_id: str) -> list[dict[str, Any]]:
+        return list(self._members)
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> _FakeResponse:
+        assert method == "GET", f"Read-only invariant violated: {method} {path}"
+        if path.endswith("/channels"):
+            return _FakeResponse(200, self._channels)
+        if path.endswith("/roles"):
+            return _FakeResponse(200, [{"id": "r1", "name": "Member"}])
+        if "/channels/" in path and path.endswith("/messages"):
+            cid = path.split("/channels/")[1].split("/")[0]
+            return _FakeResponse(200, self._messages.get(cid, []))
+        if path.endswith("/audit-logs"):
+            if not self.allow_audit:
+                return _FakeResponse(403, {"code": "MISSING_PERMISSIONS"})
+            return _FakeResponse(
+                200,
+                {
+                    "audit_log_entries": [
+                        {
+                            "id": "1588010000000000010",
+                            "action_type": 22,
+                            "user_id": "2000000000000000002",
+                            "target_id": "1587279999999999999",
+                            "reason": "timeout evasion alt",
+                        }
+                    ],
+                    "users": [
+                        {"id": "2000000000000000002", "username": "Prime1997"},
+                        {"id": "1587279999999999999", "username": "EngineHook2"},
+                    ],
+                },
+            )
+        if path.endswith("/bans"):
+            if not self.allow_audit:
+                return _FakeResponse(403, {"code": "MISSING_PERMISSIONS"})
+            return _FakeResponse(200, [{"user": {"id": "1587279999999999999"}}])
+        return _FakeResponse(404, {})
+
+
+class ModInvestigateTests(unittest.IsolatedAsyncioTestCase):
+    def test_snowflake_and_guild_alias(self) -> None:
+        dt = snowflake_to_datetime("1587275874191806464")
+        self.assertIsNotNone(dt)
+        assert dt is not None
+        self.assertEqual((dt.year, dt.month, dt.day), (2026, 12, 29))
+        self.assertEqual(resolve_guild_id("portwatch"), "1576681696193949697")
+        self.assertEqual(resolve_guild_id("axion"), "1582703271867318276")
+
+    async def test_timeline_dossier_audit_and_brief(self) -> None:
+        fx = _FakeFluxer(allow_audit=True)
+        tl = await mod_timeline(fx, "1582703271867318276", query="EngineHook", hours=24)
+        self.assertEqual(tl["event_count"], 2)
+        self.assertIn("#general", format_timeline(tl))
+
+        dos = await mod_dossier(fx, "1582703271867318276", "EngineHook", hours=48)
+        self.assertTrue(dos["found_in_guild"])
+        self.assertIsNotNone(dos["active_timeout_until"])
+        self.assertTrue(dos["alt_signals"], "Expected close-join similar-name alt signal")
+        self.assertIn("https://github.com/EngineHook6/EngineHook", dos["repo_urls"])
+        self.assertIn("ACTIVE TIMEOUT", format_dossier(dos))
+
+        aud = await mod_audit(fx, "1582703271867318276", hours=48)
+        self.assertEqual(aud["bans_count"], 1)
+        self.assertEqual(len(aud["audit_entries"]), 1)
+        self.assertEqual(aud["audit_entries"][0]["action"], "MEMBER_BAN_ADD")
+        self.assertIn("MEMBER_BAN_ADD", format_audit(aud))
+
+        br = await mod_brief(fx, "1582703271867318276", hours=12)
+        self.assertEqual(br["total_messages"], 3)
+        self.assertGreaterEqual(br["flagged_incident_count"], 1)
+        self.assertIn("Mod Briefing", format_brief(br))
+
+    async def test_portwatch_403_audit_degrades_gracefully(self) -> None:
+        fx = _FakeFluxer(allow_audit=False)
+        aud = await mod_audit(fx, "1576681696193949697", hours=48)
+        self.assertEqual(aud["audit_status"], 403)
+        self.assertIn("VIEW_AUDIT_LOG", aud["audit_note"])
+        self.assertEqual(len(aud["active_timeouts"]), 1)
+        self.assertIn("Active timeouts (1)", format_audit(aud))
+
+
+if __name__ == "__main__":
+    unittest.main()
