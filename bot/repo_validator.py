@@ -2490,6 +2490,29 @@ def _overlap_text(report: ValidationReport) -> str:
     """The shared-code comparison, or "" when nothing was compared."""
     if report.tree_entries > 0 and report.source_files == 0:
         return "Unverifiable (`0` source code files — binary-only / docs repo)."
+    # Deterministic provenance read-model (`axion-provenance.db`) when overlaid on the report.
+    det_slices = [s for s in (report.family_breakdown or ()) if s.get("source") == "provenance_db"]
+    if det_slices:
+        novel_s = next((s for s in det_slices if str(s.get("id") or "") == "novel"), None)
+        novel_pct = (
+            float(novel_s["pct"])
+            if novel_s is not None and novel_s.get("pct") is not None
+            else report.novel_code_pct
+        )
+        shared_slices = [
+            s for s in det_slices
+            if str(s.get("id") or "") != "novel" and float(s.get("pct") or 0.0) >= 0.5
+        ]
+        shared_slices.sort(key=lambda s: float(s.get("pct") or 0.0), reverse=True)
+        novel_str = f"Est. Novel Code: **`{novel_pct:.1f}%`** *(deterministic provenance)*" if novel_pct is not None else ""
+        if shared_slices:
+            shared_text = " · ".join(
+                f"**{s.get('label') or s.get('id')}** `{float(s.get('pct') or 0.0):.1f}%`"
+                for s in shared_slices[:4]
+            )
+            return f"{shared_text}\n{novel_str}".strip()
+        if novel_str:
+            return f"Original / `<0.5%` shared code vs tracked corpus · {novel_str}"
     note = "\n*Note: compares vs HEAD + last 3 releases; older forks may share more code.*"
     novel = f"Est. Novel Code: **`~{report.novel_code_pct:.0f}%`**" if report.novel_code_pct is not None else ""
     if report.overlap_matches:
@@ -2763,6 +2786,50 @@ class PublicRepoValidator:
         # Reclaim legacy v1/v2 `*.json.gz` files before any SQLite startup writes run.
         repo_facts.prune_legacy_facts(self._facts_dir)
 
+    def _overlay_materialized_provenance(
+        self,
+        report: ValidationReport,
+        *,
+        host: str,
+        repo: str,
+    ) -> ValidationReport:
+        """Overlay materialized deterministic provenance from `axion-provenance.db` onto `report`.
+
+        // INVARIANT (provenance-parity): `!validate` cards (both cache hits and fresh runs)
+        // must display the same deterministic novel % and slice breakdown as `builds.dumawtf.com`.
+        """
+        if self._provenance_store is None or report.error or report.is_mod:
+            return report
+        try:
+            from .provenance.constants import canonical_repo_id
+
+            prov_rid = canonical_repo_id(host or report.host, report.repo or repo, url=report.url)
+            mat = self._provenance_store.load_materialized_build(prov_rid)
+            if not mat:
+                from .repo_ledger import canonical_key_from_parts
+
+                rk, _, _, _ = canonical_key_from_parts(host or report.host, report.repo or repo, report.url)
+                if rk and rk != prov_rid:
+                    mat = self._provenance_store.load_materialized_build(rk)
+            if not mat or int(mat.get("denom_tokens") or 0) <= 0 or not isinstance(mat.get("slices"), list):
+                return report
+            novel_pct = round(float(mat.get("novel_pct") or 0.0), 1)
+            slices_out: list[dict[str, Any]] = []
+            for sl in mat["slices"]:
+                if not isinstance(sl, dict):
+                    continue
+                row = dict(sl)
+                row["source"] = "provenance_db"
+                slices_out.append(row)
+            return replace(
+                report,
+                novel_code_pct=novel_pct,
+                family_breakdown=slices_out,
+            )
+        except Exception as exc:
+            logger.debug("Provenance overlay skipped for %s: %r", report.repo or repo, exc)
+            return report
+
     async def _open_run(
         self,
         *,
@@ -2788,9 +2855,16 @@ class PublicRepoValidator:
         run.scope_key = json.dumps(scope, separators=(",", ":"), ensure_ascii=False)
         run.cache_key = json.dumps([*scope, run.head_sha], separators=(",", ":"), ensure_ascii=False)
         run.saved = None if force_refresh else self._load_saved(run.cache_key)
-        run.anchors = await self._anchor_heads(extra_anchors, parent)
         saved = run.saved
+        # INVARIANT (same-head-cache): when `axion-provenance.db` is active, overlap & lineage are
+        # owned by `materialized_builds` — never fetch live anchor HEADs or invalidate a same-HEAD
+        # cache hit just because an unrelated anchor repo pushed a new commit.
+        use_legacy_anchor_invalidation = self._provenance_store is None
+        if use_legacy_anchor_invalidation:
+            run.anchors = await self._anchor_heads(extra_anchors, parent)
         if saved is None:
+            if not use_legacy_anchor_invalidation:
+                run.anchors = await self._anchor_heads(extra_anchors, parent)
             return run, None
         stale = list(saved.unfinished)
         if saved.rules != _RULES or saved.settings_rules != _SETTINGS_RULES:
@@ -2802,16 +2876,19 @@ class PublicRepoValidator:
         if saved.report.is_mod and not allow_mod_scans:
             stale.append("mod scans are off here")  # the check itself then refuses
         # An anchor that cannot be reached right now ("") is no reason to drop a good comparison.
-        if not saved.report.is_mod and (
+        if use_legacy_anchor_invalidation and not saved.report.is_mod and (
             (meta and set(run.anchors) != set(saved.anchors))
             or any(head and head != saved.anchors.get(spec) for spec, head in run.anchors.items())
         ):
             stale.append("comparison repositories changed")
         if stale:
             logger.info("Stored result for %s@%s needs work: %s", repo, run.head_sha[:12], ", ".join(stale))
+            if not use_legacy_anchor_invalidation:
+                run.anchors = await self._anchor_heads(extra_anchors, parent)
             return run, None
         logger.info("Validation cache hit for %s@%s (%s)", repo, branch, run.head_sha[:12])
-        return run, saved.report if dev_mode else replace(saved.report, dev_mode=False, remediation="")
+        hit = saved.report if dev_mode else replace(saved.report, dev_mode=False, remediation="")
+        return run, self._overlay_materialized_provenance(hit, host=host, repo=repo)
 
     async def _finish_run(
         self,
@@ -2930,6 +3007,7 @@ class PublicRepoValidator:
                         )
 
                     await asyncio.to_thread(_ingest_and_materialize)
+                    report = self._overlay_materialized_provenance(report, host=host, repo=repo)
             except Exception as exc:
                 logger.warning("Provenance ingestion failed for %s: %r", report.repo or repo, exc)
         if not report.error and host.lower() == "github.com":

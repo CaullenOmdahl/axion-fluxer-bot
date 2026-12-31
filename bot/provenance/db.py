@@ -898,6 +898,27 @@ class ProvenanceStore:
 
         self.run_write(_tx)
 
+    def load_materialized_build(self, repo_id: str) -> dict[str, Any] | None:
+        """Read one materialized deterministic provenance summary by canonical `repo_id`."""
+        rid = (repo_id or "").strip().lower()
+        if not rid:
+            return None
+
+        def _ro(p: sqlite3.Connection) -> dict[str, Any] | None:
+            row = p.execute(
+                "SELECT summary_json FROM materialized_builds WHERE repo_id = ? AND quarantined = 0",
+                (rid,),
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                data = json.loads(str(row[0]))
+                return data if isinstance(data, dict) else None
+            except (ValueError, TypeError):
+                return None
+
+        return self.run_read_provenance(_ro)
+
     def load_materialized_builds(self) -> dict[str, dict[str, Any]]:
         """Read all materialized deterministic provenance summaries in a single fast RO query."""
         def _ro(p: sqlite3.Connection) -> dict[str, dict[str, Any]]:

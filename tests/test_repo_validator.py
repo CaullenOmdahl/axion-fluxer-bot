@@ -694,6 +694,46 @@ class ResultReuseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self._run(), first)
         self.assertEqual(self.summaries, 1)
 
+    async def test_provenance_same_head_cache_hit_ignores_anchor_drift_and_overlays_materialized(self) -> None:
+        class _FakeProvenanceStore:
+            def __init__(self, summary: dict[str, object]) -> None:
+                self.summary = summary
+                self.calls = 0
+
+            def load_materialized_build(self, repo_id: str) -> dict[str, object] | None:
+                self.calls += 1
+                return dict(self.summary)
+
+        first = await self._run()
+        self.assertEqual((self.reads, self.summaries), (1, 1))
+        # Advance the anchor repo so legacy anchor-head invalidation would have forced a rescan.
+        self.hosts.commit(self.ANCHOR, {"src/anchor.rs": "fn drifted_anchor() {}\n"})
+        fake_prov = _FakeProvenanceStore(
+            {
+                "denom_tokens": 1000,
+                "novel_pct": 90.0,
+                "slices": [
+                    {"id": "novel", "label": "Novel", "role": "novel", "tokens": 900, "pct": 90.0},
+                    {"id": "darner", "label": "Darner", "role": "co_origin", "tokens": 69, "pct": 6.9},
+                    {"id": "minor_shared", "label": "Minor shared", "role": "minor", "tokens": 25, "pct": 2.5},
+                    {"id": "revictory", "label": "ReVIctory", "role": "co_origin", "tokens": 6, "pct": 0.6},
+                ],
+            }
+        )
+        with mock.patch.object(PublicRepoValidator, "_anchor_heads", new=mock.AsyncMock()) as anchor_heads:
+            second = await PublicRepoValidator(
+                cache_store=self.store, provenance_store=fake_prov
+            ).validate("example/app", deep=True, deepseek=self.ai)
+            self.assertEqual(anchor_heads.await_count, 0)
+        # Zero re-reads and zero new AI summaries; overlaid deterministic provenance returned immediately.
+        self.assertEqual((self.reads, self.summaries), (1, 1))
+        self.assertEqual(second.novel_code_pct, 90.0)
+        self.assertGreaterEqual(fake_prov.calls, 1)
+        overlap_txt = repo_validator._overlap_text(second)
+        self.assertIn("Darner", overlap_txt)
+        self.assertIn("90.0%", overlap_txt)
+        self.assertIn("deterministic provenance", overlap_txt)
+
     def test_size_limit_drops_the_least_recently_used(self) -> None:
         def put(key: str) -> None:
             self.store.put_validation_cache(
