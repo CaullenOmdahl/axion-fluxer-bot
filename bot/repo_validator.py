@@ -2845,18 +2845,34 @@ class PublicRepoValidator:
                         if bsha:
                             prov_shas[fpath] = bsha
                 if prov_files:
-                    await asyncio.to_thread(
-                        ingest_repository_snapshot,
-                        self._provenance_store,
-                        repo_id=prov_rid,
-                        display_repo=report.repo or repo,
-                        host=(host or report.host or "github.com").lower(),
-                        url=report.url or f"https://{host or 'github.com'}/{report.repo or repo}",
-                        branch=report.default_branch or "main",
-                        head_sha=run.head_sha,
-                        files=prov_files,
-                        blob_shas=prov_shas,
-                    )
+                    def _ingest_and_materialize() -> None:
+                        ingest_repository_snapshot(
+                            self._provenance_store,
+                            repo_id=prov_rid,
+                            display_repo=report.repo or repo,
+                            host=(host or report.host or "github.com").lower(),
+                            url=report.url or f"https://{host or 'github.com'}/{report.repo or repo}",
+                            branch=report.default_branch or "main",
+                            head_sha=run.head_sha,
+                            files=prov_files,
+                            blob_shas=prov_shas,
+                        )
+                        from .provenance.engine import compute_provenance_for_repo
+
+                        _ep, raw_stop, norm_stop = self._provenance_store.load_frozen_stoplist()
+                        att = compute_provenance_for_repo(
+                            self._provenance_store,
+                            prov_rid,
+                            raw_stoplist=raw_stop,
+                            norm_stoplist=norm_stop,
+                        )
+                        self._provenance_store.save_materialized_build(
+                            att,
+                            status="active",
+                            verdict=report.overall_status or "UNVALIDATED",
+                        )
+
+                    await asyncio.to_thread(_ingest_and_materialize)
             except Exception as exc:
                 logger.warning("Provenance ingestion failed for %s: %r", report.repo or repo, exc)
         if not report.error and host.lower() == "github.com":

@@ -222,7 +222,11 @@ def _load_latest_reports_by_key(
 
 
 def build_dashboard_payload(
-    memory: Any, *, include_findings: bool = False, collapse_mirrors: bool = True,
+    memory: Any,
+    *,
+    include_findings: bool = False,
+    collapse_mirrors: bool = True,
+    provenance: Any = None,
 ) -> dict[str, Any]:
     """Assemble the complete JSON snapshot of all validated builds from `MemoryStore`.
 
@@ -245,11 +249,18 @@ def build_dashboard_payload(
 
     preferred_shas = {e.repo_key: e.last_head_sha for e in entries if e.last_head_sha}
     cached_by_key = _load_latest_reports_by_key(memory, preferred_shas=preferred_shas)
+    mat_by_rid: dict[str, dict[str, Any]] = {}
+    if provenance is not None:
+        try:
+            mat_by_rid = provenance.load_materialized_builds()
+        except Exception:
+            logger.warning("Failed to load materialized provenance builds; falling back to legacy lineage", exc_info=True)
 
     items: list[dict[str, Any]] = []
 
     from . import anchor_snapshot
     from .platform_compat import detect_platform_compatibility
+    from .provenance.constants import canonical_repo_id
     from .repo_validator import _is_source_file
 
     for e in entries:
@@ -323,24 +334,71 @@ def build_dashboard_payload(
                 item["name_scan_complete"] = cached["name_scan_complete"]
                 item["dev_mode"] = cached["dev_mode"]
         item["lineage"] = analyze_repo_lineage(item)
-        # INVARIANT (novel-donut-parity): keep the homepage table's `novel_pct` in lockstep with
-        # the report page's `OVERLAP & LINEAGE` donut `original` slice whenever lineage produced
-        # a real composition (from `family_breakdown`, `overlap_matches`, `exact_breakdown`, or
-        # an independent build whose sub-threshold noise was absorbed into 100% original).
-        comp = item["lineage"].get("composition") or []
-        has_lineage_evidence = bool(
-            item.get("family_breakdown")
-            or item.get("overlap_matches")
-            or item["lineage"].get("exact_breakdown")
-            or (
-                item["lineage"].get("primary_family") == "independent"
-                and item["novel_pct"] is not None
-                and item["novel_pct"] >= 95.0
+        # Phase C deterministic provenance read-model overlay (when materialized in `axion-provenance.db`).
+        mat = None
+        if mat_by_rid:
+            cand_rid = canonical_repo_id(e.host or "", e.display_repo or e.repo_key, url=e.url or "")
+            mat = mat_by_rid.get(cand_rid) or mat_by_rid.get(e.repo_key)
+        if mat and int(mat.get("denom_tokens") or 0) > 0 and isinstance(mat.get("slices"), list):
+            mat_slices = mat["slices"]
+            _role_colors = {
+                "primary": "#3b82f6",
+                "co_origin": "#6366f1",
+                "horizontal": "#f59e0b",
+                "minor": "#64748b",
+                "original": "#22c55e",
+            }
+            comp_v4: list[dict[str, Any]] = []
+            for sl in mat_slices:
+                sid = str(sl.get("id") or "")
+                role = str(sl.get("role") or "horizontal")
+                pct = round(float(sl.get("pct") or 0.0), 1)
+                if sid == "original":
+                    lbl = "Original code"
+                elif sid == "minor_shared":
+                    lbl = "Minor shared (<0.5%)"
+                elif sid == "backbone_self":
+                    lbl = e.display_repo or sid
+                else:
+                    lbl = sid.split("/", 1)[1] if "/" in sid and not sid.startswith("rad:") else sid
+                comp_v4.append({
+                    "id": sid,
+                    "label": lbl,
+                    "pct": pct,
+                    "role": role,
+                    "color": _role_colors.get(role, "#3b82f6"),
+                    "v": 4,
+                })
+            if comp_v4:
+                item["lineage"]["composition"] = comp_v4
+                item["novel_pct"] = round(float(mat.get("novel_pct") or 0.0), 1)
+            item["provenance"] = {
+                "epoch": mat.get("provenance_epoch", ""),
+                "fp_version": mat.get("fp_version", 4),
+                "lineage_state": mat.get("lineage_state", ""),
+                "primary_parent_repo_id": mat.get("primary_parent_repo_id"),
+                "denom_tokens": int(mat.get("denom_tokens") or 0),
+                "slices": mat_slices,
+            }
+        else:
+            # INVARIANT (novel-donut-parity): keep the homepage table's `novel_pct` in lockstep with
+            # the report page's `OVERLAP & LINEAGE` donut `original` slice whenever lineage produced
+            # a real composition (from `family_breakdown`, `overlap_matches`, `exact_breakdown`, or
+            # an independent build whose sub-threshold noise was absorbed into 100% original).
+            comp = item["lineage"].get("composition") or []
+            has_lineage_evidence = bool(
+                item.get("family_breakdown")
+                or item.get("overlap_matches")
+                or item["lineage"].get("exact_breakdown")
+                or (
+                    item["lineage"].get("primary_family") == "independent"
+                    and item["novel_pct"] is not None
+                    and item["novel_pct"] >= 95.0
+                )
             )
-        )
-        if item["novel_pct"] is not None and comp and has_lineage_evidence:
-            orig_slice = next((s for s in comp if s.get("id") == "original"), None)
-            item["novel_pct"] = round(float(orig_slice["pct"]), 1) if orig_slice is not None else 0.0
+            if item["novel_pct"] is not None and comp and has_lineage_evidence:
+                orig_slice = next((s for s in comp if s.get("id") == "original"), None)
+                item["novel_pct"] = round(float(orig_slice["pct"]), 1) if orig_slice is not None else 0.0
         item["mirrors"] = []
         items.append(item)
 
@@ -482,14 +540,14 @@ def build_dashboard_payload(
     }
 
 
-def build_detail_payload(memory: Any, repo_key: str) -> dict[str, Any] | None:
+def build_detail_payload(memory: Any, repo_key: str, *, provenance: Any = None) -> dict[str, Any] | None:
     """Return full detail + cached findings for one `repo_key`, or `None` if not found."""
     norm_key = memory._norm_repo_key(repo_key)
     entry = memory.get_ledger_entry(norm_key)
     if entry is None:
         return None
     # Avoid loading findings across all ledger entries; attach full findings only to the target.
-    full = build_dashboard_payload(memory, include_findings=False, collapse_mirrors=False)
+    full = build_dashboard_payload(memory, include_findings=False, collapse_mirrors=False, provenance=provenance)
     for item in full["entries"]:
         if item["repo_key"] == entry.repo_key:
             pref = {entry.repo_key: entry.last_head_sha} if entry.last_head_sha else None
@@ -508,9 +566,9 @@ def build_detail_payload(memory: Any, repo_key: str) -> dict[str, Any] | None:
     return None
 
 
-def build_lineage_api_payload(memory: Any) -> dict[str, Any]:
+def build_lineage_api_payload(memory: Any, *, provenance: Any = None) -> dict[str, Any]:
     """Return the genealogy tree and cross-family composition payload for `/api/lineage`."""
-    dash = build_dashboard_payload(memory, include_findings=False)
+    dash = build_dashboard_payload(memory, include_findings=False, provenance=provenance)
     tree = build_lineage_payload(dash["entries"])
     return {"generated_at": dash["generated_at"], **tree}
 
@@ -1297,6 +1355,7 @@ def handle_request(
     client_ip: str = "",
     submitter: SubmissionManager | None = None,
     disputer: DisputeManager | None = None,
+    provenance: Any = None,
 ) -> bytes:
     """Pure synchronous router for unit testing and asyncio socket dispatch."""
     m = method.upper()
@@ -1357,7 +1416,7 @@ def handle_request(
         return as_json(200, "OK", json.dumps(status_obj, separators=(",", ":")).encode("utf-8"))
 
     if path == "/api/builds":
-        payload = build_dashboard_payload(memory, include_findings=False)
+        payload = build_dashboard_payload(memory, include_findings=False, provenance=provenance)
         return as_json(
             200,
             "OK",
@@ -1371,7 +1430,7 @@ def handle_request(
         key = unquote(raw_key).strip()
         if not key:
             return as_json(400, "Bad Request", b'{"error":"Missing key parameter"}')
-        detail = build_detail_payload(memory, key)
+        detail = build_detail_payload(memory, key, provenance=provenance)
         if detail is None:
             return as_json(404, "Not Found", b'{"error":"Build not found"}')
         return as_json(
@@ -1383,7 +1442,7 @@ def handle_request(
         )
 
     if path == "/api/lineage":
-        payload = build_lineage_api_payload(memory)
+        payload = build_lineage_api_payload(memory, provenance=provenance)
         return as_json(
             200,
             "OK",
@@ -1407,7 +1466,7 @@ def handle_request(
 
     if path.startswith("/report/"):
         raw_key = unquote(path[len("/report/"):]).strip().strip("/")
-        detail = build_detail_payload(memory, raw_key) if raw_key else None
+        detail = build_detail_payload(memory, raw_key, provenance=provenance) if raw_key else None
         if detail is not None:
             # The ledger's own key, so every spelling of the URL shares one canonical address.
             page = _render_report_page(detail["repo_key"], detail)
@@ -1434,6 +1493,7 @@ async def start_web_dashboard(
     deepseek: Any = None,
     fluxer: Any = None,
     mod_log_channel_id: str = "",
+    provenance: Any = None,
 ) -> asyncio.AbstractServer:
     """Start the non-blocking HTTP dashboard server on `host:port`."""
     resolved_port = port if port is not None else int(os.environ.get("PORT", "8080"))
@@ -1500,6 +1560,7 @@ async def start_web_dashboard(
                             client_ip=client_ip,
                             submitter=submitter,
                             disputer=disputer,
+                            provenance=provenance,
                         )
                     except Exception:
                         # Answer instead of dropping the connection, which a proxy reports as a 502.

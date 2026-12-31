@@ -162,6 +162,7 @@ class AxionBot:
         await self.repo.close()
         await self.fluxer.close()
         await self.deepseek.close()
+        self.provenance.close()
         self.memory.close()
         self.strikes.close()
 
@@ -1688,6 +1689,7 @@ async def _amain() -> None:
             deepseek=bot.deepseek,
             fluxer=bot.fluxer,
             mod_log_channel_id=cfg.mod_log_channel_id,
+            provenance=bot.provenance,
         )
 
     resume_task = asyncio.create_task(bot.resume_pending_validations())

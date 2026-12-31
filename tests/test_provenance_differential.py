@@ -539,3 +539,99 @@ def test_fp_version_migration_commits_before_wal_checkpoint(tmp_path: Path) -> N
         assert row is not None and int(row[0]) == FP_VERSION
     finally:
         store2.close()
+
+
+def test_phase_c_materialized_read_model_cutover_in_dashboard(tmp_path: Path) -> None:
+    """Phase C: `build_dashboard_payload(..., provenance=store)` overlays materialized provenance & exact 100% composition."""
+    from bot.memory import MemoryStore
+    from bot.web_dashboard import build_dashboard_payload
+
+    mem_path = str(tmp_path / "mem.db")
+    prov_path = str(tmp_path / "prov.db")
+    mem = MemoryStore(mem_path)
+    store = ProvenanceStore(mem_path, prov_path)
+    try:
+        mem.record_ledger_validation(
+            repo_key="github.com/orig/upstream",
+            display_repo="orig/upstream",
+            host="github.com",
+            url="https://github.com/orig/upstream",
+            verdict="PASS",
+            fidelity=80,
+            dmca_risk=0,
+            novel_pct=100.0,
+            license_spdx="MIT",
+            branch="main",
+            head_sha="1" * 40,
+        )
+        mem.record_ledger_validation(
+            repo_key="github.com/forker/child",
+            display_repo="forker/child",
+            host="github.com",
+            url="https://github.com/forker/child",
+            verdict="WARN",
+            fidelity=75,
+            dmca_risk=0,
+            novel_pct=99.0,  # deliberately stale legacy value
+            license_spdx="MIT",
+            branch="main",
+            head_sha="2" * 40,
+        )
+        upstream_code = _sample_gpu_rust("victory", "")
+        child_novel = """
+pub struct ChildTelemetry { pub ring: [u64; 8] }
+impl ChildTelemetry {
+    pub fn push_sample(&mut self, i: usize, v: u64) -> u64 {
+        self.ring[i & 7] = v.wrapping_add(0xBEEF_1234);
+        self.ring[i & 7]
+    }
+}
+"""
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/orig/upstream",
+            display_repo="orig/upstream",
+            host="github.com",
+            url="https://github.com/orig/upstream",
+            branch="main",
+            head_sha="1" * 40,
+            files={"src/queue.rs": upstream_code},
+            observed_at=1767200000,
+            repo_created_at=1767000000,
+        )
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/forker/child",
+            display_repo="forker/child",
+            host="github.com",
+            url="https://github.com/forker/child",
+            branch="main",
+            head_sha="2" * 40,
+            files={"src/queue.rs": _sample_gpu_rust("myfork", "_v2"), "src/tel.rs": child_novel},
+            observed_at=1769900000,
+            repo_created_at=1769800000,
+        )
+        _clusters, raw_s, norm_s = freeze_phase_a_idf_clusters(store)
+        ep, loaded_raw, loaded_norm = store.load_frozen_stoplist()
+        assert ep
+        assert loaded_raw == raw_s and loaded_norm == norm_s
+
+        rep = compute_provenance_for_repo(store, "github.com/forker/child", raw_stoplist=loaded_raw, norm_stoplist=loaded_norm)
+        store.save_materialized_build(rep, status="active", verdict="WARN")
+
+        dash = build_dashboard_payload(mem, provenance=store)
+        by_key = {e["repo_key"]: e for e in dash["entries"]}
+        child = by_key["github.com/forker/child"]
+        assert "provenance" in child
+        assert child["provenance"]["lineage_state"] == "attributed"
+        assert child["provenance"]["primary_parent_repo_id"] == "github.com/orig/upstream"
+        assert child["novel_pct"] == round(rep.novel_pct, 1)
+        assert child["novel_pct"] < 50.0  # replaced stale 99.0!
+        comp = child["lineage"]["composition"]
+        assert abs(sum(s["pct"] for s in comp) - 100.0) < 1e-6
+        assert all(s.get("v") == 4 for s in comp)
+        # Unmaterialized upstream gracefully falls back without crashing
+        assert "provenance" not in by_key["github.com/orig/upstream"]
+    finally:
+        store.close()
+        mem.close()

@@ -806,3 +806,109 @@ class ProvenanceStore:
             return imported
 
         return self.run_write(_tx)
+
+    def load_frozen_stoplist(self) -> tuple[str, frozenset[int], frozenset[int]]:
+        """Load the latest persisted Phase A IDF stoplist (`(epoch, raw_stop, norm_stop)`) in <5ms."""
+        from .fingerprint import i64_to_u64
+
+        def _ro(p: sqlite3.Connection) -> tuple[str, frozenset[int], frozenset[int]]:
+            row = p.execute("SELECT value FROM provenance_meta WHERE key = 'idf_cluster_epoch'").fetchone()
+            if row is None or not row[0]:
+                return "", frozenset(), frozenset()
+            ep = str(row[0])
+            raw_s: set[int] = set()
+            norm_s: set[int] = set()
+            for ch, h in p.execute(
+                "SELECT channel, hash64 FROM idf_stoplist WHERE idf_cluster_epoch = ?",
+                (ep,),
+            ):
+                (raw_s if int(ch) == 0 else norm_s).add(i64_to_u64(int(h)))
+            return ep, frozenset(raw_s), frozenset(norm_s)
+
+        return self.run_read_provenance(_ro)
+
+    def save_materialized_build(
+        self,
+        report: Any,
+        *,
+        status: str = "active",
+        verdict: str = "UNVALIDATED",
+        last_validated_at: int | None = None,
+    ) -> None:
+        """Upsert one `AttributionReport` into `materialized_builds` for fast (<5ms) dashboard reads."""
+        now = int(time.time())
+        val_ts = int(last_validated_at) if last_validated_at is not None else now
+        primary_fam = "independent"
+        if report.primary_parent_repo_id:
+            from .constants import TIER0_BY_REPO_ID
+
+            prior = TIER0_BY_REPO_ID.get(report.primary_parent_repo_id)
+            primary_fam = prior.family if prior else report.primary_parent_repo_id
+        summary = {
+            "repo_id": report.repo_id,
+            "commit_sha": report.commit_sha,
+            "provenance_epoch": report.provenance_epoch,
+            "fp_version": FP_VERSION,
+            "denom_tokens": int(report.denom_tokens),
+            "novel_tokens": int(report.novel_tokens),
+            "novel_pct": round(float(report.novel_pct), 1),
+            "lineage_state": str(report.lineage_state),
+            "primary_parent_repo_id": report.primary_parent_repo_id,
+            "slices": list(report.slices),
+        }
+        summary_raw = json.dumps(summary, separators=(",", ":"))
+        etag = hashlib.sha256(summary_raw.encode("utf-8")).hexdigest()[:16]
+
+        def _tx(_m: sqlite3.Connection, p: sqlite3.Connection) -> None:
+            p.execute(
+                """
+                INSERT INTO materialized_builds(
+                    repo_id, provenance_epoch, status, verdict, is_mod, quarantined,
+                    novel_pct, primary_family, parent_node, lineage_state,
+                    last_validated_at, updated_at, summary_json, detail_json, etag
+                ) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, '{}', ?)
+                ON CONFLICT(repo_id) DO UPDATE SET
+                    provenance_epoch = excluded.provenance_epoch,
+                    status = excluded.status,
+                    verdict = excluded.verdict,
+                    novel_pct = excluded.novel_pct,
+                    primary_family = excluded.primary_family,
+                    parent_node = excluded.parent_node,
+                    lineage_state = excluded.lineage_state,
+                    last_validated_at = MAX(materialized_builds.last_validated_at, excluded.last_validated_at),
+                    updated_at = excluded.updated_at,
+                    summary_json = excluded.summary_json,
+                    etag = excluded.etag
+                """,
+                (
+                    report.repo_id,
+                    report.provenance_epoch,
+                    status,
+                    verdict,
+                    round(float(report.novel_pct), 1),
+                    primary_fam,
+                    report.primary_parent_repo_id,
+                    report.lineage_state,
+                    val_ts,
+                    now,
+                    summary_raw,
+                    etag,
+                ),
+            )
+
+        self.run_write(_tx)
+
+    def load_materialized_builds(self) -> dict[str, dict[str, Any]]:
+        """Read all materialized deterministic provenance summaries in a single fast RO query."""
+        def _ro(p: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+            out: dict[str, dict[str, Any]] = {}
+            for row in p.execute(
+                "SELECT repo_id, summary_json FROM materialized_builds WHERE quarantined = 0"
+            ):
+                try:
+                    out[str(row[0])] = json.loads(str(row[1]))
+                except (ValueError, TypeError):
+                    continue
+            return out
+
+        return self.run_read_provenance(_ro)
