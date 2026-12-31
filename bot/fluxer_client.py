@@ -191,10 +191,17 @@ class FluxerClient:
         logger.warning("send_message(%s) failed: HTTP %s %s", channel_id, resp.status_code, resp.text[:250])
         return None
 
-    async def replace_with_card(self, channel_id: str, message_id: str, embed: dict[str, Any]) -> bool:
-        """Turn one of the bot's own messages into a card, removing its text."""
+    async def replace_with_card(
+        self,
+        channel_id: str,
+        message_id: str,
+        embed: dict[str, Any],
+        *,
+        content: str = "",
+    ) -> bool:
+        """Turn one of the bot's own messages into a card, optionally keeping `content`."""
         resp = await self._request(
-            "PATCH", f"/channels/{channel_id}/messages/{message_id}", json={"content": "", "embeds": [embed]}
+            "PATCH", f"/channels/{channel_id}/messages/{message_id}", json={"content": content, "embeds": [embed]}
         )
         if resp.status_code != 200:
             logger.warning("replace_with_card(%s) failed: HTTP %s %s", message_id, resp.status_code, resp.text[:200])

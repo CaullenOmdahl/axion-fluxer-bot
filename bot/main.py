@@ -407,7 +407,9 @@ class AxionBot:
             return
         emoji_obj = data.get("emoji") or {}
         emoji_name = str(emoji_obj.get("name") or "") if isinstance(emoji_obj, dict) else str(emoji_obj)
-        chosen_rid = (picker.get("options") or {}).get(emoji_name)
+        emoji_norm = emoji_name.replace("\ufe0f", "")
+        options = picker.get("options") or {}
+        chosen_rid = options.get(emoji_name) or options.get(emoji_norm)
         if not chosen_rid:
             return
         mat = self.provenance.load_materialized_build(chosen_rid)
@@ -417,7 +419,9 @@ class AxionBot:
         ch_id = str(data.get("channel_id") or picker.get("channel_id") or "")
         if not ch_id:
             return
-        replaced = await self.fluxer.replace_with_card(ch_id, message_id, embed)
+        # Keep the picker legend in `content` so the user can click other reactions to switch cards.
+        picker_content = str(picker.get("content") or "")
+        replaced = await self.fluxer.replace_with_card(ch_id, message_id, embed, content=picker_content)
         if not replaced:
             await self.fluxer.send_message(ch_id, "", embeds=[embed], reply_to_message_id=message_id)
 
@@ -835,6 +839,7 @@ class AxionBot:
                         "author_id": author_id,
                         "channel_id": channel_id,
                         "options": options_map,
+                        "content": picker_text,
                         "created_at": time.monotonic(),
                     }
                     for emoji, _, _, _ in picker_items:

@@ -1395,6 +1395,8 @@ def format_lineage_embed(
     fp_ver = mat.get("fp_version") or ""
 
     # Fold `< 0.5%` co-origin/horizontal dust slices into `Minor shared` for parity with builds.dumawtf.com.
+    # INVARIANT (original-slice-id): `axion-provenance.db` emits the novel slice as `id="original", role="original"`.
+    _NOVEL_KEYS = frozenset({"novel", "original"})
     raw_slices = [s for s in (mat.get("slices") or []) if isinstance(s, dict)]
     display_slices: list[dict[str, Any]] = []
     minor_pct = 0.0
@@ -1402,20 +1404,28 @@ def format_lineage_embed(
     for sl in raw_slices:
         sid = str(sl.get("id") or "")
         role = str(sl.get("role") or "horizontal")
+        is_novel_slice = (sid in _NOVEL_KEYS) or (role in _NOVEL_KEYS)
         tok = int(sl.get("tokens") or 0)
         pct = (100.0 * tok / denom_tok) if (tok > 0 and denom_tok > 0) else float(sl.get("pct") or 0.0)
         if sid == "minor_shared" or role in ("minor", "horizontal_minor"):
             minor_pct += pct
             minor_tok += tok
-        elif sid != "novel" and role != "primary" and pct < MINOR_SLICE_FOLD_PCT:
+        elif (not is_novel_slice) and role != "primary" and pct < MINOR_SLICE_FOLD_PCT:
             minor_pct += pct
             minor_tok += tok
         else:
+            raw_lbl = str(sl.get("label") or sid)
+            if is_novel_slice:
+                clean_lbl = "Novel (Not in Tracked Corpus)"
+            elif raw_lbl.startswith(("github.com/", "gitlab.com/", "codeberg.org/", "codefloe.com/")):
+                clean_lbl = raw_lbl.split("/", 1)[1]
+            else:
+                clean_lbl = raw_lbl
             display_slices.append(
                 {
-                    "id": sid,
-                    "label": str(sl.get("label") or sid),
-                    "role": role,
+                    "id": "novel" if is_novel_slice else sid,
+                    "label": clean_lbl,
+                    "role": "novel" if is_novel_slice else role,
                     "tokens": tok,
                     "pct": pct,
                 }
@@ -1450,13 +1460,21 @@ def format_lineage_embed(
         role_tag = f" *({sl['role'].replace('_', ' ')})*" if sl["role"] not in ("novel", "minor") else ""
         comp_lines.append(f"`{_bar(pct_v)}` **{pct_v:5.1f}%** — **{sl['label']}**{role_tag}")
     if not comp_lines:
-        comp_lines.append("No token attribution slices recorded.")
+        comp_lines.append(
+            "No indexed source tokens yet (archived/DMCA or metadata-only entry)."
+            if denom_tok == 0
+            else "No token attribution slices recorded."
+        )
 
     state_label = lineage_state.replace("_", " ")
-    summary_parts = [f"**Novel Code:** `{novel_pct:.1f}%`"]
     if denom_tok > 0:
-        summary_parts.append(f"(`{novel_tok:,}` / `{denom_tok:,}` tokens)")
-    summary_parts.append(f"· **State:** `{state_label}`")
+        summary_parts = [
+            f"**Novel Code:** `{novel_pct:.1f}%`",
+            f"(`{novel_tok:,}` / `{denom_tok:,}` tokens)",
+            f"· **State:** `{state_label}`",
+        ]
+    else:
+        summary_parts = [f"**Novel Code:** `unindexed` (`0` tokens)", f"· **State:** `{state_label}`"]
     if primary_parent:
         summary_parts.append(f"\n**Primary Parent:** `{primary_parent}`")
 
@@ -2770,7 +2788,11 @@ def _overlap_text(report: ValidationReport) -> str:
     # Deterministic provenance read-model (`axion-provenance.db`) when overlaid on the report.
     det_slices = [s for s in (report.family_breakdown or ()) if s.get("source") == "provenance_db"]
     if det_slices:
-        novel_s = next((s for s in det_slices if str(s.get("id") or "") == "novel"), None)
+        _novel_keys = frozenset({"novel", "original"})
+        novel_s = next(
+            (s for s in det_slices if str(s.get("id") or "") in _novel_keys or str(s.get("role") or "") in _novel_keys),
+            None,
+        )
         novel_pct = (
             float(novel_s["pct"])
             if novel_s is not None and novel_s.get("pct") is not None
@@ -2778,13 +2800,21 @@ def _overlap_text(report: ValidationReport) -> str:
         )
         shared_slices = [
             s for s in det_slices
-            if str(s.get("id") or "") != "novel" and float(s.get("pct") or 0.0) >= 0.5
+            if str(s.get("id") or "") not in _novel_keys
+            and str(s.get("role") or "") not in _novel_keys
+            and float(s.get("pct") or 0.0) >= 0.5
         ]
         shared_slices.sort(key=lambda s: float(s.get("pct") or 0.0), reverse=True)
         novel_str = f"Est. Novel Code: **`{novel_pct:.1f}%`** *(deterministic provenance)*" if novel_pct is not None else ""
         if shared_slices:
+            def _clean_lbl(s: dict[str, Any]) -> str:
+                lbl = str(s.get("label") or s.get("id") or "")
+                if lbl.startswith(("github.com/", "gitlab.com/", "codeberg.org/", "codefloe.com/")):
+                    return lbl.split("/", 1)[1]
+                return lbl
+
             shared_text = " · ".join(
-                f"**{s.get('label') or s.get('id')}** `{float(s.get('pct') or 0.0):.1f}%`"
+                f"**{_clean_lbl(s)}** `{float(s.get('pct') or 0.0):.1f}%`"
                 for s in shared_slices[:4]
             )
             return f"{shared_text}\n{novel_str}".strip()
