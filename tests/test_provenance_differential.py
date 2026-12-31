@@ -807,3 +807,65 @@ def test_dashboard_folds_legacy_dust_slices_and_assigns_distinct_colors(tmp_path
     finally:
         store.close()
         mem.close()
+
+
+def test_tier0_backbone_target_not_cannibalized_by_downstream_co_origin_fork(tmp_path: Path) -> None:
+    """Regression (darner/kelvaroq): downstream forks with overlapping timestamps must not steal a Tier 0 backbone's novel code."""
+    mem_path = str(tmp_path / "mem.db")
+    prov_path = str(tmp_path / "prov.db")
+    store = ProvenanceStore(mem_path, prov_path)
+    try:
+        larp_code = _sample_gpu_rust("larp_base", "")
+        darner_own = """
+pub struct DarnerGpuScheduler { pub ring_mask: u32, pub slots: [u64; 16] }
+impl DarnerGpuScheduler {
+    pub fn dispatch_packet(&mut self, slot: usize, fence: u64) -> u64 {
+        let idx = slot & (self.ring_mask as usize);
+        self.slots[idx] = fence.rotate_left(7) ^ 0xA5A5_5A5A;
+        self.slots[idx]
+    }
+}
+"""
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/larpcity/larp",
+            display_repo="larpcity/larp",
+            host="github.com",
+            url="https://github.com/larpcity/larp",
+            branch="main",
+            head_sha="1" * 40,
+            files={"src/larp.rs": larp_code},
+            observed_at=1767200000,
+        )
+        ingest_repository_snapshot(
+            store,
+            repo_id="git.gtahub.st/trustno1/darner",
+            display_repo="trustno1/darner",
+            host="git.gtahub.st",
+            url="https://git.gtahub.st/trustno1/darner",
+            branch="main",
+            head_sha="2" * 40,
+            files={"src/larp.rs": larp_code, "src/darner_sched.rs": darner_own},
+            observed_at=1767200000,
+        )
+        # Downstream fork copies all of Darner with overlapping backfill timestamp.
+        ingest_repository_snapshot(
+            store,
+            repo_id="rad:zAcnoYcDAjaT2pVwiEwrtdHZ2DRk",
+            display_repo="victory-bogdy-engine",
+            host="radicle",
+            url="https://app.radicle.xyz/nodes/oak.radicle.garden/rad:zAcnoYcDAjaT2pVwiEwrtdHZ2DRk",
+            branch="main",
+            head_sha="3" * 40,
+            files={"src/larp.rs": larp_code, "src/darner_sched.rs": darner_own},
+            observed_at=1767200000,
+        )
+
+        rep = compute_provenance_for_repo(store, "git.gtahub.st/trustno1/darner")
+        assert rep.lineage_state == "backbone_self"
+        slice_ids = {s["id"] for s in rep.slices}
+        assert "github.com/larpcity/larp" in slice_ids
+        assert "rad:zAcnoYcDAjaT2pVwiEwrtdHZ2DRk" not in slice_ids
+        assert rep.novel_pct > 10.0  # Darner keeps its own `darner_sched.rs` as Original!
+    finally:
+        store.close()

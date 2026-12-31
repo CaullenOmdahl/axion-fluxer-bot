@@ -920,9 +920,23 @@ def compute_provenance_for_repo(
         (rid for rid, st in peer_stats.items() if rid not in primary_set and st["direction"].outcome == "a_before_b"),
         key=_horizontal_sort_key,
     )
-    ordered_co_origin = sorted(
-        (rid for rid, st in peer_stats.items() if rid not in primary_set and st["direction"].outcome in ("mirror_co_origin", "indeterminate_co_origin")),
-        key=_co_origin_sort_key,
+    # INVARIANT (backbone-self-protection): A curated Tier 0 backbone node (`is_backbone_target`)
+    # already credits all its Tier 0 ancestors via `ordered_primary` and any strictly earlier peer
+    # via `ordered_horizontal`. Downstream forks with overlapping backfill timestamps (`co_origin`)
+    # must NEVER cannibalize a canonical backbone node's own original code (e.g. `victory-bogdy-engine`
+    # claiming 54.5% of `trustno1/darner`, or `coroq` claiming 65.4% of `fablinoo/kelvaroq`).
+    ordered_co_origin = (
+        []
+        if is_backbone_target
+        else sorted(
+            (
+                rid
+                for rid, st in peer_stats.items()
+                if rid not in primary_set
+                and st["direction"].outcome in ("mirror_co_origin", "indeterminate_co_origin")
+            ),
+            key=_co_origin_sort_key,
+        )
     )
 
     total_novel_tokens = 0
