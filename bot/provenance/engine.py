@@ -396,7 +396,6 @@ def compute_provenance_for_repo(
     """Compute v6 deterministic provenance using `kgram_index` candidate narrowing + exact 100.0% interval union."""
     epoch = store.current_epoch()
     fork_map = dict(host_fork_parent_of or {})
-    is_backbone_target = target_repo_id in TIER0_BY_REPO_ID and TIER0_BY_REPO_ID[target_repo_id].node_id is not None
 
     # Load repo_created_at, quarantined, witness_receipts, and relocation chains from memory.db
     with store._write_lock:
@@ -450,6 +449,19 @@ def compute_provenance_for_repo(
         return visited
 
     self_equiv_ids = _equiv_component(target_repo_id)
+
+    def _effective_tier0_id(rid: str) -> str | None:
+        if rid in TIER0_BY_REPO_ID and TIER0_BY_REPO_ID[rid].node_id is not None:
+            return rid
+        for eq in sorted(_equiv_component(rid)):
+            if eq in TIER0_BY_REPO_ID and TIER0_BY_REPO_ID[eq].node_id is not None:
+                return eq
+        return None
+
+    # Recognize relocated/mirror aliases of curated Tier 0 backbone nodes (e.g.
+    # `git.larpcity.xyz/larpcity/larp` relocated from `github.com/larpcity/larp`).
+    target_tier0_id = _effective_tier0_id(target_repo_id)
+    is_backbone_target = target_tier0_id is not None
 
     def _lower_bound(rid: str) -> int | None:
         vals = [int(repo_created_at[cur]) for cur in _equiv_component(rid) if repo_created_at.get(cur) is not None]
@@ -881,9 +893,9 @@ def compute_provenance_for_repo(
         for cand_rid in peer_stats:
             if _is_tier0_ancestor(cand_rid, primary_parent):
                 primary_set.add(cand_rid)
-    elif is_backbone_target:
+    elif is_backbone_target and target_tier0_id is not None:
         for cand_rid in peer_stats:
-            if _is_tier0_ancestor(cand_rid, target_repo_id):
+            if _is_tier0_ancestor(cand_rid, target_tier0_id):
                 primary_set.add(cand_rid)
 
     # Exact 100.0% Interval-Union Partition: primary > horizontal > co_origin > novel (SPEC §4.1)
@@ -892,11 +904,13 @@ def compute_provenance_for_repo(
     bucket_ev: dict[str, str] = {}
 
     def _primary_sort_key(rid: str) -> tuple[int, int, str]:
-        _fam, rank = _tier0_rank(rid)
+        t0 = _effective_tier0_id(rid)
+        _fam, rank = _tier0_rank(t0 or rid)
         return (rank if rank is not None else 99, peer_matched_upper_bound.get(rid, 1 << 60), rid)
 
     def _horizontal_sort_key(rid: str) -> tuple[int, int, int, int, str]:
-        _fam, rank = _tier0_rank(rid)
+        t0 = _effective_tier0_id(rid)
+        _fam, rank = _tier0_rank(t0 or rid)
         return (
             peer_matched_upper_bound.get(rid, 1 << 60),
             0 if rank is not None else 1,
@@ -906,13 +920,12 @@ def compute_provenance_for_repo(
         )
 
     def _co_origin_sort_key(rid: str) -> tuple[int, int, int, str]:
-        _fam, rank = _tier0_rank(rid)
+        t0 = _effective_tier0_id(rid)
+        _fam, rank = _tier0_rank(t0 or rid)
         # INVARIANT (tier0-backbone-precedence): Among co-origin peers whose temporal order
-        # is indeterminate, curated Tier 0 backbone nodes (`TIER0_BY_REPO_ID`) ALWAYS claim
-        # shared intervals before non-backbone sibling forks (ordered ancestor-first by
-        # `epoch_rank` ASC, matching `_primary_sort_key`). This ensures a Vodka fork credits
-        # its shared base to Victory -> Larp -> Vodka instead of whichever random sibling
-        # fork happened to have 1% more files, without inventing an unverified temporal edge.
+        # is indeterminate, curated Tier 0 backbone nodes (`TIER0_BY_REPO_ID`, including
+        # relocated aliases) ALWAYS claim shared intervals before non-backbone sibling forks
+        # (ordered ancestor-first by `epoch_rank` ASC, matching `_primary_sort_key`).
         return (0 if rank is not None else 1, rank if rank is not None else 99, -peer_stats[rid]["shared_tokens"], rid)
 
     ordered_primary = sorted(primary_set, key=_primary_sort_key)
