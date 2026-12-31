@@ -368,8 +368,10 @@ class AxionBot:
             resolved_display = ledger_entry.display_repo or resolved_display
             resolved_url = ledger_entry.url or resolved_url
         preds, succs = self.memory.get_repo_lineage(resolved_key) if resolved_key else ([], [])
-        base_url = (self.cfg.public_base_url or "").rstrip("/")
-        report_url = f"{base_url}/build/{resolved_key}" if (base_url and resolved_key) else ""
+        from bot.web_dashboard import build_report_url
+
+        public_base = os.environ.get("WEB_DASHBOARD_PUBLIC_URL", "https://builds.dumawtf.com").strip()
+        report_url = build_report_url(public_base, resolved_key) if (public_base and resolved_key) else ""
         return format_lineage_embed(
             mat,
             display_repo=resolved_display,

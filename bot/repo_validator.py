@@ -1469,12 +1469,14 @@ def format_lineage_embed(
     ]
 
     rel_lines: list[str] = []
-    for edge in (preds or [])[:4]:
+    for item in (preds or [])[:4]:
+        edge = item[0] if isinstance(item, tuple) and item else item
         from_k = getattr(edge, "from_repo_key", "") or ""
         reason = getattr(edge, "reason", "relocated") or "relocated"
         if from_k:
             rel_lines.append(f"• Moved from `{from_k}` (*{reason}*)")
-    for edge in (succs or [])[:4]:
+    for item in (succs or [])[:4]:
+        edge = item[0] if isinstance(item, tuple) and item else item
         to_k = getattr(edge, "to_repo_key", "") or ""
         reason = getattr(edge, "reason", "relocated") or "relocated"
         if to_k:
