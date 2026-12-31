@@ -350,13 +350,65 @@ def build_dashboard_payload(
                 "#f59e0b", "#ec4899", "#14b8a6", "#8b5cf6", "#ef4444",
                 "#06b6d4", "#eab308", "#f97316", "#a855f7", "#0ea5e9",
             )
+            # Merge slices that belong to the same `repo_relocations` equivalence class
+            # (e.g. `github.com/larpcity/larp` + `git.larpcity.xyz/larpcity/larp`) so a relocated
+            # mirror never appears as two duplicate rows with the same label.
+            _rel_adj: dict[str, set[str]] = {}
+            for _src, _edges in rel_out.items():
+                for _ed in _edges:
+                    _a, _b = str(_src).strip().lower(), str(_ed.to_repo_key).strip().lower()
+                    if _a and _b:
+                        _rel_adj.setdefault(_a, set()).add(_b)
+                        _rel_adj.setdefault(_b, set()).add(_a)
+
+            def _canon_slice_id(raw_id: str) -> str:
+                if raw_id in ("original", "minor_shared", "backbone_self") or raw_id.startswith("rad:"):
+                    return raw_id
+                low = raw_id.lower()
+                if low not in _rel_adj:
+                    return raw_id
+                seen: set[str] = set()
+                stack = [low]
+                while stack:
+                    cur = stack.pop()
+                    if cur in seen:
+                        continue
+                    seen.add(cur)
+                    stack.extend(_rel_adj.get(cur, ()))
+                # Prefer a curated Tier 0 ID if present in the relocation component; else deterministic min.
+                for cand in sorted(seen):
+                    if cand in TIER0_BY_REPO_ID:
+                        return cand
+                return sorted(seen)[0]
+
+            merged_by_canon: dict[str, dict[str, Any]] = {}
+            merged_order: list[str] = []
+            for sl in mat_slices:
+                sid = str(sl.get("id") or "")
+                cid = _canon_slice_id(sid)
+                if cid not in merged_by_canon:
+                    copy_sl = dict(sl)
+                    copy_sl["id"] = cid
+                    merged_by_canon[cid] = copy_sl
+                    merged_order.append(cid)
+                else:
+                    ex = merged_by_canon[cid]
+                    ex["tokens"] = int(ex.get("tokens") or 0) + int(sl.get("tokens") or 0)
+                    ex["pct"] = round(
+                        (100.0 * int(ex["tokens"]) / denom_tok)
+                        if denom_tok > 0
+                        else (float(ex.get("pct") or 0.0) + float(sl.get("pct") or 0.0)),
+                        1,
+                    )
+            deduped_slices = [merged_by_canon[k] for k in merged_order]
+
             # Fold any legacy pre-fold `< 0.5%` co_origin/horizontal slices into `minor_shared`
             # at display time so older materialized rows never render 30+ `0.0%` dust slices.
             folded_slices: list[dict[str, Any]] = []
             minor_extra_tokens = 0
             minor_extra_pct = 0.0
             minor_idx: int | None = None
-            for sl in mat_slices:
+            for sl in deduped_slices:
                 sid = str(sl.get("id") or "")
                 role = str(sl.get("role") or "horizontal")
                 tok = int(sl.get("tokens") or 0)
@@ -3168,9 +3220,11 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .over-row:last-child { border-bottom: 0; }
     .over-row b { color: var(--novel); }
     .comp-box {
-      display: grid; grid-template-columns: 156px 1fr; gap: 22px; align-items: start;
+      display: grid; grid-template-columns: 156px minmax(0, 1fr); gap: 22px; align-items: start;
       padding: 16px 18px; margin-bottom: 14px; background: var(--surface-soft); border-radius: 6px;
+      overflow: hidden;
     }
+    .comp-meta { min-width: 0; width: 100%; }
     .donut-col { display: flex; flex-direction: column; align-items: center; gap: 10px; }
     .donut-wrap { position: relative; width: 148px; height: 148px; }
     .donut-wrap svg { display: block; width: 148px; height: 148px; transform: rotate(-90deg); overflow: visible; }
@@ -3187,7 +3241,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
       font-size: 0.74rem; line-height: 1.4; color: var(--muted); text-align: center;
     }
     .donut-tip strong { display: block; color: var(--ink); font-size: 0.78rem; }
-    .dna-list li { padding: 4px 6px; margin: 0 -6px; border-radius: 4px; cursor: pointer; transition: background 0.12s ease; }
+    .dna-list li { min-width: 0; padding: 4px 6px; margin: 0; border-radius: 4px; cursor: pointer; transition: background 0.12s ease; box-sizing: border-box; }
     .dna-list li.active, .dna-list li:hover { background: var(--hover); }
     .rel-head { font-size: 0.8rem; font-weight: 600; color: var(--muted); margin: 14px 0 6px; }
     .rel-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--rule-soft); }
@@ -3223,9 +3277,11 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .ped-name { font-size: 0.86rem; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; word-break: break-word; }
     .ped-step.cur .ped-name { font-weight: 700; }
     .ped-sub { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); margin-left: 6px; overflow-wrap: anywhere; word-break: break-word; }
-    .dna-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 9px; font-size: 0.82rem; }
-    .dna-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
-    .comp-lbl { display: inline-flex; align-items: center; gap: 7px; min-width: 0; color: var(--ink); font-weight: 600; }
+    .dna-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 9px; font-size: 0.82rem; min-width: 0; width: 100%; }
+    .dna-row-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 4px; min-width: 0; }
+    .dna-row-top .num { flex: 0 0 auto; white-space: nowrap; }
+    .comp-lbl { display: inline-flex; align-items: center; gap: 7px; flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--ink); font-weight: 600; }
+    .comp-lbl > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
     .comp-dot { width: 10px; height: 10px; border-radius: 2px; flex: 0 0 auto; }
     .comp-role {
       font-size: 0.7rem; font-weight: 500; padding: 1px 6px; border-radius: 3px; white-space: nowrap;
@@ -3523,9 +3579,13 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         const centerSub = top.role === "original" ? "original" : top.label;
         const roleBadge = (r) => r === "primary"
           ? '<span class="comp-role">Inherited</span>'
-          : r === "horizontal"
-            ? '<span class="comp-role horiz">Ported in</span>'
-            : '<span class="comp-role">Original</span>';
+          : r === "co_origin"
+            ? '<span class="comp-role">Shared</span>'
+            : r === "horizontal"
+              ? '<span class="comp-role horiz">Ported in</span>'
+              : (r === "horizontal_minor" || r === "minor")
+                ? '<span class="comp-role">Minor</span>'
+                : '<span class="comp-role">Original</span>';
         const dnaRows = slices.map((s, idx) => `
           <li data-idx="${idx}" tabindex="0">
             <div class="dna-row-top">
