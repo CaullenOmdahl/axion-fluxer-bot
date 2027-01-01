@@ -1953,6 +1953,25 @@ _REQUIRE_ECOSYSTEM_RELEVANCE: contextvars.ContextVar[bool] = contextvars.Context
     "_REQUIRE_ECOSYSTEM_RELEVANCE", default=False
 )
 
+# Per-task progress sink used by SubmissionManager and `/api/queue` to display live scan stages.
+# INVARIANT (progress-cb-isolation): stored in a ContextVar so concurrent scans never overwrite
+# each other's stage state, and `_emit_progress` swallows callback errors so telemetry can never
+# abort a validation run.
+_PROGRESS_CALLBACK: contextvars.ContextVar[Callable[[str, int], None] | None] = contextvars.ContextVar(
+    "_PROGRESS_CALLBACK", default=None
+)
+
+
+def _emit_progress(stage: str, pct: int) -> None:
+    """Publish a live scan stage + completion percentage (0..100) to the active task callback."""
+    cb = _PROGRESS_CALLBACK.get()
+    if cb is None:
+        return
+    try:
+        cb(str(stage), max(0, min(100, int(pct))))
+    except Exception:
+        pass
+
 # Well-known general-purpose upstream projects that are NOT Xbox/console compatibility
 # runners/mods and frequently appear in READMEs as dependencies or comparisons.
 # Never accept these via public submission or auto-adopt them as README mirror relocations.
@@ -3328,6 +3347,7 @@ class PublicRepoValidator:
         dag_history_complete: bool = False,
     ) -> ValidationReport:
         """Add the name scan, whole-repo trust/compatibility audit, and AI parts, then store the result."""
+        _emit_progress("Auditing compatibility & trust", 62)
         apply_name_scan(report, scan)
         # Offload whole-repo regex/compat audit off the asyncio event loop (matches backfill path).
         await asyncio.to_thread(apply_whole_repo_audit, report, scan, file_contents, tree_paths)
@@ -3352,9 +3372,11 @@ class PublicRepoValidator:
                 "previous_head": previous[0],
                 "changed_paths": self._changed_source_paths(source_blobs, previous[2]),
             }
+        _emit_progress("Extracting launch settings", 74)
         await apply_default_settings(report, scan, deepseek, reuse=reuse, **context)
 
         same_input = saved is not None and saved.rules == _RULES and _audit_inputs(saved.report) == _audit_inputs(report)
+        _emit_progress("Running deep AI audit", 84)
         await _populate_ai_sections(
             report, file_contents, deepseek, tree_paths=tree_paths, deep=report.deep, dev_mode=report.dev_mode,
             reuse=saved.report if saved is not None and same_input else None, **context,
@@ -3371,6 +3393,7 @@ class PublicRepoValidator:
             # The AI advice falls back to the fixed advice when it fails.
             if report.dev_mode and _needs_ai_remediation(report) and report.remediation == _deterministic_remediation(report):
                 unfinished.add("advice")
+        _emit_progress("Indexing provenance & lineage", 93)
         self._store_run(run, report, source_blobs, settings_files, sorted(unfinished), host=host, repo=repo)
         if self._facts_dir is not None and not report.error and run.head_sha and tree_paths:
             from .repo_ledger import canonical_key_from_parts
@@ -5228,6 +5251,7 @@ class PublicRepoValidator:
         dev_mode: bool = False,
         force_refresh: bool = False,
         require_ecosystem_relevance: bool = False,
+        progress_cb: Callable[[str, int], None] | None = None,
     ) -> ValidationReport:
         """Fetch metadata/tree/key files and run Axion's validation rules."""
         if is_off_topic_blocklisted(repo_slug):
@@ -5240,7 +5264,9 @@ class PublicRepoValidator:
                 error="Rejected: this is a general-purpose upstream project, not an Xbox/console compatibility runtime or mod.",
             )
         tok = _REQUIRE_ECOSYSTEM_RELEVANCE.set(bool(require_ecosystem_relevance))
+        prog_tok = _PROGRESS_CALLBACK.set(progress_cb)
         try:
+            _emit_progress("Resolving repository", 8)
             return await self._validate_inner(
                 repo_slug,
                 channel_id=channel_id,
@@ -5253,6 +5279,7 @@ class PublicRepoValidator:
                 force_refresh=force_refresh,
             )
         finally:
+            _PROGRESS_CALLBACK.reset(prog_tok)
             _REQUIRE_ECOSYSTEM_RELEVANCE.reset(tok)
 
     async def _validate_inner(
@@ -5680,6 +5707,7 @@ class PublicRepoValidator:
         dag_history_complete: bool = False
         copy: GitRepo | None = None
         try:
+            _emit_progress("Fetching commit & tree", 20)
             branch = branch or await remote_default_branch(git_url)
             head = await find_commit(git_url, branch)
             if not head:
@@ -5691,6 +5719,7 @@ class PublicRepoValidator:
                     is_off_topic_blocklisted(stored.resolved_target_spec)
                     or is_off_topic_blocklisted(stored.resolved_source)
                 ):
+                    _emit_progress("Loaded cached audit", 96)
                     return stored
             copy = GitRepo(git_url)
             files = await copy.files(await copy.fetch(head))
@@ -5748,6 +5777,7 @@ class PublicRepoValidator:
                     files_scanned=len(file_contents), tree_entries=len(tree_paths), is_mod=True,
                 )
             check = scan_mod_tree_and_files if is_mod else scan_tree_and_files
+            _emit_progress("Scanning files & DMCA triggers", 35)
             report = check(display, branch, license_spdx, tree_paths, file_contents)
             if resolved_source:
                 report.resolved_source = resolved_source
@@ -5772,6 +5802,7 @@ class PublicRepoValidator:
                 except GitError as dag_exc:
                     logger.debug("Commit DAG fetch skipped for %s/%s: %s", host, repo, dag_exc)
             if not is_mod:
+                _emit_progress("Computing code overlap", 50)
                 anchors = await self._load_anchors(run, extra_anchors, parent_spec)
                 report.overlap_matches, report.novel_code_pct = await self._compute_line_verified_overlap(
                     copy,

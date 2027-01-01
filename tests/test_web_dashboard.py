@@ -718,6 +718,133 @@ class WebDashboardTests(unittest.TestCase):
         self.assertEqual(entry["dmca_risk"], 100)
         self.assertTrue(entry["fidelity_unverified"])
 
+    def test_queue_api_idle_active_stages_and_chat_jobs(self) -> None:
+        import time
+        from bot.web_dashboard import SubmissionManager
+
+        # 1. Idle queue when submitter is None still returns valid schema.
+        resp_none = handle_request(self.memory, "GET", "/api/queue")
+        head_none, body_none = resp_none.split(b"\r\n\r\n", 1)
+        self.assertIn(b"200 OK", head_none)
+        self.assertIn(b"Cache-Control: no-store", head_none)
+        idle_none = json.loads(body_none.decode("utf-8"))
+        self.assertEqual(idle_none["active_count"], 0)
+        self.assertEqual(idle_none["queued_count"], 0)
+        self.assertEqual(idle_none["running"], [])
+        self.assertEqual(idle_none["queued"], [])
+        self.assertEqual(idle_none["recent"], [])
+
+        class _FakeValidator:
+            async def validate(self, *args, **kwargs):
+                raise AssertionError("not awaited in synchronous queue unit test")
+
+        submitter = SubmissionManager(self.memory, _FakeValidator(), rate_limit_secs=60.0)
+        now = int(time.time())
+
+        # 2. Enqueue two web jobs from distinct IPs and verify FIFO queue positions & sanitized display_repo.
+        st1, _, d1, _ = submitter.submit("https://codefloe.com/alice/alpha-runner", "10.0.0.1", now=now)
+        self.assertEqual(st1, 202)
+        st2, _, d2, _ = submitter.submit("https://github.com/bob/beta-runner", "10.0.0.2", now=now + 5)
+        self.assertEqual(st2, 202)
+        self.assertEqual(d1["display_repo"], "alice/alpha-runner")
+        self.assertEqual(d2["queue_position"], 2)
+
+        # 3. Register a chat-triggered external scan and update its live stage progress.
+        chat_id, cb = submitter.begin_external_job("https://github.com/carol/gamma-runner", source="chat", now=now + 10)
+        cb("Running deep AI audit", 84)
+
+        resp = handle_request(self.memory, "GET", "/api/queue", submitter=submitter)
+        head, body = resp.split(b"\r\n\r\n", 1)
+        self.assertIn(b"200 OK", head)
+        snap = json.loads(body.decode("utf-8"))
+        self.assertEqual(snap["active_count"], 1)
+        self.assertEqual(snap["worker_active_count"], 0)
+        self.assertEqual(snap["external_active_count"], 1)
+        self.assertEqual(snap["stage_total"], 8)
+        self.assertEqual(snap["queued_count"], 2)
+        self.assertEqual(snap["running"][0]["display_repo"], "carol/gamma-runner")
+        self.assertEqual(snap["running"][0]["source"], "chat")
+        self.assertEqual(snap["running"][0]["stage"], "Running deep AI audit")
+        self.assertEqual(snap["running"][0]["stage_index"], 7)
+        self.assertEqual(snap["running"][0]["progress_pct"], 84)
+        self.assertFalse(snap["running"][0]["uses_worker_slot"])
+        # Ensure raw host URLs and client IPs never leak into /api/queue.
+        raw_json = body.decode("utf-8")
+        self.assertNotIn("10.0.0.1", raw_json)
+        self.assertNotIn("codefloe.com", raw_json)
+        self.assertEqual([q["queue_position"] for q in snap["queued"]], [1, 2])
+        self.assertEqual([q["display_repo"] for q in snap["queued"]], ["alice/alpha-runner", "bob/beta-runner"])
+
+        # 3b. Following any public id from `/api/queue` into `/api/submit/status` MUST return 404
+        # so observers cannot bypass queue sanitization to read raw URLs or raw error strings.
+        pub_q1_id = snap["queued"][0]["id"]
+        self.assertEqual(pub_q1_id, d1["queue_id"])
+        self.assertNotEqual(pub_q1_id, d1["id"])
+        probe_resp = handle_request(self.memory, "GET", f"/api/submit/status?id={pub_q1_id}", submitter=submitter)
+        self.assertIn(b"404 Not Found", probe_resp.split(b"\r\n\r\n", 1)[0])
+        # Submitter's own private id still works on `/api/submit/status`.
+        priv_resp = handle_request(self.memory, "GET", f"/api/submit/status?id={d1['id']}", submitter=submitter)
+        self.assertIn(b"200 OK", priv_resp.split(b"\r\n\r\n", 1)[0])
+
+        # 4. Finish chat job with a host-leaking error and verify `/api/queue` sanitizes it completely.
+        err_id, _ = submitter.begin_external_job("https://codefloe.com/dave/broken-runner", source="chat", now=now + 12)
+        submitter.finish_external_job(
+            err_id,
+            error="codefloe.com API returned HTTP 503 (seed.radicle.xyz ConnectionError)",
+            now=now + 15,
+        )
+        # 4b. Word-boundary sanitization: "451 MB" must NOT be misclassified as DMCA, and "capital" must NOT match API.
+        from bot.web_dashboard import _sanitize_public_queue_error
+        self.assertEqual(_sanitize_public_queue_error("Repository too large: 451 MB"), "Scan failed")
+        self.assertEqual(_sanitize_public_queue_error("Unexpected capital token"), "Scan failed")
+        self.assertEqual(_sanitize_public_queue_error("Repository unavailable (HTTP 451)"), "Repository unavailable (DMCA takedown)")
+
+        # 5. Finish first chat job cleanly and confirm it moves into `recent` with report link.
+        submitter.finish_external_job(
+            chat_id,
+            repo_key="github.com/carol/gamma-runner",
+            verdict="PASS",
+            now=now + 35,
+        )
+        snap2 = submitter.queue_snapshot(now=now + 40)
+        self.assertEqual(snap2["active_count"], 0)
+        self.assertEqual(len(snap2["recent"]), 2)
+        by_repo = {r["display_repo"]: r for r in snap2["recent"]}
+        self.assertEqual(by_repo["carol/gamma-runner"]["status"], "done")
+        self.assertEqual(by_repo["carol/gamma-runner"]["verdict"], "PASS")
+        self.assertEqual(by_repo["carol/gamma-runner"]["duration_seconds"], 25)
+        self.assertTrue(by_repo["carol/gamma-runner"]["report_url"].startswith("/report/"))
+        self.assertEqual(by_repo["dave/broken-runner"]["status"], "error")
+        self.assertEqual(by_repo["dave/broken-runner"]["error"], "Source host unavailable")
+        raw_snap2 = json.dumps(snap2)
+        self.assertNotIn("codefloe.com", raw_snap2)
+        self.assertNotIn("seed.radicle.xyz", raw_snap2)
+        self.assertNotIn("ConnectionError", raw_snap2)
+        # Probing the errored job's public queue id on `/api/submit/status` MUST 404 (no leak).
+        err_pub_id = by_repo["dave/broken-runner"]["id"]
+        err_probe = handle_request(self.memory, "GET", f"/api/submit/status?id={err_pub_id}", submitter=submitter)
+        self.assertIn(b"404 Not Found", err_probe.split(b"\r\n\r\n", 1)[0])
+
+        # 6. Orphaned external running job expires automatically after 30 minutes and frees `_active_by_repo`.
+        submitter.begin_external_job("https://github.com/eve/stuck-runner", source="chat", now=now + 50)
+        snap_before = submitter.queue_snapshot(now=now + 100)
+        self.assertEqual(snap_before["external_active_count"], 1)
+        snap_expired = submitter.queue_snapshot(now=now + 50 + 1900)
+        self.assertEqual(snap_expired["external_active_count"], 0)
+        self.assertNotIn("github.com/eve/stuck-runner", submitter._active_by_repo)
+        expired_recent = [r for r in snap_expired["recent"] if r["display_repo"] == "eve/stuck-runner"]
+        self.assertEqual(len(expired_recent), 1)
+        self.assertEqual(expired_recent[0]["status"], "error")
+        self.assertEqual(expired_recent[0]["error"], "Scan timed out")
+
+        # 7. Index HTML exposes the accessible queue panel (inert collapsed body, dedicated live region).
+        idx_resp = handle_request(self.memory, "GET", "/")
+        self.assertIn(b'id="queuePanel"', idx_resp)
+        self.assertIn(b'id="queueToggleBtn"', idx_resp)
+        self.assertIn(b'id="queueBodyWrap" inert', idx_resp)
+        self.assertIn(b'id="queueAnnounce"', idx_resp)
+        self.assertIn(b'role="img"', idx_resp)
+
 
 if __name__ == "__main__":
     unittest.main()

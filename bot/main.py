@@ -1760,6 +1760,7 @@ class AxionBot:
         """Run repository validation and replace the placeholder message with the result card."""
         queue_job_id = ""
         progress_cb = None
+        queue_finished = False
         if self.submitter is not None and hasattr(self.submitter, "begin_external_job"):
             queue_job_id, progress_cb = self.submitter.begin_external_job(val_repo, source="chat")
         try:
@@ -1774,95 +1775,101 @@ class AxionBot:
                 dev_mode=is_dev,
                 progress_cb=progress_cb,
             )
-        except Exception as exc:
-            if queue_job_id and self.submitter is not None and hasattr(self.submitter, "finish_external_job"):
-                self.submitter.finish_external_job(queue_job_id, error=f"Validation failed: {exc}")
-            raise
-        # Surface cross-repo relocation lineage (e.g. DMCA takedown -> new host) on cards.
-        repo_key, display_repo, norm_host, norm_url = canonical_key_from_parts(report.host, report.repo, report.url)
-        preds, succs = self.memory.get_repo_lineage(repo_key)
-        if report.error:
-            existing_entry = self.memory.get_ledger_entry(repo_key)
-            if is_dmca_takedown_error(report.error):
-                # INVARIANT (reject-nonexistent-only-accept-dmca): confirmed DMCA/HTTP 451 takedowns
-                # are accepted into the ledger as `dmca_removed`; nonexistent 404/private repos are rejected.
-                self.memory.set_ledger_status(
-                    repo_key=repo_key,
-                    display_repo=display_repo,
-                    host=norm_host,
-                    url=norm_url,
-                    status="dmca_removed",
-                    notes="Repository unavailable due to a DMCA / legal takedown (HTTP 451).",
-                )
-            elif existing_entry and existing_entry.status == "active" and "not found" in report.error.lower():
-                if existing_entry.validation_count > 0:
+            # Surface cross-repo relocation lineage (e.g. DMCA takedown -> new host) on cards.
+            repo_key, display_repo, norm_host, norm_url = canonical_key_from_parts(report.host, report.repo, report.url)
+            preds, succs = self.memory.get_repo_lineage(repo_key)
+            if report.error:
+                existing_entry = self.memory.get_ledger_entry(repo_key)
+                if is_dmca_takedown_error(report.error):
+                    # INVARIANT (reject-nonexistent-only-accept-dmca): confirmed DMCA/HTTP 451 takedowns
+                    # are accepted into the ledger as `dmca_removed`; nonexistent 404/private repos are rejected.
                     self.memory.set_ledger_status(
-                        repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
-                        status="unreachable",
+                        repo_key=repo_key,
+                        display_repo=display_repo,
+                        host=norm_host,
+                        url=norm_url,
+                        status="dmca_removed",
+                        notes="Repository unavailable due to a DMCA / legal takedown (HTTP 451).",
                     )
-            if succs:
-                rel_lines = ", ".join(
-                    f"`{strip_repo_source_label(e.to_repo_key)}` ({e.reason})" for e, _ in succs[:3]
-                )
-                report.error = f"{report.error}\n\n**Relocated →** {rel_lines}"
-        # Shown as it is, also for our own repositories: editing a result would defeat its purpose.
-        # When the public web dashboard URL is configured (default https://builds.dumawtf.com),
-        # send only a brief overview card with a direct link to the exact full audit report page
-        # instead of spawning a multi-message thread in chat.
-        from bot.web_dashboard import build_report_url
+                elif existing_entry and existing_entry.status == "active" and "not found" in report.error.lower():
+                    if existing_entry.validation_count > 0:
+                        self.memory.set_ledger_status(
+                            repo_key=repo_key, display_repo=display_repo, host=norm_host, url=norm_url,
+                            status="unreachable",
+                        )
+                if succs:
+                    rel_lines = ", ".join(
+                        f"`{strip_repo_source_label(e.to_repo_key)}` ({e.reason})" for e, _ in succs[:3]
+                    )
+                    report.error = f"{report.error}\n\n**Relocated →** {rel_lines}"
+            # Shown as it is, also for our own repositories: editing a result would defeat its purpose.
+            # When the public web dashboard URL is configured (default https://builds.dumawtf.com),
+            # send only a brief overview card with a direct link to the exact full audit report page
+            # instead of spawning a multi-message thread in chat.
+            from bot.web_dashboard import build_report_url
 
-        public_base = os.environ.get("WEB_DASHBOARD_PUBLIC_URL", "https://builds.dumawtf.com").strip()
-        report_url = build_report_url(public_base, repo_key) if (public_base and not report.error) else ""
-        details = [] if report_url else (format_validation_details(report) if not report.error else [])
-        threaded = False
-        if waiting_id and not is_dm and not report.error and not report_url:
-            thread = await self.fluxer.start_thread(channel_id, waiting_id, f"Full report: {report.repo}")
-            if thread:
-                threaded = True
-                for part in details:
-                    threaded = bool(await self.fluxer.send_message(thread, "", embeds=[part])) and threaded
-        if report_url:
-            card = format_validation_short(report, threaded=False, report_url=report_url)
-        else:
-            card = format_validation_short(report) if threaded else format_validation_embed(report)
-        if not report.error and (preds or succs) and isinstance(card.get("fields"), list):
-            lineage_parts: list[str] = []
-            if preds:
-                lineage_parts.append("Prior: " + ", ".join(f"`{strip_repo_source_label(e.from_repo_key)}` ({e.reason})" for e, _ in preds[:3]))
-            if succs:
-                lineage_parts.append("Moved → " + ", ".join(f"`{strip_repo_source_label(e.to_repo_key)}` ({e.reason})" for e, _ in succs[:3]))
-            card["fields"].append({"name": "Cross-Repo Lineage", "value": "\n".join(lineage_parts)[:1024], "inline": False})
-        below = []
-        if not report_url and not fits_one_card(card):
-            card, below = format_validation_short(report, threaded=False), details
-        if not (waiting_id and await self.fluxer.replace_with_card(channel_id, waiting_id, card)):
-            await self.fluxer.send_message(channel_id, "", embeds=[card], reply_to_message_id=reply_to_message_id)
-        for part in below:
-            await self.fluxer.send_message(channel_id, "", embeds=[part])
-        if not report.error or is_dmca_takedown_error(report.error):
-            if progress_cb is not None:
-                progress_cb("Reviewing merges", 97)
-            try:
-                await review_merge_candidates(
-                    self.memory,
-                    self.deepseek,
-                    only_repo_key=repo_key,
-                    facts_dir=getattr(self.validator, "_facts_dir", None),
-                )
-            except Exception:
-                logger.exception("AI merge review failed after validating %s", repo_key)
-        if queue_job_id and self.submitter is not None and hasattr(self.submitter, "finish_external_job"):
-            if report.error and not is_dmca_takedown_error(report.error):
-                self.submitter.finish_external_job(queue_job_id, error=str(report.error))
+            public_base = os.environ.get("WEB_DASHBOARD_PUBLIC_URL", "https://builds.dumawtf.com").strip()
+            report_url = build_report_url(public_base, repo_key) if (public_base and not report.error) else ""
+            details = [] if report_url else (format_validation_details(report) if not report.error else [])
+            threaded = False
+            if waiting_id and not is_dm and not report.error and not report_url:
+                thread = await self.fluxer.start_thread(channel_id, waiting_id, f"Full report: {report.repo}")
+                if thread:
+                    threaded = True
+                    for part in details:
+                        threaded = bool(await self.fluxer.send_message(thread, "", embeds=[part])) and threaded
+            if report_url:
+                card = format_validation_short(report, threaded=False, report_url=report_url)
             else:
-                verdict_val = "FAIL" if is_dmca_takedown_error(report.error or "") else str(getattr(report, "verdict", None) or getattr(report, "overall_status", "") or "")
-                self.submitter.finish_external_job(
-                    queue_job_id,
-                    repo_key=repo_key,
-                    verdict=verdict_val,
-                )
-        if not report.error:
-            self.enqueue_missing_upstreams(upstream_specs_from_report(report))
+                card = format_validation_short(report) if threaded else format_validation_embed(report)
+            if not report.error and (preds or succs) and isinstance(card.get("fields"), list):
+                lineage_parts: list[str] = []
+                if preds:
+                    lineage_parts.append("Prior: " + ", ".join(f"`{strip_repo_source_label(e.from_repo_key)}` ({e.reason})" for e, _ in preds[:3]))
+                if succs:
+                    lineage_parts.append("Moved → " + ", ".join(f"`{strip_repo_source_label(e.to_repo_key)}` ({e.reason})" for e, _ in succs[:3]))
+                card["fields"].append({"name": "Cross-Repo Lineage", "value": "\n".join(lineage_parts)[:1024], "inline": False})
+            below = []
+            if not report_url and not fits_one_card(card):
+                card, below = format_validation_short(report, threaded=False), details
+            if not (waiting_id and await self.fluxer.replace_with_card(channel_id, waiting_id, card)):
+                await self.fluxer.send_message(channel_id, "", embeds=[card], reply_to_message_id=reply_to_message_id)
+            for part in below:
+                await self.fluxer.send_message(channel_id, "", embeds=[part])
+            if not report.error or is_dmca_takedown_error(report.error):
+                if progress_cb is not None:
+                    progress_cb("Reviewing merges", 97)
+                try:
+                    await review_merge_candidates(
+                        self.memory,
+                        self.deepseek,
+                        only_repo_key=repo_key,
+                        facts_dir=getattr(self.validator, "_facts_dir", None),
+                    )
+                except Exception:
+                    logger.exception("AI merge review failed after validating %s", repo_key)
+            if queue_job_id and self.submitter is not None and hasattr(self.submitter, "finish_external_job"):
+                if report.error and not is_dmca_takedown_error(report.error):
+                    self.submitter.finish_external_job(queue_job_id, error=str(report.error))
+                else:
+                    verdict_val = "FAIL" if is_dmca_takedown_error(report.error or "") else str(getattr(report, "verdict", None) or getattr(report, "overall_status", "") or "")
+                    self.submitter.finish_external_job(
+                        queue_job_id,
+                        repo_key=repo_key,
+                        verdict=verdict_val,
+                    )
+                queue_finished = True
+            if not report.error:
+                self.enqueue_missing_upstreams(upstream_specs_from_report(report))
+        except BaseException as exc:
+            if queue_job_id and not queue_finished and self.submitter is not None and hasattr(self.submitter, "finish_external_job"):
+                err_msg = "Scan cancelled" if isinstance(exc, asyncio.CancelledError) else f"Validation failed: {exc}"
+                self.submitter.finish_external_job(queue_job_id, error=err_msg)
+                queue_finished = True
+            raise
+        finally:
+            if queue_job_id and not queue_finished and self.submitter is not None and hasattr(self.submitter, "finish_external_job"):
+                self.submitter.finish_external_job(queue_job_id, error="Scan interrupted")
 
     def enqueue_missing_upstreams(self, specs: Iterable[str]) -> list[str]:
         """Queue any identified upstream/reference repositories that have not been run yet.

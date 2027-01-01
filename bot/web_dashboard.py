@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -32,6 +33,7 @@ from .net_guard import BoundedRateLimiter, extract_client_ip
 from .repo_ledger import canonical_key_from_parts, canonical_repo_identity, is_dmca_takedown_error
 from .repo_merger import review_merge_candidates
 from .repo_validator import _validation_report_from_dict, parse_validate_args
+from .source_sanitize import strip_repo_source_label
 
 logger = logging.getLogger("axion.web_dashboard")
 
@@ -1035,11 +1037,97 @@ def _render_report_page(repo_key: str, detail: dict[str, Any] | None) -> str:
     )
 
 
+def _safe_queue_label(repo_spec: str, norm_repo: str = "") -> str:
+    """Return a clean, source-host-stripped `owner/repo` (or `rad:<rid>`) label for public queue display.
+
+    INVARIANT (no-source-exposure): strips schemes, auth/credentials, query strings, and third-party
+    git host domains so the public Validator Queue shows only clean project identifiers.
+    """
+    raw = (repo_spec or "").strip()
+    ident = canonical_repo_identity(raw) if raw else None
+    if ident is not None:
+        rk, disp, _host, _url = ident
+        cand = strip_repo_source_label(disp or rk)
+        if cand:
+            return cand
+    if norm_repo:
+        cand = strip_repo_source_label(norm_repo)
+        if cand:
+            return cand
+    cand = strip_repo_source_label(raw)
+    return cand or raw[:80] or "repository"
+
+
+_QUEUE_STAGE_TOTAL = 8
+_EXTERNAL_JOB_MAX_AGE_SECS = 1800.0
+
+_STAGE_INDEX_MAP: tuple[tuple[str, int], ...] = (
+    ("resolving", 1),
+    ("fetching", 2),
+    ("scanning files", 3),
+    ("code overlap", 4),
+    ("compatibility", 5),
+    ("launch settings", 6),
+    ("deep ai", 7),
+    ("provenance", 8),
+    ("reviewing merges", 8),
+    ("cached audit", 8),
+    ("complete", 8),
+)
+
+
+def _stage_to_index(status: str, stage: str, pct: int) -> int:
+    """Map a live pipeline stage label / percentage to an honest 1..8 sector checkpoint (0 if queued)."""
+    if status == "queued":
+        return 0
+    if status == "done":
+        return _QUEUE_STAGE_TOTAL
+    s = (stage or "").strip().lower()
+    for needle, idx in _STAGE_INDEX_MAP:
+        if needle in s:
+            return idx
+    if pct <= 0:
+        return 1
+    return max(1, min(_QUEUE_STAGE_TOTAL, int((pct + 12) // 13)))
+
+
+def _sanitize_public_queue_error(err: str) -> str:
+    """Map raw validator/network exceptions to safe public messages with zero hostnames or stack details.
+
+    INVARIANT (no-source-exposure): `/api/queue` is public and must never expose third-party git
+    host domains, Radicle seed addresses, or raw Python exception strings.
+    """
+    low = (err or "").strip().lower()
+    if not low:
+        return "Scan failed"
+    if "dmca" in low or "takedown" in low or re.search(r"\bhttp\s*451\b|\b451\b(?!\s*[kmg]b\b)", low):
+        return "Repository unavailable (DMCA takedown)"
+    if "not found" in low or "private" in low or re.search(r"\b404\b", low):
+        return "Repository not found or private"
+    if "general-purpose upstream" in low or "does not appear to be" in low or "rejected" in low:
+        return "Repository rejected (not a tracked runtime or mod)"
+    if "mod/plugin scans are disabled" in low:
+        return "Mod scans disabled"
+    if "branch, tag or full commit" in low or "repository is empty" in low:
+        return "Branch not found or repository is empty"
+    if "timed out" in low or "timeout" in low:
+        return "Scan timed out"
+    if "cancelled" in low or "canceled" in low or "interrupted" in low:
+        return "Scan interrupted"
+    if (
+        re.search(r"\bapi\b", low)
+        or any(tok in low for tok in ("could not be downloaded", "returned http", "non-json", "refused", "unresolvable", "connection"))
+    ):
+        return "Source host unavailable"
+    return "Scan failed"
+
+
 class SubmissionManager:
-    """Rate-limited, single-flight background validation queue for `POST /api/submit`.
+    """Rate-limited, single-flight background validation queue for `POST /api/submit` and `/api/queue`.
 
     INVARIANT: Enforces per-IP cooldown (60s), max 2 concurrent validations via an asyncio
-    Semaphore, single-flight deduplication on normalized repo key, and 15-minute TTL cleanup.
+    Semaphore, single-flight deduplication on normalized repo key, 15-minute TTL cleanup,
+    30-minute orphan expiry for external chat jobs, and real-time 8-stage progress tracking.
     """
 
     def __init__(
@@ -1069,6 +1157,20 @@ class SubmissionManager:
 
     def _prune_old_jobs(self, now: float | None = None) -> None:
         ts = time.time() if now is None else now
+        # Safety expiry for orphaned external (chat) jobs so a crash/disconnect never wedges the queue.
+        for jid, job in list(self._jobs.items()):
+            if job.get("status") == "running" and not job.get("uses_worker_slot", True):
+                started = float(job.get("started_at") or job.get("created_at") or ts)
+                if (ts - started) >= _EXTERNAL_JOB_MAX_AGE_SECS:
+                    job["status"] = "error"
+                    job["stage"] = "Timed out"
+                    job["error"] = "Scan timed out"
+                    job["updated_at"] = int(ts)
+                    job["finished_at"] = int(ts)
+                    job["_finished_mono"] = ts
+                    norm_repo = str(job.get("norm_repo") or "")
+                    if norm_repo and self._active_by_repo.get(norm_repo) == jid:
+                        self._active_by_repo.pop(norm_repo, None)
         expired = [
             jid
             for jid, job in self._jobs.items()
@@ -1078,14 +1180,48 @@ class SubmissionManager:
         for jid in expired:
             self._jobs.pop(jid, None)
 
-    def _public_job(self, job: dict[str, Any]) -> dict[str, Any]:
+    def _make_progress_cb(self, job_id: str) -> Callable[[str, int], None]:
+        """Return a progress callback bound to `job_id` for `PublicRepoValidator.validate`."""
+        def _cb(stage: str, pct: int) -> None:
+            job = self._jobs.get(job_id)
+            if job is None or job.get("status") in ("done", "error"):
+                return
+            job["stage"] = str(stage or "Scanning")[:96]
+            job["progress_pct"] = max(0, min(100, int(pct)))
+            job["updated_at"] = int(time.time())
+        return _cb
+
+    def _public_job(self, job: dict[str, Any], *, now: float | None = None, include_raw_repo: bool = True) -> dict[str, Any]:
+        ts = int(time.time() if now is None else now)
+        status = str(job.get("status") or "queued")
+        created_at = int(job.get("created_at") or ts)
+        started_at = int(job.get("started_at") or 0)
+        finished_at = int(job.get("finished_at") or 0)
+        updated_at = int(job.get("updated_at") or created_at)
+        stage = str(job.get("stage") or ("Queued" if status == "queued" else "Scanning"))
+        progress_pct = int(job.get("progress_pct") or 0)
+        display_repo = str(job.get("display_repo") or _safe_queue_label(str(job.get("repo") or ""), str(job.get("norm_repo") or "")))
+        # INVARIANT (queue-id-isolation): `/api/queue` publishes a separate opaque `public_id`
+        # so observers cannot pass a public queue id into `/api/submit/status?id=` to read
+        # unsanitized submission details (`repo` URL or raw error strings).
+        public_id = str(job.setdefault("public_id", secrets.token_hex(8)))
         out: dict[str, Any] = {
-            "id": job["id"],
-            "repo": job["repo"],
-            "status": job["status"],
-            "created_at": job["created_at"],
+            "id": job["id"] if include_raw_repo else public_id,
+            "display_repo": display_repo,
+            "status": status,
+            "source": str(job.get("source") or "web"),
+            "stage": stage,
+            "stage_index": _stage_to_index(status, stage, progress_pct),
+            "stage_total": _QUEUE_STAGE_TOTAL,
+            "progress_pct": progress_pct,
+            "uses_worker_slot": bool(job.get("uses_worker_slot", True)),
+            "created_at": created_at,
+            "updated_at": updated_at,
         }
-        if job.get("status") == "queued":
+        if include_raw_repo:
+            out["repo"] = job["repo"]
+            out["queue_id"] = public_id
+        if status == "queued":
             queued_ids = [
                 jid for jid, j in self._jobs.items() if j.get("status") == "queued"
             ]
@@ -1093,21 +1229,156 @@ class SubmissionManager:
                 out["queue_position"] = queued_ids.index(job["id"]) + 1
             except ValueError:
                 pass
-        if job.get("repo_key"):
+            out["wait_seconds"] = max(0, ts - created_at)
+        elif status == "running":
+            if started_at > 0:
+                out["started_at"] = started_at
+                out["elapsed_seconds"] = max(0, ts - started_at)
+            else:
+                out["elapsed_seconds"] = max(0, ts - created_at)
+        else:
+            if started_at > 0:
+                out["started_at"] = started_at
+            if finished_at > 0:
+                out["finished_at"] = finished_at
+                base = started_at if started_at > 0 else created_at
+                out["duration_seconds"] = max(0, finished_at - base)
+        if job.get("repo_key") and (include_raw_repo or status == "done"):
             out["repo_key"] = job["repo_key"]
-        if job.get("report_url"):
+        if job.get("report_url") and (include_raw_repo or status == "done"):
             out["report_url"] = job["report_url"]
         if job.get("verdict"):
             out["verdict"] = job["verdict"]
         if job.get("error"):
-            out["error"] = job["error"]
+            err_raw = str(job["error"])
+            out["error"] = err_raw[:220] if include_raw_repo else _sanitize_public_queue_error(err_raw)
         return out
+
+    def queue_snapshot(self, *, now: float | None = None, recent_limit: int = 8) -> dict[str, Any]:
+        """Return a live, public-safe snapshot of running, queued, and recently finished scans.
+
+        INVARIANT: Never exposes client IPs, private tokens, raw source-host URLs, or raw exceptions.
+        """
+        ts = time.time() if now is None else now
+        self._prune_old_jobs(ts)
+
+        running_jobs = sorted(
+            (j for j in self._jobs.values() if j.get("status") == "running"),
+            key=lambda j: (int(j.get("started_at") or j.get("created_at") or 0), str(j.get("id") or "")),
+        )
+        queued_jobs = sorted(
+            (j for j in self._jobs.values() if j.get("status") == "queued"),
+            key=lambda j: (int(j.get("created_at") or 0), str(j.get("id") or "")),
+        )
+        recent_jobs = sorted(
+            (j for j in self._jobs.values() if j.get("status") in ("done", "error")),
+            key=lambda j: (int(j.get("finished_at") or j.get("created_at") or 0), str(j.get("id") or "")),
+            reverse=True,
+        )[: max(1, int(recent_limit))]
+
+        running_out = [self._public_job(j, now=ts, include_raw_repo=False) for j in running_jobs]
+        queued_out = []
+        for idx, j in enumerate(queued_jobs, start=1):
+            item = self._public_job(j, now=ts, include_raw_repo=False)
+            item["queue_position"] = idx
+            queued_out.append(item)
+        recent_out = [self._public_job(j, now=ts, include_raw_repo=False) for j in recent_jobs]
+
+        worker_active = sum(1 for j in running_jobs if j.get("uses_worker_slot", True))
+        external_active = len(running_jobs) - worker_active
+
+        return {
+            "server_time": int(ts),
+            "max_concurrent": int(self.max_concurrent),
+            "stage_total": _QUEUE_STAGE_TOTAL,
+            "worker_active_count": min(int(self.max_concurrent), worker_active),
+            "external_active_count": max(0, external_active),
+            "active_count": len(running_out),
+            "queued_count": len(queued_out),
+            "running": running_out,
+            "queued": queued_out,
+            "recent": recent_out,
+        }
+
+    def begin_external_job(
+        self,
+        repo_spec: str,
+        *,
+        source: str = "chat",
+        now: float | None = None,
+    ) -> tuple[str, Callable[[str, int], None]]:
+        """Register an out-of-band validation (e.g., chat `!validate`/`!v`) so it shows in `/api/queue`."""
+        ts = time.time() if now is None else now
+        self._prune_old_jobs(ts)
+        ident = canonical_repo_identity(repo_spec)
+        norm_repo = ident[0] if ident else (repo_spec or "").strip().lower()
+        display_repo = _safe_queue_label(repo_spec, norm_repo)
+        job_id = secrets.token_hex(8)
+        job: dict[str, Any] = {
+            "id": job_id,
+            "repo": repo_spec,
+            "display_repo": display_repo,
+            "norm_repo": norm_repo,
+            "status": "running",
+            "source": source,
+            "uses_worker_slot": False,
+            "stage": "Resolving repository",
+            "progress_pct": 8,
+            "created_at": int(ts),
+            "started_at": int(ts),
+            "updated_at": int(ts),
+            "finished_at": 0,
+            "repo_key": norm_repo if ident else "",
+            "report_url": "",
+            "verdict": "",
+            "error": "",
+            "_finished_mono": 0.0,
+        }
+        self._jobs[job_id] = job
+        if norm_repo and norm_repo not in self._active_by_repo:
+            self._active_by_repo[norm_repo] = job_id
+        return job_id, self._make_progress_cb(job_id)
+
+    def finish_external_job(
+        self,
+        job_id: str,
+        *,
+        repo_key: str = "",
+        verdict: str = "",
+        error: str = "",
+        now: float | None = None,
+    ) -> None:
+        """Mark a chat/external validation job as done or errored on `/api/queue`."""
+        ts = time.time() if now is None else now
+        job = self._jobs.get(job_id)
+        if job is None:
+            return
+        if error:
+            job["status"] = "error"
+            job["stage"] = "Failed"
+            job["error"] = str(error)[:220]
+        else:
+            job["status"] = "done"
+            job["stage"] = "Complete"
+            job["progress_pct"] = 100
+            if repo_key:
+                job["repo_key"] = repo_key
+                job["report_url"] = _report_path(repo_key)
+                job["display_repo"] = _safe_queue_label(repo_key, repo_key)
+            job["verdict"] = str(verdict or "")
+        job["updated_at"] = int(ts)
+        job["finished_at"] = int(ts)
+        job["_finished_mono"] = ts
+        norm_repo = str(job.get("norm_repo") or "")
+        if norm_repo and self._active_by_repo.get(norm_repo) == job_id:
+            self._active_by_repo.pop(norm_repo, None)
 
     def submit(
         self,
         repo_raw: str,
         client_ip: str,
         *,
+        source: str = "web",
         now: float | None = None,
     ) -> tuple[int, str, dict[str, Any], dict[str, str]]:
         """Validate, deduplicate, rate-limit, and enqueue a repository validation job."""
@@ -1144,7 +1415,7 @@ class SubmissionManager:
         if existing_id and existing_id in self._jobs:
             existing = self._jobs[existing_id]
             if existing.get("status") in ("queued", "running"):
-                return (202, "Accepted", self._public_job(existing), {})
+                return (202, "Accepted", self._public_job(existing, now=ts), {})
 
         # Per-IP rate limit (1 new scan per 60s per IP, bounded TTL+LRU store).
         ip_key = (client_ip or "unknown").strip() or "unknown"
@@ -1171,9 +1442,16 @@ class SubmissionManager:
         job: dict[str, Any] = {
             "id": job_id,
             "repo": repo_spec,
+            "display_repo": _safe_queue_label(repo_spec, norm_repo),
             "norm_repo": norm_repo,
             "status": "queued",
+            "source": source,
+            "stage": "Waiting for worker slot",
+            "progress_pct": 0,
             "created_at": int(ts),
+            "started_at": 0,
+            "updated_at": int(ts),
+            "finished_at": 0,
             "repo_key": "",
             "report_url": "",
             "verdict": "",
@@ -1192,7 +1470,7 @@ class SubmissionManager:
             # Synchronous unit tests without a running event loop still get the queued job state.
             pass
 
-        return (202, "Accepted", self._public_job(job), {})
+        return (202, "Accepted", self._public_job(job, now=ts), {})
 
     def force_recheck(
         self,
@@ -1224,7 +1502,7 @@ class SubmissionManager:
         if existing_id and existing_id in self._jobs:
             existing = self._jobs[existing_id]
             if existing.get("status") in ("queued", "running"):
-                return self._public_job(existing)
+                return self._public_job(existing, now=ts)
 
         active_count = sum(1 for j in self._jobs.values() if j.get("status") in ("queued", "running"))
         if active_count >= _SUBMIT_MAX_PENDING_JOBS:
@@ -1235,9 +1513,16 @@ class SubmissionManager:
         job: dict[str, Any] = {
             "id": job_id,
             "repo": repo_spec,
+            "display_repo": _safe_queue_label(repo_spec, norm_repo),
             "norm_repo": norm_repo,
             "status": "queued",
+            "source": "dispute" if dispute_id is not None else "refresh",
+            "stage": "Waiting for worker slot",
+            "progress_pct": 0,
             "created_at": int(ts),
+            "started_at": 0,
+            "updated_at": int(ts),
+            "finished_at": 0,
             "repo_key": norm_repo,
             "report_url": "",
             "verdict": "",
@@ -1257,7 +1542,7 @@ class SubmissionManager:
         except RuntimeError:
             pass
 
-        return self._public_job(job)
+        return self._public_job(job, now=ts)
 
     async def _run_job(
         self,
@@ -1274,9 +1559,15 @@ class SubmissionManager:
         job = self._jobs.get(job_id)
         if job is None:
             return
+        progress_cb = self._make_progress_cb(job_id)
         try:
             async with self._sem:
+                now_start = int(time.time())
                 job["status"] = "running"
+                job["started_at"] = now_start
+                job["updated_at"] = now_start
+                job["stage"] = "Resolving repository"
+                job["progress_pct"] = 8
                 report = await self.validator.validate(
                     repo_spec,
                     channel_id=f"web:{client_ip}",
@@ -1285,6 +1576,7 @@ class SubmissionManager:
                     extra_anchors=self.memory.list_anchors(),
                     force_refresh=force_refresh,
                     require_ecosystem_relevance=not force_refresh,
+                    progress_cb=progress_cb,
                 )
                 if getattr(report, "error", ""):
                     err_text = str(report.error)
@@ -1306,6 +1598,7 @@ class SubmissionManager:
                             status="dmca_removed",
                             notes="Repository unavailable due to a DMCA / legal takedown (HTTP 451).",
                         )
+                        progress_cb("Reviewing merges", 97)
                         try:
                             await review_merge_candidates(
                                 self.memory,
@@ -1316,11 +1609,15 @@ class SubmissionManager:
                         except Exception:
                             logger.exception("AI merge review failed after DMCA submit %s", rk)
                         job["status"] = "done"
+                        job["stage"] = "Complete"
+                        job["progress_pct"] = 100
                         job["repo_key"] = rk
+                        job["display_repo"] = _safe_queue_label(disp or rk, rk)
                         job["report_url"] = _report_path(rk)
                         job["verdict"] = "FAIL"
                     else:
                         job["status"] = "error"
+                        job["stage"] = "Failed"
                         if "not found" in err_text.lower():
                             job["error"] = (
                                 "Repository not found or unavailable. Only existing public repositories "
@@ -1329,9 +1626,10 @@ class SubmissionManager:
                         else:
                             job["error"] = err_text
                 else:
-                    repo_key, _disp, _host, _url = canonical_key_from_parts(
+                    repo_key, disp_key, _host, _url = canonical_key_from_parts(
                         getattr(report, "host", ""), getattr(report, "repo", "") or repo_spec, getattr(report, "url", "")
                     )
+                    progress_cb("Reviewing merges", 97)
                     try:
                         await review_merge_candidates(
                             self.memory,
@@ -1342,7 +1640,10 @@ class SubmissionManager:
                     except Exception:
                         logger.exception("AI merge review failed after web submit %s", repo_key)
                     job["status"] = "done"
+                    job["stage"] = "Complete"
+                    job["progress_pct"] = 100
                     job["repo_key"] = repo_key
+                    job["display_repo"] = _safe_queue_label(disp_key or repo_key, repo_key)
                     job["report_url"] = _report_path(repo_key)
                     job["verdict"] = str(getattr(report, "verdict", None) or getattr(report, "overall_status", "") or "")
                     if dispute_id is not None and hasattr(self.memory, "update_dispute_recheck"):
@@ -1359,18 +1660,22 @@ class SubmissionManager:
         except Exception as exc:
             logger.exception("Web submission validation failed for %s", repo_spec)
             job["status"] = "error"
+            job["stage"] = "Failed"
             job["error"] = f"Validation failed: {exc}"
             if dispute_id is not None and hasattr(self.memory, "update_dispute_recheck"):
                 self.memory.update_dispute_recheck(dispute_id, recheck_summary=f"Blind re-check error: {exc}"[:400])
         finally:
-            job["_finished_mono"] = time.time()
+            done_ts = time.time()
+            job["updated_at"] = int(done_ts)
+            job["finished_at"] = int(done_ts)
+            job["_finished_mono"] = done_ts
             if self._active_by_repo.get(norm_repo) == job_id:
                 self._active_by_repo.pop(norm_repo, None)
 
     def get_status(self, job_id: str, *, now: float | None = None) -> dict[str, Any] | None:
         self._prune_old_jobs(now)
         job = self._jobs.get((job_id or "").strip())
-        return self._public_job(job) if job is not None else None
+        return self._public_job(job, now=now) if job is not None else None
 
     def refresh(
         self,
@@ -1407,7 +1712,7 @@ class SubmissionManager:
             )
 
         repo_spec = str(getattr(entry, "url", "") or "").strip() or str(getattr(entry, "display_repo", "") or "").strip() or entry.repo_key
-        return self.submit(repo_spec, client_ip, now=ts)
+        return self.submit(repo_spec, client_ip, source="refresh", now=ts)
 
     def enqueue_stale_refresh(
         self,
@@ -1497,9 +1802,16 @@ class SubmissionManager:
         job: dict[str, Any] = {
             "id": job_id,
             "repo": clean_spec,
+            "display_repo": _safe_queue_label(clean_spec, norm_repo),
             "norm_repo": norm_repo,
             "status": "queued",
+            "source": "auto-refresh",
+            "stage": "Waiting for worker slot",
+            "progress_pct": 0,
             "created_at": int(ts),
+            "started_at": 0,
+            "updated_at": int(ts),
+            "finished_at": 0,
             "repo_key": entry.repo_key,
             "report_url": _report_path(entry.repo_key),
             "verdict": "",
@@ -1863,6 +2175,29 @@ def handle_request(
             return as_json(404, "Not Found", b'{"error":"Job not found"}')
         return as_json(200, "OK", json.dumps(status_obj, separators=(",", ":")).encode("utf-8"))
 
+    if path == "/api/queue":
+        if submitter is None:
+            queue_obj: dict[str, Any] = {
+                "server_time": int(time.time()),
+                "max_concurrent": _SUBMIT_MAX_CONCURRENT,
+                "stage_total": _QUEUE_STAGE_TOTAL,
+                "worker_active_count": 0,
+                "external_active_count": 0,
+                "active_count": 0,
+                "queued_count": 0,
+                "running": [],
+                "queued": [],
+                "recent": [],
+            }
+        else:
+            queue_obj = submitter.queue_snapshot()
+        return as_json(
+            200,
+            "OK",
+            json.dumps(queue_obj, separators=(",", ":")).encode("utf-8"),
+            extra_headers={"Access-Control-Allow-Origin": "*"},
+        )
+
     if path == "/api/builds":
         payload = build_dashboard_payload(memory, include_findings=False, provenance=provenance)
         return as_json(
@@ -2205,6 +2540,7 @@ _CSS_SHARED = """/* Axion Pit Wall (dark) & Daylight (light) canonical brand tok
     ::view-transition-new(root) { z-index: 2; }
 
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     html { -webkit-text-size-adjust: 100%; }
     body {
       margin: 0; min-height: 100vh; background: var(--ground); color: var(--ink);
@@ -2592,7 +2928,8 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     #updatedAt { font-size: 0.78rem; color: var(--muted); margin-right: 4px; }
     #updatedAt.bad { color: var(--fail); }
 
-    /* Stage the focus (Video 1 #6): gently dim ledger chrome while Validate drawer is open. */
+    /* Stage the focus (Video 1 #6): gently dim ledger chrome while Validate drawer is open.
+       Keep #queuePanel at full opacity so users can watch their submission enter the queue. */
     body.focus-submit .band,
     body.focus-submit .controls,
     body.focus-submit #count,
@@ -2639,7 +2976,7 @@ _INDEX_HTML = _compose(r"""<!doctype html>
 
     /* Readout band: tonal strip without heavy double-rule chrome. */
     .band {
-      margin-top: 20px; background: var(--panel); border-radius: 8px;
+      margin-top: 14px; background: var(--panel); border-radius: 8px;
       border: 1px solid var(--rule-soft); overflow: hidden;
     }
     .stats { display: grid; grid-template-columns: 1.3fr repeat(6, 1fr); }
@@ -2648,6 +2985,142 @@ _INDEX_HTML = _compose(r"""<!doctype html>
     .stat dt { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 0.8rem; font-weight: 500; white-space: nowrap; }
     .stat dd { font-size: 1.65rem; line-height: 1.15; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; margin-top: 3px; }
     .stat dd small { font-size: 0.78rem; font-weight: 400; color: var(--muted); letter-spacing: 0; }
+
+    /* Live Validator Queue telemetry strip: sits directly beneath Validate drawer for immediate feedback.
+       Flat divided rows inside one tonal panel; amber reserved strictly for the live beacon, active pips, and sector fill. */
+    .queue-panel {
+      margin-top: 14px; background: var(--panel); border: 1px solid var(--rule-soft);
+      border-radius: 8px; overflow: hidden;
+    }
+    .queue-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 6px 14px; padding: 3px 8px 3px 14px; min-height: 50px;
+    }
+    .queue-bar-main {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; flex: 1 1 280px;
+    }
+    .queue-head-cluster {
+      display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0;
+    }
+    .queue-beacon {
+      width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--pass);
+    }
+    .queue-panel[data-active="true"] .queue-beacon { background: var(--signal); }
+    .queue-panel[data-error="true"] .queue-beacon { background: var(--fail); }
+    .queue-title {
+      font-family: var(--display); font-size: 0.94rem; font-weight: 800; letter-spacing: 0.12em;
+      text-transform: uppercase; color: var(--ink); white-space: nowrap;
+    }
+    .queue-slots {
+      display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 4px;
+      background: var(--well); border: 1px solid var(--rule-soft); font-size: 0.74rem; color: var(--muted);
+      white-space: nowrap;
+    }
+    .q-pip {
+      width: 7px; height: 7px; border-radius: 2px; flex: none;
+      background: transparent; border: 1.5px solid var(--rule-strong);
+    }
+    .q-pip.busy { background: var(--signal); border-color: var(--signal); }
+    .queue-summary { font-size: 0.81rem; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+    .queue-summary strong { color: var(--ink); font-weight: 600; }
+    .queue-bar-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+    .queue-toggle {
+      display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px;
+      background: transparent; border: 1px solid transparent; border-radius: 6px;
+      color: var(--muted); font-size: 0.8rem; font-weight: 600;
+    }
+    .queue-toggle:hover { color: var(--ink); border-color: var(--rule-soft); background: var(--hover); }
+    .queue-toggle svg {
+      width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.2;
+      stroke-linecap: round; stroke-linejoin: round;
+    }
+    .queue-panel[data-expanded="true"] .queue-toggle svg { transform: rotate(180deg); }
+    .queue-body-wrap {
+      display: grid; grid-template-rows: 0fr; opacity: 0; visibility: hidden; pointer-events: none;
+    }
+    .queue-body-wrap > .queue-body-inner { overflow: hidden; min-height: 0; }
+    .queue-panel[data-expanded="true"] .queue-body-wrap {
+      grid-template-rows: 1fr; opacity: 1; visibility: visible; pointer-events: auto;
+    }
+    .queue-body {
+      border-top: 1px solid var(--rule-soft); padding: 4px 14px 10px; display: grid; gap: 8px;
+    }
+    .q-group { display: grid; }
+    .q-group-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 0 4px; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--rule-soft);
+    }
+    .q-list { display: grid; }
+    .q-row {
+      padding: 9px 0; border-bottom: 1px solid var(--rule-soft); display: grid; gap: 6px;
+    }
+    .q-row:last-child { border-bottom: 0; }
+    .q-row-top {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px;
+    }
+    .q-row-id { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+    .q-repo {
+      font-weight: 650; font-size: 0.87rem; color: var(--ink); overflow-wrap: anywhere;
+      text-decoration-color: var(--rule-strong);
+    }
+    a.q-repo {
+      display: inline-flex; align-items: center; gap: 5px; min-height: 32px;
+    }
+    a.q-repo:hover { color: var(--signal); text-decoration-color: currentColor; }
+    .q-pos {
+      display: inline-flex; align-items: center; justify-content: center; min-width: 24px;
+      padding: 1px 6px; border-radius: 4px; background: var(--well); border: 1px solid var(--rule-soft);
+      font-size: 0.72rem; font-weight: 700; color: var(--ink);
+    }
+    .q-src {
+      font-family: var(--mono); font-size: 0.69rem; color: var(--muted);
+      background: var(--well); padding: 1px 6px; border-radius: 4px; white-space: nowrap;
+    }
+    .q-metrics {
+      display: inline-flex; align-items: center; gap: 10px; font-size: 0.78rem; color: var(--muted);
+      white-space: nowrap;
+    }
+    .q-step { color: var(--ink); font-weight: 650; }
+    .q-stage { font-size: 0.79rem; color: var(--muted); }
+    .q-err { color: var(--fail); font-size: 0.78rem; overflow-wrap: anywhere; }
+    /* 8-sector motorsport split track: truthful stage checkpoints with crisp contrast in both themes. */
+    .q-sectors {
+      display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px;
+    }
+    .q-seg {
+      display: block; height: 6px; border-radius: 2px;
+      background: var(--rule); box-shadow: inset 0 0 0 1px var(--rule-strong);
+    }
+    .q-seg.is-done, .q-seg.is-cur { background: var(--signal); box-shadow: none; }
+    .q-more-wrap { padding-top: 6px; }
+    .q-more-btn {
+      min-height: 44px; padding: 0 12px; font-size: 0.79rem;
+    }
+    .q-idle, .q-stale {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px 14px; padding: 8px 0 4px; font-size: 0.82rem; color: var(--muted);
+    }
+    .q-stale {
+      border-bottom: 1px solid var(--rule-soft); padding-bottom: 8px; color: var(--fail);
+    }
+    .q-idle-lead { color: var(--ink); font-weight: 650; }
+    @keyframes queuePulse {
+      0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--signal) 55%, transparent); }
+      60% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--signal) 0%, transparent); }
+    }
+    @keyframes sectorPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .queue-panel[data-active="true"] .queue-beacon { animation: queuePulse 1.9s ease-out infinite; }
+      .queue-toggle svg { transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
+      .queue-body-wrap { transition: grid-template-rows 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease, visibility 0.24s; }
+      .q-seg { transition: background-color 0.28s ease; }
+      .q-seg.is-cur { animation: sectorPulse 1.4s ease-in-out infinite; }
+      .queue-panel[data-error="true"] .q-seg.is-cur { animation: none; opacity: 0.55; }
+    }
 
     /* Hick's Law controls (Video 1 #9): Search + Verdict + Filters toggle + Sort on one clean line. */
     .controls { margin: 18px 0 10px; }
@@ -2793,6 +3266,18 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       tbody tr { padding: 14px; column-gap: 14px; }
       .when { white-space: normal; }
       .when small { display: none; }
+      .queue-bar {
+        display: grid; grid-template-columns: 1fr auto; align-items: center;
+        gap: 2px 8px; padding: 4px 8px 8px 12px;
+      }
+      .queue-bar-main { display: contents; }
+      .queue-head-cluster { grid-column: 1; grid-row: 1; min-width: 0; gap: 8px; }
+      .queue-bar-actions { grid-column: 2; grid-row: 1; }
+      .queue-summary { grid-column: 1 / -1; grid-row: 2; }
+      .queue-body { padding: 4px 12px 10px; }
+      a.q-repo { min-height: 44px; }
+      .q-idle, .q-stale { flex-direction: column; align-items: stretch; }
+      .q-idle .btn, .q-stale .btn { width: 100%; }
     }
   </style>
 </head>
@@ -2864,6 +3349,34 @@ _INDEX_HTML = _compose(r"""<!doctype html>
                 <p><strong>Novel Code %</strong> compares source files line-by-line against public reference repositories for attribution transparency. <strong>Decode tables</strong> (e.g. <code>bcpack-tables.bin</code>) are marked <strong>WARN (+15)</strong> rather than FAIL to encourage user-supplied local installation instead of tracking Microsoft files in Git.</p>
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="queue-panel" id="queuePanel" data-active="false" data-expanded="false" data-error="false" aria-label="Validator queue">
+        <div class="queue-bar">
+          <div class="queue-bar-main">
+            <div class="queue-head-cluster">
+              <span class="queue-beacon" aria-hidden="true"></span>
+              <span class="queue-title">Validator Queue</span>
+              <span class="queue-slots num" id="queueSlots" role="img" aria-label="0 of 2 workers active">
+                <span class="q-pip" aria-hidden="true"></span><span class="q-pip" aria-hidden="true"></span>
+                <span>0/2</span>
+              </span>
+            </div>
+            <span class="queue-summary" id="queueSummary">Checking live queue…</span>
+          </div>
+          <div class="queue-bar-actions">
+            <button class="queue-toggle" id="queueToggleBtn" type="button" aria-expanded="false" aria-controls="queueBodyWrap">
+              <span id="queueToggleLabel">Details</span>
+              <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>
+            </button>
+          </div>
+        </div>
+        <span class="sr" id="queueAnnounce" role="status" aria-live="polite"></span>
+        <div class="queue-body-wrap" id="queueBodyWrap" inert>
+          <div class="queue-body-inner">
+            <div class="queue-body" id="queueBody"></div>
           </div>
         </div>
       </section>
@@ -3359,25 +3872,42 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         if (data.status === "queued") {
           const pos = data.queue_position ? ` (#${data.queue_position} in queue)` : "";
           $("submitBtn").textContent = "Queued";
-          setSubmitStatus(`<code>${esc(data.repo)}</code> has been queued${pos} — it will run automatically, no need to resubmit.`, "ok");
+          setSubmitStatus(`<code>${esc(data.display_repo || data.repo)}</code> has been queued${pos} — track live progress in the Validator Queue below.`, "ok");
           submitPollTimer = setTimeout(() => pollSubmitJob(jobId), 2500);
         } else if (data.status === "running") {
+          const stageTxt = data.stage ? esc(data.stage) : "deep scan &amp; line-verified overlap";
+          const stIdx = Number(data.stage_index || 0);
+          const stTot = Number(data.stage_total || 8);
+          const stepTxt = stIdx > 0 ? ` (step ${stIdx}/${stTot})` : "";
           $("submitBtn").textContent = "Auditing…";
-          setSubmitStatus(`Auditing <code>${esc(data.repo)}</code> (deep scan &amp; line-verified overlap)…`);
+          setSubmitStatus(`Auditing <code>${esc(data.display_repo || data.repo)}</code> — ${stageTxt}${stepTxt}…`);
           submitPollTimer = setTimeout(() => pollSubmitJob(jobId), 2500);
         } else if (data.status === "done") {
           submitInFlight = false;
           const url = data.report_url || reportPath(data.repo_key || "");
           pulseButtonOk($("submitBtn"), "Validated");
           setSubmitStatus(`Validation complete (${esc(data.verdict || "DONE")}): <a href="${esc(url)}">Open full report →</a>`, "ok");
-          showToast(`Validation complete (${data.verdict || "DONE"})`, data.repo || data.repo_key || "", data.verdict === "PASS" ? "PASS" : data.verdict === "FAIL" ? "FAIL" : "WARN", { href: url, linkLabel: "Open report →", ttl: 8000 });
+          showToast(`Validation complete (${data.verdict || "DONE"})`, data.display_repo || data.repo || data.repo_key || "", data.verdict === "PASS" ? "PASS" : data.verdict === "FAIL" ? "FAIL" : "WARN", { href: url, linkLabel: "Open report →", ttl: 8000 });
           setTimeout(resetSubmitBtn, 2400);
-          loadBuilds();
+          if (visitorSubmittedPrivateId === jobId) {
+            visitorSubmittedPrivateId = "";
+            visitorSubmittedJobId = "";
+            if (queueAutoOpened && !queueUserToggled) setQueueExpanded(false);
+            queueAutoOpened = false;
+          }
+          reloadBuildsOnce();
+          loadQueue();
         } else {
           submitInFlight = false;
           resetSubmitBtn();
           setSubmitStatus(esc(data.error || "Validation failed."), "bad");
           showToast("Validation failed", data.error || "Unknown error", "FAIL");
+          if (visitorSubmittedPrivateId === jobId) {
+            visitorSubmittedPrivateId = "";
+            visitorSubmittedJobId = "";
+            queueAutoOpened = false;
+          }
+          loadQueue();
         }
       } catch (err) {
         submitInFlight = false;
@@ -3416,8 +3946,15 @@ _INDEX_HTML = _compose(r"""<!doctype html>
         }
         const pos = data.queue_position ? ` (#${data.queue_position} in queue)` : "";
         btn.textContent = "Queued";
-        setSubmitStatus(`<code>${esc(data.repo)}</code> has been queued${pos} — it will run automatically, no need to resubmit.`, "ok");
-        showToast("Queued for audit", data.repo || repo, "OTHER", { ttl: 3200 });
+        setSubmitStatus(`<code>${esc(data.display_repo || data.repo)}</code> has been queued${pos} — live progress is in the Validator Queue below.`, "ok");
+        showToast("Queued for audit", data.display_repo || data.repo || repo, "OTHER", { ttl: 3200 });
+        visitorSubmittedPrivateId = data.id || "";
+        visitorSubmittedJobId = data.queue_id || "";
+        if (!queueUserToggled && $("queuePanel")?.dataset.expanded !== "true") {
+          queueAutoOpened = true;
+          setQueueExpanded(true);
+        }
+        loadQueue();
         pollSubmitJob(data.id);
       } catch (err) {
         submitInFlight = false;
@@ -3431,9 +3968,528 @@ _INDEX_HTML = _compose(r"""<!doctype html>
       if (ev.key === "Enter") { ev.preventDefault(); submitRepo(); }
     });
 
+    // Live Validator Queue monitor (GET /api/queue): in-place DOM reconciliation (preserves keyboard
+    // focus and CSS sector transitions), out-of-order response guard, and quiet transition-only a11y status.
+    const QUEUE_SOURCES = {
+      web: "web", refresh: "refresh", "auto-refresh": "auto", dispute: "dispute", chat: "chat !v"
+    };
+    const QUEUE_RECENT_PREVIEW = 3;
+    const QUEUE_GROUP_ORDER = ["running", "queued", "recent"];
+    const QUEUE_FETCH_TIMEOUT_MS = 12000;
+    let queuePollTimer = null;
+    let queueTickTimer = null;
+    let queueUserToggled = false;
+    let queueAutoOpened = false;
+    let visitorSubmittedPrivateId = "";
+    let visitorSubmittedJobId = "";
+    let queueShowAllRecent = false;
+    let queueLastActiveIds = new Set();
+    let queueLastKnownState = new Map(); // id -> { status, display_repo }
+    let queueClockOffsetMs = 0;
+    let queueLastUpdatedAt = 0;
+    let queueLastData = null;
+    let queueWasActive = false;
+    let queueHadError = false;
+    let queueFetchSeq = 0;
+    let queueAbort = null;
+    let queueLastReloadMs = 0;
+
+    function reloadBuildsOnce() {
+      const now = Date.now();
+      if (now - queueLastReloadMs < 1500) return;
+      queueLastReloadMs = now;
+      loadBuilds();
+    }
+    function fmtDuration(secs) {
+      const s = Math.max(0, Math.floor(Number(secs) || 0));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return m > 0 ? `${m}m ${String(r).padStart(2, "0")}s` : `${r}s`;
+    }
+    function fmtClock(tsMs) {
+      if (!tsMs) return "";
+      const d = new Date(tsMs);
+      return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+    }
+    function announceQueue(msg) {
+      const el = $("queueAnnounce");
+      if (!el || !msg) return;
+      if (el.textContent !== msg) el.textContent = msg;
+    }
+    function setQueueExpanded(open) {
+      const panel = $("queuePanel");
+      const btn = $("queueToggleBtn");
+      const lbl = $("queueToggleLabel");
+      const wrap = $("queueBodyWrap");
+      if (!panel || !btn) return;
+      const isOpen = Boolean(open);
+      if (!isOpen && wrap && wrap.contains(document.activeElement)) {
+        btn.focus();
+      }
+      panel.dataset.expanded = String(isOpen);
+      btn.setAttribute("aria-expanded", String(isOpen));
+      if (lbl) lbl.textContent = isOpen ? "Hide" : "Details";
+      if (wrap) wrap.inert = !isOpen;
+    }
+    function safeReportHref(url, repoKey) {
+      const raw = String(url || "");
+      if (raw.startsWith("/report/")) return raw;
+      return repoKey ? reportPath(repoKey) : "";
+    }
+    function queueSourceTag(src) {
+      return QUEUE_SOURCES[src] || src || "web";
+    }
+    function stopQueueTicker() {
+      if (queueTickTimer) {
+        clearInterval(queueTickTimer);
+        queueTickTimer = null;
+      }
+    }
+
+    function ensureQueueGroup(bodyEl, name, headingText) {
+      let group = bodyEl.querySelector(`:scope > [data-q-group="${name}"]`);
+      if (!group) {
+        group = document.createElement("div");
+        group.className = "q-group";
+        group.dataset.qGroup = name;
+        group.innerHTML = `<div class="q-group-head"><span class="q-group-title"></span></div><div class="q-list"></div>`;
+        // Insert new groups in canonical order (running -> queued -> recent) without moving existing groups.
+        const myIdx = QUEUE_GROUP_ORDER.indexOf(name);
+        let beforeNode = null;
+        for (let i = myIdx + 1; i < QUEUE_GROUP_ORDER.length; i++) {
+          const nextG = bodyEl.querySelector(`:scope > [data-q-group="${QUEUE_GROUP_ORDER[i]}"]`);
+          if (nextG) { beforeNode = nextG; break; }
+        }
+        bodyEl.insertBefore(group, beforeNode);
+      }
+      const titleEl = group.querySelector(".q-group-title");
+      if (titleEl && titleEl.textContent !== headingText) titleEl.textContent = headingText;
+      return group;
+    }
+
+    function reconcileList(listEl, items, createRow, updateRow) {
+      const existing = new Map();
+      Array.from(listEl.children).forEach((el) => {
+        if (el.dataset && el.dataset.jobId) existing.set(el.dataset.jobId, el);
+        else el.remove();
+      });
+      const keepIds = new Set(items.map((item) => String(item.id || "")));
+      existing.forEach((el, id) => {
+        if (!keepIds.has(id)) {
+          el.remove();
+          existing.delete(id);
+        }
+      });
+      items.forEach((item, idx) => {
+        const id = String(item.id || "");
+        let row = existing.get(id);
+        if (!row) {
+          row = createRow(item, idx);
+          row.dataset.jobId = id;
+        }
+        updateRow(row, item, idx);
+        const curAtIdx = listEl.children[idx];
+        if (curAtIdx !== row) listEl.insertBefore(row, curAtIdx || null);
+      });
+    }
+
+    function createRunningRow(j) {
+      const total = Math.max(1, Number(j.stage_total) || 8);
+      const segs = Array.from({ length: total }, () => '<span class="q-seg"></span>').join("");
+      const row = document.createElement("div");
+      row.className = "q-row";
+      row.innerHTML = `
+        <div class="q-row-top">
+          <div class="q-row-id">
+            <span class="q-repo">${esc(j.display_repo)}</span>
+            <span class="q-src">${esc(queueSourceTag(j.source))}</span>
+          </div>
+          <div class="q-metrics num">
+            <span class="q-step"></span>
+            <span data-q-timer="elapsed"></span>
+          </div>
+        </div>
+        <div class="q-stage"></div>
+        <div class="q-sectors" role="progressbar" aria-valuemin="0" aria-valuemax="${total}">${segs}</div>`;
+      return row;
+    }
+    function updateRunningRow(row, j) {
+      const total = Math.max(1, Number(j.stage_total) || 8);
+      const idx = Math.max(1, Math.min(total, Number(j.stage_index) || 1));
+      const stage = j.stage || "Scanning repository";
+      const startEpoch = Number(j.started_at || j.created_at || 0);
+      const elapsed = has(j.elapsed_seconds) ? j.elapsed_seconds : 0;
+
+      const repoEl = row.querySelector(".q-repo");
+      if (repoEl && repoEl.textContent !== j.display_repo) repoEl.textContent = j.display_repo;
+      const stepEl = row.querySelector(".q-step");
+      const stepLabel = `Step ${idx}/${total}`;
+      if (stepEl && stepEl.textContent !== stepLabel) stepEl.textContent = stepLabel;
+      const stageEl = row.querySelector(".q-stage");
+      if (stageEl && stageEl.textContent !== stage) stageEl.textContent = stage;
+      const timerEl = row.querySelector("[data-q-timer]");
+      if (timerEl) {
+        timerEl.dataset.since = String(startEpoch);
+        const dur = fmtDuration(elapsed);
+        if (timerEl.textContent !== dur) timerEl.textContent = dur;
+      }
+      const bar = row.querySelector(".q-sectors");
+      if (bar) {
+        bar.setAttribute("aria-label", `Validation progress for ${j.display_repo}`);
+        bar.setAttribute("aria-valuenow", String(idx));
+        bar.setAttribute("aria-valuetext", `Step ${idx} of ${total}: ${stage}`);
+        const segEls = bar.children;
+        for (let i = 0; i < segEls.length; i++) {
+          const stepNum = i + 1;
+          segEls[i].classList.toggle("is-done", stepNum < idx);
+          segEls[i].classList.toggle("is-cur", stepNum === idx);
+        }
+      }
+    }
+
+    function createQueuedRow(j) {
+      const row = document.createElement("div");
+      row.className = "q-row";
+      row.innerHTML = `
+        <div class="q-row-top">
+          <div class="q-row-id">
+            <span class="q-pos num"></span>
+            <span class="q-repo">${esc(j.display_repo)}</span>
+            <span class="q-src">${esc(queueSourceTag(j.source))}</span>
+          </div>
+          <div class="q-metrics num"><span data-q-timer="wait"></span></div>
+        </div>`;
+      return row;
+    }
+    function updateQueuedRow(row, j, idx) {
+      const pos = j.queue_position || (idx + 1);
+      const posEl = row.querySelector(".q-pos");
+      const posTxt = `#${pos}`;
+      if (posEl && posEl.textContent !== posTxt) posEl.textContent = posTxt;
+      const timerEl = row.querySelector("[data-q-timer]");
+      if (timerEl) {
+        timerEl.dataset.since = String(Number(j.created_at || 0));
+        const waitTxt = fmtDuration(has(j.wait_seconds) ? j.wait_seconds : 0);
+        if (timerEl.textContent !== waitTxt) timerEl.textContent = waitTxt;
+      }
+    }
+
+    function createRecentRow(j) {
+      const href = j.status === "done" ? safeReportHref(j.report_url, j.repo_key) : "";
+      const repoEl = href
+        ? `<a class="q-repo" href="${esc(href)}">${esc(j.display_repo)}<span aria-hidden="true"> →</span></a>`
+        : `<span class="q-repo">${esc(j.display_repo)}</span>`;
+      const statusEl = j.status === "error"
+        ? `<span class="badge t-FAIL">ERROR</span>`
+        : badge(j.verdict || "OTHER");
+      const errRow = j.status === "error" && j.error
+        ? `<div class="q-err">${esc(j.error)}</div>`
+        : "";
+      const row = document.createElement("div");
+      row.className = "q-row";
+      row.innerHTML = `
+        <div class="q-row-top">
+          <div class="q-row-id">
+            ${statusEl}
+            ${repoEl}
+            <span class="q-src">${esc(queueSourceTag(j.source))}</span>
+          </div>
+          <div class="q-metrics num"><span class="q-age"></span></div>
+        </div>
+        ${errRow}`;
+      return row;
+    }
+    function updateRecentRow(row, j) {
+      const dur = has(j.duration_seconds) ? `${fmtDuration(j.duration_seconds)} · ` : "";
+      const finAgo = ago(j.finished_at || j.created_at);
+      const ageEl = row.querySelector(".q-age");
+      const txt = dur + finAgo;
+      if (ageEl && ageEl.textContent !== txt) ageEl.textContent = txt;
+    }
+
+    function renderQueueBody(data) {
+      const bodyEl = $("queueBody");
+      if (!bodyEl) return;
+      const running = Array.isArray(data.running) ? data.running : [];
+      const queued = Array.isArray(data.queued) ? data.queued : [];
+      const recent = Array.isArray(data.recent) ? data.recent : [];
+
+      // Clear any stale/error banner once live data succeeds, preserving focus if Retry was focused.
+      const staleEl = bodyEl.querySelector(':scope > [data-q-group="stale"]');
+      if (staleEl) {
+        if (staleEl.contains(document.activeElement)) $("queueToggleBtn")?.focus();
+        staleEl.remove();
+      }
+
+      const wantEmpty = running.length === 0 && queued.length === 0 && recent.length === 0;
+      if (wantEmpty) {
+        ["running", "queued", "recent"].forEach((g) => bodyEl.querySelector(`:scope > [data-q-group="${g}"]`)?.remove());
+        if (!bodyEl.querySelector(':scope > [data-q-group="empty"]')) {
+          const empty = document.createElement("div");
+          empty.className = "q-idle";
+          empty.dataset.qGroup = "empty";
+          empty.innerHTML = `
+            <div><span class="q-idle-lead">No scans in flight.</span> Submissions from the site and chat (<code>!v</code>) appear here live.</div>
+            <button class="btn" id="queueSubmitCta" type="button">Validate repo</button>`;
+          bodyEl.appendChild(empty);
+        }
+        return;
+      }
+
+      bodyEl.querySelector(':scope > [data-q-group="empty"]')?.remove();
+
+      if (running.length > 0) {
+        const g = ensureQueueGroup(bodyEl, "running", `Active (${running.length})`);
+        reconcileList(g.querySelector(".q-list"), running, createRunningRow, updateRunningRow);
+      } else {
+        bodyEl.querySelector(':scope > [data-q-group="running"]')?.remove();
+      }
+
+      if (queued.length > 0) {
+        const g = ensureQueueGroup(bodyEl, "queued", `Queued (${queued.length})`);
+        reconcileList(g.querySelector(".q-list"), queued, createQueuedRow, updateQueuedRow);
+      } else {
+        bodyEl.querySelector(':scope > [data-q-group="queued"]')?.remove();
+      }
+
+      if (recent.length > 0) {
+        const g = ensureQueueGroup(bodyEl, "recent", `Recent (${recent.length})`);
+        const shown = queueShowAllRecent ? recent : recent.slice(0, QUEUE_RECENT_PREVIEW);
+        reconcileList(g.querySelector(".q-list"), shown, createRecentRow, updateRecentRow);
+        let moreWrap = g.querySelector(".q-more-wrap");
+        if (recent.length > QUEUE_RECENT_PREVIEW) {
+          if (!moreWrap) {
+            moreWrap = document.createElement("div");
+            moreWrap.className = "q-more-wrap";
+            moreWrap.innerHTML = `<button class="btn btn-ghost q-more-btn" id="queueShowAllBtn" type="button"></button>`;
+            g.appendChild(moreWrap);
+          }
+          const btn = moreWrap.querySelector("#queueShowAllBtn");
+          const label = queueShowAllRecent ? "Show fewer" : `Show all (${recent.length})`;
+          if (btn && btn.textContent !== label) btn.textContent = label;
+        } else if (moreWrap) {
+          moreWrap.remove();
+        }
+      } else {
+        bodyEl.querySelector(':scope > [data-q-group="recent"]')?.remove();
+      }
+    }
+
+    function renderQueue(data) {
+      const panel = $("queuePanel");
+      const slotsEl = $("queueSlots");
+      const summaryEl = $("queueSummary");
+      if (!panel || !slotsEl || !summaryEl) return false;
+
+      const maxC = Math.max(1, Number(data.max_concurrent) || 2);
+      const running = Array.isArray(data.running) ? data.running : [];
+      const queued = Array.isArray(data.queued) ? data.queued : [];
+      const recent = Array.isArray(data.recent) ? data.recent : [];
+      const workerActive = has(data.worker_active_count)
+        ? Math.min(maxC, Math.max(0, Number(data.worker_active_count)))
+        : Math.min(maxC, running.filter((j) => j.uses_worker_slot !== false).length);
+      const extActive = has(data.external_active_count)
+        ? Math.max(0, Number(data.external_active_count))
+        : Math.max(0, running.length - workerActive);
+      const active = running.length > 0 || queued.length > 0;
+      if (data.server_time) {
+        queueClockOffsetMs = (Number(data.server_time) * 1000) - Date.now();
+      }
+      queueLastUpdatedAt = Date.now();
+      queueLastData = data;
+      queueWasActive = active;
+
+      panel.dataset.active = String(active);
+      panel.dataset.error = "false";
+
+      // Worker slot indicator pips: strictly semaphore-backed slots so the badge stays compact at 320-360px.
+      const pips = Array.from({ length: maxC }, (_, i) =>
+        `<span class="q-pip${i < workerActive ? " busy" : ""}" aria-hidden="true"></span>`
+      ).join("");
+      slotsEl.innerHTML = `${pips}<span>${workerActive}/${maxC}</span>`;
+      const slotAria = `${workerActive} of ${maxC} workers active` + (extActive > 0 ? `, plus ${plural(extActive, "chat scan")}` : "");
+      slotsEl.setAttribute("aria-label", slotAria);
+
+      // Summary bar copy (visual only — polite announcements happen strictly on state transitions).
+      const chatSuffix = extActive > 0 ? ` · ${extActive} chat` : "";
+      if (running.length > 0) {
+        const lead = running[0];
+        const extra = running.length > 1 ? ` + ${running.length - 1} more` : "";
+        const qPart = queued.length > 0 ? ` · ${queued.length} queued` : "";
+        const total = Math.max(1, Number(lead.stage_total) || 8);
+        const idx = Math.max(1, Math.min(total, Number(lead.stage_index) || 1));
+        const stageText = lead.stage ? ` — ${esc(lead.stage)}` : "";
+        summaryEl.innerHTML = `Scanning <strong>${esc(lead.display_repo)}</strong>${extra}${stageText} <span class="num">(${idx}/${total})</span>${esc(qPart + chatSuffix)}`;
+      } else if (queued.length > 0) {
+        summaryEl.innerHTML = `<strong>${esc(plural(queued.length, "scan"))}</strong> queued${esc(chatSuffix)}`;
+      } else if (recent.length > 0) {
+        const latest = recent[0];
+        summaryEl.innerHTML = `Idle · Last: <strong>${esc(latest.display_repo)}</strong> (${esc(latest.status === "error" ? "Error" : (latest.verdict || "Done"))}, ${esc(ago(latest.finished_at || latest.created_at))})`;
+      } else {
+        summaryEl.textContent = `Idle · ${plural(maxC, "worker")} ready`;
+      }
+
+      // Reconcile expanded body DOM in place (no focus loss, smooth CSS transitions).
+      renderQueueBody(data);
+
+      // Quiet transition announcements for screen readers (only on start, finish, fail, or recovery).
+      const announcements = [];
+      if (queueHadError) {
+        queueHadError = false;
+        announcements.push("Validator queue connection restored.");
+      }
+      const nextState = new Map();
+      [...running, ...queued, ...recent].forEach((j) => {
+        const id = String(j.id || "");
+        nextState.set(id, { status: j.status, display_repo: j.display_repo });
+        const prev = queueLastKnownState.get(id);
+        if (!prev && j.status === "running" && queueLastKnownState.size > 0) {
+          announcements.push(`Scan started for ${j.display_repo}.`);
+        } else if (prev && prev.status !== j.status) {
+          if (j.status === "done") announcements.push(`Scan finished for ${j.display_repo}: ${j.verdict || "complete"}.`);
+          else if (j.status === "error") announcements.push(`Scan failed for ${j.display_repo}.`);
+        }
+      });
+      queueLastKnownState = nextState;
+      if (announcements.length) announceQueue(announcements[announcements.length - 1]);
+
+      // Collapse automatically when this visitor's submitted job finishes (unless user toggled manually).
+      if (visitorSubmittedJobId) {
+        const stillInFlight = running.some((j) => j.id === visitorSubmittedJobId) || queued.some((j) => j.id === visitorSubmittedJobId);
+        if (!stillInFlight) {
+          visitorSubmittedJobId = "";
+          visitorSubmittedPrivateId = "";
+          if (queueAutoOpened && !queueUserToggled) setQueueExpanded(false);
+          queueAutoOpened = false;
+        }
+      }
+
+      // Detect active -> finished transitions so the main ledger table refreshes once.
+      const currentActiveIds = new Set([...running.map((j) => j.id), ...queued.map((j) => j.id)]);
+      const completedFromActive = Array.from(queueLastActiveIds).some((id) => !currentActiveIds.has(id));
+      queueLastActiveIds = currentActiveIds;
+      if (completedFromActive) reloadBuildsOnce();
+
+      // Tick elapsed/wait timers client-side every 1s only while active jobs exist.
+      if (active && !queueTickTimer) {
+        queueTickTimer = setInterval(tickQueueTimers, 1000);
+      } else if (!active) {
+        stopQueueTicker();
+      }
+      return active;
+    }
+
+    function renderQueueError() {
+      const panel = $("queuePanel");
+      const summaryEl = $("queueSummary");
+      const bodyEl = $("queueBody");
+      stopQueueTicker();
+      if (panel) {
+        panel.dataset.active = "false";
+        panel.dataset.error = "true";
+      }
+      const stamp = queueLastUpdatedAt ? ` · Last updated ${fmtClock(queueLastUpdatedAt)}` : "";
+      if (summaryEl) summaryEl.textContent = `Queue telemetry unavailable${stamp}`;
+      if (!queueHadError) {
+        queueHadError = true;
+        announceQueue("Validator queue telemetry is temporarily unavailable.");
+      }
+      if (!bodyEl) return;
+      let staleEl = bodyEl.querySelector(':scope > [data-q-group="stale"]');
+      const msg = queueLastData
+        ? `Showing last known queue state${stamp}.`
+        : "Could not reach the validator queue right now.";
+      if (!staleEl) {
+        staleEl = document.createElement("div");
+        staleEl.className = "q-stale";
+        staleEl.dataset.qGroup = "stale";
+        staleEl.innerHTML = `<span class="q-stale-msg"></span><button class="btn" id="queueRetryBtn" type="button">Retry</button>`;
+        bodyEl.prepend(staleEl);
+      }
+      const msgEl = staleEl.querySelector(".q-stale-msg");
+      if (msgEl && msgEl.textContent !== msg) msgEl.textContent = msg;
+    }
+
+    function tickQueueTimers() {
+      const nowSecs = Math.floor((Date.now() + queueClockOffsetMs) / 1000);
+      document.querySelectorAll("[data-q-timer]").forEach((el) => {
+        const since = Number(el.dataset.since || 0);
+        if (since > 0) el.textContent = fmtDuration(Math.max(0, nowSecs - since));
+      });
+    }
+
+    function scheduleQueuePoll(delayMs) {
+      if (queuePollTimer) { clearTimeout(queuePollTimer); queuePollTimer = null; }
+      if (typeof document !== "undefined" && document.hidden) return;
+      queuePollTimer = setTimeout(loadQueue, delayMs);
+    }
+
+    async function loadQueue() {
+      if (queuePollTimer) { clearTimeout(queuePollTimer); queuePollTimer = null; }
+      const seq = ++queueFetchSeq;
+      if (queueAbort) {
+        try { queueAbort.abort(); } catch { /* ignore */ }
+      }
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      queueAbort = ctrl;
+      let timedOut = false;
+      let timeoutId = null;
+      if (ctrl) {
+        timeoutId = setTimeout(() => { timedOut = true; try { ctrl.abort(); } catch { /* ignore */ } }, QUEUE_FETCH_TIMEOUT_MS);
+      }
+      let nextDelay = 20000;
+      try {
+        const opts = { cache: "no-store" };
+        if (ctrl) opts.signal = ctrl.signal;
+        const res = await fetch("/api/queue", opts);
+        if (seq !== queueFetchSeq) return;
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        if (seq !== queueFetchSeq) return;
+        const active = Boolean(renderQueue(data));
+        nextDelay = active ? 3500 : 20000;
+      } catch (err) {
+        if (err && err.name === "AbortError" && !timedOut) return;
+        if (seq !== queueFetchSeq) return;
+        renderQueueError();
+        nextDelay = queueWasActive ? 6000 : 20000;
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (seq === queueFetchSeq) {
+          if (queueAbort === ctrl) queueAbort = null;
+          scheduleQueuePoll(nextDelay);
+        }
+      }
+    }
+
+    $("queueToggleBtn").addEventListener("click", () => {
+      const panel = $("queuePanel");
+      const next = panel.dataset.expanded !== "true";
+      queueUserToggled = true;
+      setQueueExpanded(next);
+    });
+    $("queueBody").addEventListener("click", (ev) => {
+      if (ev.target.closest("#queueSubmitCta")) {
+        setDrawer("submitDrawer", "toggleSubmitBtn", true);
+      } else if (ev.target.closest("#queueShowAllBtn")) {
+        queueShowAllRecent = !queueShowAllRecent;
+        if (queueLastData) renderQueueBody(queueLastData);
+      } else if (ev.target.closest("#queueRetryBtn")) {
+        loadQueue();
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) loadQueue();
+      else {
+        if (queuePollTimer) { clearTimeout(queuePollTimer); queuePollTimer = null; }
+        stopQueueTicker();
+      }
+    });
+
     mountThemeToggle();
     readFilters();
     loadBuilds();
+    loadQueue();
   </script>
 </body>
 </html>
