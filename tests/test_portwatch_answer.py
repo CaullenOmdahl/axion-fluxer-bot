@@ -291,6 +291,42 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertNotIn("PengVIn", reply)
         self.assertIn("<https://portwatch-vi.xyz>", reply)
 
+    def test_hardware_specific_recommendations(self) -> None:
+        cache = _sample_pw_cache()
+        prov = _FakeProvenance()
+
+        # 1. GT 1030 -> honest below-min-specs answer, NOT AMD builds
+        r_1030 = asyncio.run(
+            build_answer_reply(
+                question_text="Ryzen 3 1200 Gt 1030 what build should I play",
+                pw_cache=cache,
+                provenance=prov,
+            )
+        )
+        self.assertIn("below realistic minimum specs", r_1030)
+        self.assertNotIn("WingVIn", r_1030)
+
+        # 2. RX 6400 4GB -> honest below-min-specs answer, NOT generic 8GB blurb
+        r_6400 = asyncio.run(
+            build_answer_reply(
+                question_text="what build can I run with a I7-3770 + RX6400 4GB + 16GB RAM?",
+                pw_cache=cache,
+                provenance=prov,
+            )
+        )
+        self.assertIn("below realistic minimum specs", r_6400)
+
+        # 3. Ryzen 7 9800x3d + 9070xt -> recognized as capable AMD GPU, recommends WingVIn
+        r_9070 = asyncio.run(
+            build_answer_reply(
+                question_text="Ryzen 7 9800x3d 9070xt 32gb ddr5 what build do i play",
+                pw_cache=cache,
+                provenance=prov,
+            )
+        )
+        self.assertIn("AMD", r_9070)
+        self.assertIn("WingVIn", r_9070)
+
 
 if __name__ == "__main__":
     unittest.main()
