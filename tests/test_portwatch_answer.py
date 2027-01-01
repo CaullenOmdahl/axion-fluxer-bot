@@ -859,6 +859,30 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertIn("2,316,490", captured[0])
         self.assertIn("Novel `6.7%`", captured[0])
 
+    def test_unrelated_build_macros_not_injected_into_generic_safety_question(self) -> None:
+        captured: list[str] = []
+
+        class _CaptureDS:
+            enabled = True
+
+            async def _chat(self, sys_prompt: str, user_content: str, **kwargs) -> str:
+                captured.append(str(user_content))
+                return "Check PortWatch for vetted builds."
+
+        cache = _sample_pw_cache()
+        asyncio.run(
+            build_answer_reply(
+                question_text="what would be a safe and good port right now?",
+                pw_cache=cache,
+                deepseek=_CaptureDS(),
+            )
+        )
+        self.assertEqual(len(captured), 1)
+        self.assertNotIn("[cnf]", captured[0])
+        self.assertNotIn("[tequila]", captured[0])
+        self.assertNotIn("[enginehook]", captured[0])
+        self.assertIn("[scam]", captured[0])
+
 
 if __name__ == "__main__":
     unittest.main()

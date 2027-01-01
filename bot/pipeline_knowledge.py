@@ -152,7 +152,7 @@ PIPELINE_TOPICS: tuple[PipelineTopic, ...] = (
         summary=(
             "Each port emulates console user-storage containers differently (often under `%LOCALAPPDATA%` or a build-local folder). "
             "Forks sharing the same upstream runtime lineage usually share compatible save layouts, while completely independent "
-            "or closed-source runtimes (such as CNF) can use different container metadata/formats under `AppData\\Local` — "
+            "or closed-source runtimes can use different container metadata/formats under `AppData\\Local` — "
             "so copying raw files across unrelated builds may not work unless the target build provides an in-menu save import option. "
             "Always back up saves before migrating."
         ),
