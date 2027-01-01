@@ -255,16 +255,34 @@ class FluxerClient:
         resp = await self._http.get(f"/guilds/{guild_id}/members", params={"limit": min(max(limit, 1), 200)})
         return resp.json() if resp.status_code == 200 else []
 
-    async def list_all_members(self, guild_id: str) -> list[dict[str, Any]]:
-        """Every member, page by page, so a lookup by name never misses someone."""
+    async def list_all_members(self, guild_id: str, *, max_age_s: float = 900.0) -> list[dict[str, Any]]:
+        """Every member, page by page (`limit=1000`), cached briefly so large guilds (90k+) don't stall."""
+        import time
+
+        cache = getattr(self, "_members_cache", None)
+        if cache is None:
+            cache = {}
+            self._members_cache = cache
+        now = time.monotonic()
+        cached = cache.get(guild_id)
+        if cached is not None and (now - cached[0]) < max_age_s:
+            return cached[1]
+
         found: list[dict[str, Any]] = []
         after = "0"
-        for _ in range(50):  # 10,000 members; a stop in case a page ever repeats
-            page = await self.read(f"/guilds/{guild_id}/members", limit=200, after=after) or []
-            found += page
-            if len(page) < 200:
+        for _ in range(250):  # up to 250,000 members at limit=1000
+            page = await self.read(f"/guilds/{guild_id}/members", limit=1000, after=after) or []
+            if not page:
                 break
-            after = str(page[-1]["user"]["id"])
+            found.extend(page)
+            if len(page) < 1000:
+                break
+            next_after = str(page[-1]["user"]["id"])
+            if next_after == after:
+                break
+            after = next_after
+        if found:
+            cache[guild_id] = (now, found)
         return found
 
     async def get_member(self, guild_id: str, user_id: str) -> dict[str, Any] | None:
