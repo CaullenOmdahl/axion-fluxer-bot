@@ -1032,7 +1032,7 @@ class AxionBot:
                 if not val_repo:
                     await self.fluxer.send_message(
                         channel_id,
-                        f"<@{author_id}> Usage: `@Axion !validate [--dev] [--mod|--runner] <repo_or_url>` (supports GitHub, GitLab, Forgejo/Codeberg, or Radicle — e.g. `!validate CaullenOmdahl/Axion`)",
+                        f"<@{author_id}> Usage: `@Axion !validate [--dev] [--mod|--runner] <repo_or_url>` (shorthand: `!v`; supports GitHub, GitLab, Forgejo/Codeberg, or Radicle — e.g. `!v CaullenOmdahl/Axion`)",
                         reply_to_message_id=message_id,
                     )
                     return

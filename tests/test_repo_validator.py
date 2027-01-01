@@ -66,6 +66,23 @@ class RepoValidatorTests(unittest.TestCase):
             parse_validate_args("!validate Kosko4578/yotikz --deep", "12345", require_mention=False),
             ("Kosko4578/yotikz", True),
         )
+        # Shorthand `!v` behaves identically to `!validate` and never collides with `!verify`.
+        self.assertEqual(
+            parse_validate_command("!v CaullenOmdahl/Axion", "12345", require_mention=False),
+            "CaullenOmdahl/Axion",
+        )
+        self.assertEqual(
+            parse_validate_command("<@12345> !v CaullenOmdahl/Axion", "12345", require_mention=True),
+            "CaullenOmdahl/Axion",
+        )
+        self.assertIsNone(
+            parse_validate_command("!v CaullenOmdahl/Axion", "12345", require_mention=True)
+        )
+        opts_v = parse_validate_options("!v --dev CaullenOmdahl/Axion", "12345", require_mention=False)
+        self.assertIsNotNone(opts_v)
+        assert opts_v is not None
+        self.assertEqual((opts_v.repo, opts_v.dev), ("CaullenOmdahl/Axion", True))
+        self.assertIsNone(parse_validate_options("!verify", "12345", require_mention=False))
 
     def test_clean_repo_passes(self) -> None:
         report = scan_tree_and_files(

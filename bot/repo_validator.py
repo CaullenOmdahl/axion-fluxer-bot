@@ -117,7 +117,7 @@ _FALLBACK_RADICLE_SEEDS: tuple[str, ...] = (
     "seed.radicle.garden",
 )
 _VALIDATE_CMD_RE = re.compile(
-    r"(?:^|\s)!validate(?:\s+(.*))?$",
+    r"(?:^|\s)!(?:validate|v)(?:\s+(.*))?$",
     re.IGNORECASE,
 )
 _ANCHOR_CMD_RE = re.compile(
@@ -1563,7 +1563,7 @@ def format_help_embed(
         {
             "name": "Repository Validator & Lineage",
             "value": (
-                f"• `{prefix}!validate [--dev] <repo>` — audit Hardware Fidelity, DMCA Risk, Provenance Overlap, and AI Deep Audit (pass `--dev` for concrete remediation advice).\n"
+                f"• `{prefix}!validate [--dev] <repo>` (or `{prefix}!v`) — audit Hardware Fidelity, DMCA Risk, Provenance Overlap, and AI Deep Audit (pass `--dev` for concrete remediation advice).\n"
                 f"• `{prefix}!lineage <repo_or_url>` — instant deterministic lineage & code-origin breakdown from `axion-provenance.db` (no rescan).\n"
                 "• **Supported hosts:** GitHub (`owner/repo`, `owner/repo@branch`), GitLab (`https://gitlab.com/...`), "
                 "Forgejo/Gitea (`https://codeberg.org/owner/repo`), and Radicle (`https://radicle.network/nodes/<seed>/rad:<rid>` or `rad:<rid>`)."
