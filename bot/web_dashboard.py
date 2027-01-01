@@ -3779,15 +3779,19 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         const top = slices.slice().sort((a, b) => (Number(b.pct) || 0) - (Number(a.pct) || 0))[0];
         const centerVal = `${Number(top.pct).toFixed(1).replace(/\.0$/, "")}%`;
         const centerSub = top.role === "original" ? "original" : top.label;
-        const roleBadge = (r) => r === "primary"
-          ? '<span class="comp-role">Inherited</span>'
-          : r === "co_origin"
-            ? '<span class="comp-role">Shared</span>'
-            : r === "horizontal"
-              ? '<span class="comp-role horiz">Ported in</span>'
-              : (r === "horizontal_minor" || r === "minor")
-                ? '<span class="comp-role">Minor</span>'
-                : '<span class="comp-role">Original</span>';
+        const pathSlugs = new Set((lin.path || []).map((n) => String(n.slug || n.id || "").toLowerCase()).filter(Boolean));
+        const roleBadge = (s) => {
+          const r = s.role;
+          const lblL = String(s.label || "").toLowerCase();
+          const idL = String(s.id || "").toLowerCase();
+          if (r === "primary" || (r === "co_origin" && (pathSlugs.has(lblL) || pathSlugs.has(idL)))) {
+            return '<span class="comp-role">Inherited</span>';
+          }
+          if (r === "co_origin") return '<span class="comp-role">Shared</span>';
+          if (r === "horizontal") return '<span class="comp-role horiz">Ported in</span>';
+          if (r === "horizontal_minor" || r === "minor") return '<span class="comp-role">Minor</span>';
+          return '<span class="comp-role">Original</span>';
+        };
         const sliceReportHref = (s) => {
           const sid = String(s.id || "");
           if (!sid || sid === "original" || sid === "minor_shared" || sid === "backbone_self") return "";
@@ -3804,7 +3808,7 @@ _REPORT_HTML = _compose(r"""<!doctype html>
           return `
           <li data-idx="${idx}" tabindex="0">
             <div class="dna-row-top">
-              <span class="comp-lbl"><span class="comp-dot" style="background:${esc(s.color || "#64748b")}"></span>${lblHtml} ${roleBadge(s.role)}</span>
+              <span class="comp-lbl"><span class="comp-dot" style="background:${esc(s.color || "#64748b")}"></span>${lblHtml} ${roleBadge(s)}</span>
               <b class="num">${esc(s.pct)}%</b>
             </div>
             <div class="dna-track" aria-hidden="true"><span class="dna-fill" style="width:${pct(s.pct)}%;background:${esc(s.color || "#64748b")}"></span></div>
