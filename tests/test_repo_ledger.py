@@ -63,8 +63,20 @@ class TestRepoLedger(unittest.TestCase):
             self.assertEqual(e.url, "")
             self.assertEqual(e.status, "active")
             self.assertEqual(e.last_verdict, "UNVALIDATED")
+            self.assertEqual(e.last_fidelity, 90)
+            self.assertEqual(e.last_head_sha, "ee424ca0e9")
             self.assertEqual(e.validation_count, 0)
             self.assertIn("Fluxer", e.notes)
+
+            from bot.web_dashboard import build_detail_payload
+
+            detail = build_detail_payload(self.mem, "direct/cnf")
+            assert detail is not None
+            self.assertEqual(detail["fidelity"], 90)
+            self.assertEqual(detail["verdict"], "UNVALIDATED")
+            self.assertEqual(len(detail["default_settings"]), 18)
+            self.assertEqual(detail["compatibility"]["apis"], ["D3D12"])
+            self.assertIn("PS5 Pro", detail["deep_summary"])
 
             reg = self.mem._conn.execute(
                 "SELECT discovered_via, primary_url FROM repo_registry WHERE repo_id = 'direct/cnf'"

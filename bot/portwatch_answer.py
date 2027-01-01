@@ -139,12 +139,12 @@ DEFAULT_ANSWER_MACROS: dict[str, tuple[str, str]] = {
     ),
     "cnf": (
         "CNF (Closed-Source Binary Build)",
-        "**CNF** is a closed-source C++20/D3D12 Windows build distributed directly by CNF through their **Fluxer server** — "
-        "there is no public repo, source release, or trustworthy download link. **Axion Validator cannot inspect or validate it**; "
-        "it is recorded as **UNVALIDATED** with no PASS/FAIL, fidelity, DMCA, or novel-code score, and no exception is made when "
-        "source cannot be verified. PortWatch has no issue with CNF existing or being discussed, but it is not vetted or officially "
-        "listed — find and try it **at your own risk**, and don't post binaries/mirrors here. Community reports on CNF 2.0/latest "
-        "DX12 mention mixed quality and no keyboard/mouse support; saves live under AppData/Local with an in-menu import option.",
+        "**CNF** is a closed-source C++20/D3D12 Windows build (with a GE-Proton Linux launcher) distributed directly by CNF through their **Fluxer server** — "
+        "there is no public repo, source release, or trustworthy download link. **Axion Validator cannot inspect the source**, so it remains "
+        "**UNVALIDATED** with no PASS/FAIL, DMCA-risk, or novel-code score. A Zword binary-RE audit of build `ee424ca0e9` scores its fresh-launch "
+        "Hardware Fidelity at **90/100** (Series X defaults + Quality upscaling; `-5` softened upscaler mip bias, `-5` precompiled custom HLSL shaders; "
+        "includes Series S, Series X, PS5 Pro RT, and PC Ultra options). PortWatch has no issue with CNF existing or being discussed, but it is not vetted or officially "
+        "listed — find and try it **at your own risk**, and don't post binaries/mirrors here. Saves live under AppData/Local with an in-menu import option.",
     ),
     "virage": (
         "Testing & VIrage Fallback",

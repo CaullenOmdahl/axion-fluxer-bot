@@ -161,6 +161,319 @@ def canonical_key_from_parts(host: str, repo: str, url: str = "") -> tuple[str, 
     return (repo_key, clean_slug or display, host_l, resolved_url)
 
 
+def _build_cnf_curated_report() -> dict[str, Any]:
+    """Build the Zword-verified binary-RE launch-fidelity report for `direct/cnf` (`cnf-ee424ca0e9`).
+
+    Priced strictly through `default_settings.price()` so `reprice_cached_fidelity()` stays
+    idempotent across rubric weight updates. Source/DMCA/lineage/malware remain unvalidated
+    because CNF is distributed as a closed-source binary without a public repository.
+    """
+    from . import default_settings
+    from .platform_compat import COMPAT_SCHEMA_VERSION
+    from .repo_validator import Finding, ValidationReport, _PRICE_RULES, _validation_report_to_dict
+
+    raw_rows: tuple[tuple[str, str, str, float, str, str, list[str]], ...] = (
+        (
+            "render_scale",
+            "upscaler_quality",
+            "quality (0.667x width/height; 44% pixels)",
+            0.667,
+            "cnf.exe:sub_7ff7003de360",
+            "Fresh launch defaults to upscaler=auto + upscaler_quality=quality (66.7%, console 1440p->4K level).",
+            [
+                "cnf.exe:sub_7ff7003de360: rcx[6] = 0x200 (Settings+0x18 upscaler=0 auto, Settings+0x19 upscaler_quality=2 quality)",
+                "cnf.exe:0x7ff7005fb810: Pixels rendered: Native 100%, Ultra Quality 64%, Quality 44%, Balanced 34%, Performance 25%, Ultra Performance 11%.",
+            ],
+        ),
+        (
+            "mip_skip",
+            "mip_skip",
+            "0",
+            0.0,
+            "cnf.exe:sub_7ff700287580",
+            "No static top mip levels dropped at launch.",
+            ["bin/settings.md:570: Each default is the Series X boot value."],
+        ),
+        (
+            "mip_bias",
+            "texture_mip_bias",
+            "0",
+            0.0,
+            "cnf.exe:sub_7ff700287580",
+            "User texture mip bias defaults to 0 (no extra positive blur bias).",
+            [
+                "cnf.exe:sub_7ff700287580: rcx[0x26] = 0 (texture_mip_bias = 0.0)",
+                "bin/settings.md:339: At 0, the default, textures are as sharp as the output resolution shows without shimmer.",
+            ],
+        ),
+        (
+            "secondary_mip_bias",
+            "texture_mip_bias (upscaler bias)",
+            "log2(render/output) + 0 (title: -1)",
+            0.5,
+            "bin/settings.md:337",
+            "Softens console FidelityFX upscaler mip bias by +1 level (drops extra -1 to avoid shimmer).",
+            [
+                "bin/settings.md:337: the sampler's own + log2(render width / output width) + texture_mip_bias",
+                "bin/settings.md:341: The title's own on this path is log2(render / output) - 1 in place of the sampler's own bias.",
+            ],
+        ),
+        (
+            "texture_scale",
+            "texture_scale",
+            "1.0",
+            1.0,
+            "cnf.exe:sub_7ff700287580",
+            "Full texture resolution kept.",
+            ["bin/settings.md:570: Each default is the Series X boot value."],
+        ),
+        (
+            "texture_max_size",
+            "texture_max_size",
+            "0 (uncapped)",
+            0.0,
+            "cnf.exe:sub_7ff700287580",
+            "No artificial texture resolution cap.",
+            ["bin/settings.md:570: Each default is the Series X boot value."],
+        ),
+        (
+            "texture_budget_mb",
+            "stream_budget",
+            "auto (scaled from adapter VRAM vs Series X 1855 MiB)",
+            0.0,
+            "cnf.exe:sub_7ff70028cc10",
+            "Automatic VRAM-scaled pool; 16 GB card gets full Series X (1855 MiB+) texture budget.",
+            [
+                "cnf.exe:sub_7ff70028cc10: stream budget: {} MiB at first, textures {} MiB (the Series X's: {} MiB, {} MiB) [0x185c, 0x73f]",
+            ],
+        ),
+        (
+            "detail_distance",
+            "lod_scale / tex_lod_scale_global",
+            "1.0 / 1.0",
+            1.0,
+            "cnf.exe:sub_7ff700287580",
+            "Full console object and texture LOD distance.",
+            [
+                "cnf.exe:sub_7ff700287580: rcx[0xf] = 0x3f800000 (lod_scale = 1.0), rcx[0x1d] = 0x3f800000 (tex_lod_scale_global = 1.0)",
+            ],
+        ),
+        (
+            "effect_scale",
+            "[picture] Series X defaults",
+            "1.0 (Series X)",
+            1.0,
+            "cnf.exe:sub_7ff700287580",
+            "Series X shadow/GI/water/volumetric defaults; vrs/coarse_fog/lean_shadow_masks off.",
+            [
+                "cnf.exe:sub_7ff700287580: directional_shadow=high(2048), local_shadow=high, gi=medium, bvh=high, vrs=off",
+                "bin/settings.md:726: lean_post and lean_water are on by default; coarse_fog, lean_shadow_masks, simple_glass_blur are off.",
+            ],
+        ),
+        (
+            "ui_scale",
+            "resolution (UI layer)",
+            "3840x2160 (1.0)",
+            1.0,
+            "bin/settings.md:99",
+            "Interface renders at full 3840x2160 console resolution and scales to display.",
+            ["bin/settings.md:99: The interface is drawn separately at 3840x2160, as on the console."],
+        ),
+        (
+            "console_profile",
+            "picture_preset",
+            "Series X (default)",
+            1.0,
+            "cnf.exe:sub_7ff70032f480",
+            "Boot defaults match Series X preset; Series S and PS5 Pro presets are opt-in in menu.",
+            [
+                "cnf.exe:sub_7ff70032f480: rdx==1 Series X default; rdx==0 Series S; rdx==2 PS5 Pro",
+                "bin/settings.md:570: Each default is the Series X boot value.",
+            ],
+        ),
+        (
+            "anisotropy_override",
+            "anisotropic_filtering",
+            "off (0; game's 4x/8x kept)",
+            0.0,
+            "cnf.exe:sub_7ff700287580",
+            "Leaves the title's own 4x/8x anisotropic samplers intact; 8x/16x override is opt-in.",
+            ["bin/settings.md:316: off, the default, leaves them as they are. Most surfaces' colour and normal maps have 4x or 8x."],
+        ),
+        (
+            "ray_tracing",
+            "rt_dynamic_shadows / GI / reflections",
+            "on (1)",
+            1.0,
+            "cnf.exe:sub_7ff700287580",
+            "Keeps console RT GI, RT reflections, and rt_dynamic_shadows active at launch.",
+            [
+                "cnf.exe:sub_7ff700287580: rcx[7] = 0x01000000 (rt_dynamic_shadows=1), rcx[8] = 1 (gi=medium), rcx[0x24] = 2 (bvh=high)",
+            ],
+        ),
+        (
+            "rt_completeness",
+            "bvh_quality",
+            "high (Series X; full)",
+            1.0,
+            "cnf.exe:sub_7ff700287580",
+            "Full Series X BVH reach with no runtime BLAS/TLAS geometry dropping.",
+            ["cnf.exe:sub_7ff700287580: rcx[0x24] = 2 (bvh_quality = high); PS5 Pro/PC Ultra raises to 3."],
+        ),
+        (
+            "frame_generation",
+            "frame_generation",
+            "off (0)",
+            0.0,
+            "cnf.exe:sub_7ff7003de360",
+            "DLSS/FSR frame generation is off by default.",
+            [
+                "cnf.exe:sub_7ff7003de360: *(uint8_t*)(rcx + 0x28) = 0 (frame_generation = off)",
+                "bin/settings.md:294: Off by default. It works with either upscaler.",
+            ],
+        ),
+        (
+            "dynamic_mip_thinning",
+            "dynamic_mip_thinning",
+            "0 (none)",
+            0.0,
+            "bin/settings.md:355",
+            "No automatic VRAM-pressure mip dropping active by default.",
+            ["bin/settings.md:355: The texture streaming follows the bias, so that the levels that the samplers read are the ones loaded."],
+        ),
+        (
+            "mip_streaming_throttle",
+            "mip_streaming_throttle",
+            "0 (game's own)",
+            0.0,
+            "bin/settings.md:357",
+            "Game's own mip streaming distance/rate kept at default bias 0.",
+            ["bin/settings.md:357: At native resolution and 0 the streaming is the title's."],
+        ),
+        (
+            "shader_replacements",
+            "bin/shaders.bin (custom HLSL)",
+            "active (1; 599 MB bundle)",
+            1.0,
+            "bin/shaders.bin",
+            "Ships precompiled custom/modified HLSL shaders active by default (lean_post, lean_water, RT/reflection fixes).",
+            [
+                "cnf-ee424ca0e9.7z: cnf-ee424ca0e9/bin/shaders.bin (599,027,184 bytes)",
+                "bin/settings.md:726: By the owner's decision lean_post and lean_water are on by default; the others are off.",
+            ],
+        ),
+    )
+
+    settings_objs: list[default_settings.DefaultSetting] = []
+    findings: list[Finding] = []
+    for kind, name, shown, val, loc, why, quotes in raw_rows:
+        pts, eff = default_settings.price(kind, val)
+        settings_objs.append(
+            default_settings.DefaultSetting(
+                kind=kind,
+                name=name,
+                shown=shown,
+                effect=eff,
+                points=pts,
+                location=loc,
+                why=why,
+                unsettled=False,
+                judged=True,
+                quotes=quotes,
+                value=val,
+            )
+        )
+        if pts:
+            findings.append(
+                Finding(
+                    category="framegen" if kind == "frame_generation" else "parity",
+                    severity="FAIL" if pts >= 15 else "WARN",
+                    location=loc,
+                    detail=f"{default_settings.LABELS[kind]} (`{name}` = `{shown}`): {eff}. {why}",
+                    points=pts,
+                )
+            )
+    settings_objs.sort(key=lambda s: (-s.points, s.kind))
+
+    deep_summary = (
+        "Binary reverse-engineering audit of closed-source build `cnf-ee424ca0e9` (`cnf.exe` + `bin/settings.md`, "
+        "via Zword; source repo unavailable so DMCA/lineage/malware remain UNVALIDATED).\n\n"
+        "**Launch Fidelity (16 GB card baseline): 90/100**\n"
+        "- Fresh launch uses **Series X** `[picture]` defaults (`sub_7ff700287580`), `upscaler = auto` + "
+        "`upscaler_quality = quality` (66.7% width/height = console level, `0` penalty), `frame_generation = off`, "
+        "full 4K UI, and full console RT GI/reflections/BVH.\n"
+        "- Deductions under the 18-kind rubric: **`-5`** `secondary_mip_bias` (shifts console FidelityFX "
+        "`log2(render/output) - 1` bias by `+1` level to `log2(render/output) + 0` to eliminate shimmer) and **`-5`** "
+        "`shader_replacements` (ships 599 MB precompiled `bin/shaders.bin` with custom/modified HLSL shaders active by "
+        "default, including `lean_post = on`, `lean_water = on`, `ray_traced_reflection_shadows = on`, and "
+        "`distant_tree_reflections = on`).\n\n"
+        "**Preset Fidelity Ladder (`sub_7ff70032f480`):**\n"
+        "1. **Perf Shortcuts (opt-in):** `vrs`, `coarse_fog`, `bounced_light_detail=low`, `lean_shadow_masks`, `simple_glass_blur`.\n"
+        "2. **Series S (`rdx=0`):** 1280 sun shadows, low local/BVH/tessellation/trees/terrain/volumetrics/particles, RT shadows off.\n"
+        "3. **Series X (`rdx=1`, boot default):** 2048 sun shadows, high local/BVH/tessellation/hair/water, medium GI/trees/terrain.\n"
+        "4. **PS5 Pro (`rdx=2`):** Full RT shadows ON (`rt_directional/local/lod_light_shadows`, with CNF finishing/fixing the "
+        "title's unfinished local & LOD RT shadow shaders), `bvh_quality=ultra`, `gi=high`, 1536 raster sun shadow fallback.\n"
+        "5. **PC Ultra / Beyond-Console:** `full_resolution_reflections=on` / DLSS Ray Reconstruction (100% opaque rays), "
+        "`gi=ultra` (profile 3), `bounced_light_detail=ultra` (8 px probes), 4096 sun/alpha shadows, 50 m soft shadows, "
+        "2x tree distance, 1024 water sim, `rough_reflection_highlights=on`, 16x AF, `hair_look=sharp` (DLSS).\n\n"
+        "**Upscaler Ranking (`sub_7ff7003c07d0`, `sub_7ff7003c3a70`):** "
+        "DLSS + Ray Reconstruction (Model F) > DLSS SR (K/M/L) > FSR 4 > FSR 3 > Title TAA."
+    )
+
+    compat = {
+        "v": COMPAT_SCHEMA_VERSION,
+        "offline_inferred": False,
+        "os": {"windows": "native", "linux": "wrapper", "macos": "none"},
+        "gpus": {"nvidia": "targeted", "amd": "targeted", "intel": "targeted", "apple": "none"},
+        "shader_pipeline": {
+            "wave32": True,
+            "wave64": True,
+            "wave64_only": False,
+            "intel_explicit": False,
+            "nvidia_lock": False,
+            "amd_spv_ext_only": False,
+        },
+        "apis": ["D3D12"],
+        "upscalers": ["DLSS", "DLSS-FG", "DLSS-RR", "FSR", "FSR-FG"],
+        "series_s_mode": True,
+        "min_vram_gb": 12,
+        "notes": [
+            "Windows x64 native D3D12 (requires SM 6.7, mesh shaders, RT Tier 1.1, VRS Tier 2).",
+            "Linux ships `launch.sh` / `proton.sh` wrapping `cnf.exe` via GE-Proton11-16.",
+            "Defaults to Series X profile (12 GB+ VRAM); Series S preset available in F11 menu.",
+        ],
+        "evidence": [
+            "README.txt:7 (Windows 10/11 x64 or Linux x64 via GE-Proton11-16)",
+            "README.txt:9 (D3D12 SM 6.7, mesh shaders, RT tier 1.1, VRS tier 2)",
+            "README.txt:39 (Streamline DLSS/DLSS-FG/DLSS-RR/Reflex + FidelityFX FSR/FSR-FG)",
+            "cnf.exe:sub_7ff70032f480 (Series S / Series X / PS5 Pro presets)",
+        ],
+    }
+
+    report = ValidationReport(
+        repo="cnf",
+        default_branch="binary",
+        license_spdx="NONE",
+        files_scanned=0,
+        tree_entries=0,
+        findings=findings,
+        deep=True,
+        deep_summary=deep_summary,
+        host="direct",
+        url="",
+        source_files=0,
+        is_mod=False,
+        default_settings=settings_objs,
+        settings_attempted=True,
+        compatibility=compat,
+    )
+    return {
+        "report": _validation_report_to_dict(report),
+        "price_rules": _PRICE_RULES,
+        "source": "binary_re_zword",
+    }
+
+
 CURATED_LEDGER_ENTRIES: tuple[dict[str, Any], ...] = (
     {
         "repo_key": "direct/cnf",
@@ -169,20 +482,26 @@ CURATED_LEDGER_ENTRIES: tuple[dict[str, Any], ...] = (
         "url": "",
         "status": "active",
         "verdict": "UNVALIDATED",
+        "fidelity": 90,
+        "head_sha": "ee424ca0e9",
         "notes": (
-            "Closed-source direct binary build by CNF — no repository. Files/source are distributed only "
-            "via CNF's Fluxer server; Axion Validator cannot fetch, inspect, or validate the source, so this "
-            "is recorded as UNVALIDATED with no fidelity, DMCA-risk, or novel-code score. No trustworthy "
-            "download link exists and no exception is made for unverifiable sources — PortWatch has no issue "
-            "with CNF, but users find and try it at their own risk. This entry records availability only, not endorsement."
+            "Closed-source direct binary build by CNF (build ee424ca0e9) — no public repository. Distributed only "
+            "via CNF's Fluxer server; DMCA risk, codebase lineage, and full malware verification remain UNVALIDATED. "
+            "Launch Hardware Fidelity scored 90/100 (16 GB baseline) via Zword binary RE of cnf.exe + bin/settings.md: "
+            "boots to Series X defaults + Quality (66.7%) upscaling, with -5 for softened upscaler mip bias (+1 level) "
+            "and -5 for precompiled custom HLSL shader bundle (bin/shaders.bin, lean_post/lean_water on by default). "
+            "Includes Series S, Series X, PS5 Pro (full finished RT shadows), and beyond-console PC Ultra options. "
+            "Users find and try it at their own risk; this entry records availability and RE fidelity only, not endorsement."
         ),
         "registry_notes": (
-            "Curated: CNF — closed-source direct binary distributed via CNF's Fluxer only; no repo/source; unvalidated."
+            "Curated: CNF — closed-source direct binary distributed via CNF's Fluxer only; no repo/source; "
+            "verdict UNVALIDATED, binary-RE launch fidelity 90/100 (ee424ca0e9)."
         ),
         "reason": (
             "Curated entry: CNF is a closed-source direct binary distributed only via CNF's Fluxer server; "
-            "no repo/source; cannot validate; no trustworthy link; find and try at own risk."
+            "no repo/source; DMCA/lineage unvalidated; binary-RE launch fidelity 90/100 (ee424ca0e9); find and try at own risk."
         ),
+        "report_builder": _build_cnf_curated_report,
     },
 )
 
@@ -190,8 +509,12 @@ CURATED_LEDGER_ENTRIES: tuple[dict[str, Any], ...] = (
 def seed_curated_ledger_entries(memory: Any) -> None:
     """Ensure curated non-repository build entries exist in the durable ledger + registry.
 
-    `INSERT OR IGNORE` keeps manual operator edits authoritative once a row exists.
+    `INSERT OR IGNORE` keeps manual operator edits authoritative once a row exists, while
+    unvalidated curated stubs (`validation_count = 0`) refresh their curated fidelity, head SHA,
+    notes, and cached binary-RE report idempotently on startup.
     """
+    import json
+
     now = int(time.time())
     conn = memory._conn
     tables = {
@@ -199,18 +522,29 @@ def seed_curated_ledger_entries(memory: Any) -> None:
         for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }
     for entry in CURATED_LEDGER_ENTRIES:
+        fid = entry.get("fidelity")
+        head_sha = str(entry.get("head_sha") or "")
         conn.execute(
             """
             INSERT OR IGNORE INTO repo_ledger (
                 repo_key, display_repo, host, url, status, last_verdict,
                 last_fidelity, last_dmca_risk, last_novel_pct, last_license,
                 last_branch, last_head_sha, last_validated_at, validation_count, notes, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, '', '', '', 0, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', 'binary', ?, 0, 0, ?, ?)
             """,
             (
                 entry["repo_key"], entry["display_repo"], entry["host"], entry["url"],
-                entry["status"], entry["verdict"], entry["notes"], now,
+                entry["status"], entry["verdict"], fid, head_sha, entry["notes"], now,
             ),
+        )
+        # Upgrade existing curated stubs (`validation_count = 0`) when curated RE findings update.
+        conn.execute(
+            """
+            UPDATE repo_ledger
+            SET last_fidelity = ?, last_head_sha = ?, last_branch = 'binary', notes = ?, updated_at = ?
+            WHERE repo_key = ? AND validation_count = 0
+            """,
+            (fid, head_sha, entry["notes"], now, entry["repo_key"]),
         )
         if "repo_registry" in tables:
             conn.execute(
@@ -233,6 +567,19 @@ def seed_curated_ledger_entries(memory: Any) -> None:
                 ) VALUES (?, ?, 1, ?, 'curated', ?)
                 """,
                 (entry["repo_key"], entry["status"], entry["reason"], now),
+            )
+        builder = entry.get("report_builder")
+        if callable(builder) and "validation_cache" in tables and hasattr(memory, "put_validation_cache"):
+            payload_obj = builder()
+            memory.put_validation_cache(
+                cache_key=f"curated:{entry['repo_key']}:{head_sha or 'latest'}",
+                scope_key=entry["repo_key"],
+                host=entry["host"],
+                repo=entry["repo_key"].split("/", 1)[-1],
+                branch="binary",
+                head_sha=head_sha,
+                payload=json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")),
+                max_entries=500,
             )
     conn.commit()
 
