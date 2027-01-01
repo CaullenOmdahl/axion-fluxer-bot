@@ -1064,6 +1064,7 @@ class SubmissionManager:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._active_by_repo: dict[str, str] = {}
         self._ip_last_submit = BoundedRateLimiter(rate_limit_secs, max_entries=10_000)
+        self._auto_refresh_last = BoundedRateLimiter(6 * 3600.0, max_entries=2_000)
         self._tasks: set[asyncio.Task[None]] = set()
 
     def _prune_old_jobs(self, now: float | None = None) -> None:
@@ -1407,6 +1408,125 @@ class SubmissionManager:
 
         repo_spec = str(getattr(entry, "url", "") or "").strip() or str(getattr(entry, "display_repo", "") or "").strip() or entry.repo_key
         return self.submit(repo_spec, client_ip, now=ts)
+
+    def enqueue_stale_refresh(
+        self,
+        repo_key: str,
+        *,
+        max_age_secs: float = 24 * 3600.0,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Auto-queue a background `force_refresh=True` revalidation if a ledger repo is >24h stale.
+
+        INVARIANT (stale-auto-refresh-dedup): Skips `dmca_removed` and URL-less `unvalidated`
+        entries (e.g. `direct/cnf`), deduplicates against in-flight jobs via `_active_by_repo`,
+        and enforces a per-repo 6h auto-refresh cooldown so repeated chat questions never flood
+        the validation queue.
+        """
+        ts = time.time() if now is None else now
+        self._prune_old_jobs(ts)
+
+        raw = (repo_key or "").strip().lower()
+        if not raw:
+            return {"stale": False, "queued": False, "reason": "empty_key"}
+
+        entry = self.memory.get_ledger_entry(raw)
+        if entry is None:
+            ident = canonical_repo_identity(raw)
+            if ident is not None:
+                entry = self.memory.get_ledger_entry(ident[0])
+        if entry is None:
+            return {"stale": False, "queued": False, "reason": "not_found"}
+
+        status = str(getattr(entry, "status", "") or "").lower()
+        if status in ("dmca_removed", "unvalidated"):
+            return {"stale": False, "queued": False, "reason": status}
+
+        last_val = int(getattr(entry, "last_validated_at", 0) or 0)
+        age_secs = (ts - last_val) if last_val > 0 else float("inf")
+        age_hours = round(age_secs / 3600.0, 1) if last_val > 0 else None
+        if last_val > 0 and age_secs < max_age_secs:
+            return {"stale": False, "queued": False, "age_hours": age_hours, "reason": "fresh"}
+
+        repo_spec = str(getattr(entry, "url", "") or "").strip()
+        if not repo_spec:
+            if entry.repo_key.startswith("rad:"):
+                repo_spec = entry.repo_key
+            else:
+                return {"stale": True, "queued": False, "age_hours": age_hours, "reason": "no_url"}
+
+        parsed = parse_validate_args(f"!validate {repo_spec}")
+        if parsed is None or not parsed[0]:
+            return {"stale": True, "queued": False, "age_hours": age_hours, "reason": "invalid_spec"}
+        clean_spec = parsed[0]
+        ident = canonical_repo_identity(clean_spec)
+        norm_repo = ident[0] if ident else entry.repo_key
+
+        from .repo_validator import is_off_topic_blocklisted
+
+        if is_off_topic_blocklisted(norm_repo):
+            return {"stale": False, "queued": False, "reason": "blocklisted"}
+
+        existing_id = self._active_by_repo.get(norm_repo)
+        if existing_id and existing_id in self._jobs:
+            existing = self._jobs[existing_id]
+            if existing.get("status") in ("queued", "running"):
+                return {
+                    "stale": True,
+                    "queued": True,
+                    "already_queued": True,
+                    "job_id": existing_id,
+                    "age_hours": age_hours,
+                }
+
+        if self._auto_refresh_last.retry_after(norm_repo, now=ts) is not None:
+            return {
+                "stale": True,
+                "queued": False,
+                "cooldown": True,
+                "age_hours": age_hours,
+                "reason": "auto_cooldown",
+            }
+
+        active_count = sum(1 for j in self._jobs.values() if j.get("status") in ("queued", "running"))
+        if active_count >= _SUBMIT_MAX_PENDING_JOBS:
+            return {"stale": True, "queued": False, "age_hours": age_hours, "reason": "queue_full"}
+
+        self._auto_refresh_last.record(norm_repo, now=ts)
+        job_id = secrets.token_hex(8)
+        job: dict[str, Any] = {
+            "id": job_id,
+            "repo": clean_spec,
+            "norm_repo": norm_repo,
+            "status": "queued",
+            "created_at": int(ts),
+            "repo_key": entry.repo_key,
+            "report_url": _report_path(entry.repo_key),
+            "verdict": "",
+            "error": "",
+            "_finished_mono": 0.0,
+        }
+        self._jobs[job_id] = job
+        self._active_by_repo[norm_repo] = job_id
+
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(
+                self._run_job(job_id, clean_spec, norm_repo, "auto-stale", force_refresh=True)
+            )
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        except RuntimeError:
+            # Synchronous unit tests without a running event loop still get the queued job state.
+            pass
+
+        return {
+            "stale": True,
+            "queued": True,
+            "already_queued": False,
+            "job_id": job_id,
+            "age_hours": age_hours,
+        }
 
 
 class DisputeManager:
@@ -1844,10 +1964,12 @@ async def start_web_dashboard(
     fluxer: Any = None,
     mod_log_channel_id: str = "",
     provenance: Any = None,
+    submitter: SubmissionManager | None = None,
 ) -> asyncio.AbstractServer:
     """Start the non-blocking HTTP dashboard server on `host:port`."""
     resolved_port = port if port is not None else int(os.environ.get("PORT", "8080"))
-    submitter = SubmissionManager(memory, validator, deepseek) if validator is not None else None
+    if submitter is None and validator is not None:
+        submitter = SubmissionManager(memory, validator, deepseek)
     disputer = DisputeManager(
         memory,
         submitter=submitter,

@@ -6,8 +6,10 @@ import asyncio
 import unittest
 
 from bot.memory import MemoryStore
+from bot.pipeline_knowledge import select_pipeline_knowledge
 from bot.portwatch_answer import (
     PortWatchFeedCache,
+    RepoReadmeCache,
     build_answer_reply,
     build_self_invoke_roast,
     detect_macro_slug,
@@ -15,8 +17,10 @@ from bot.portwatch_answer import (
     format_fused_build_summary,
     is_roast_exempt,
     parse_answer_command,
+    readme_candidate_urls,
 )
 from bot.repo_ledger import seed_curated_ledger_entries
+from bot.web_dashboard import SubmissionManager
 
 
 def _sample_pw_cache() -> PortWatchFeedCache:
@@ -477,6 +481,232 @@ class PortWatchAnswerTests(unittest.TestCase):
         names = [b["name"] for b in top]
         self.assertEqual(names, ["PengVIn", "WingVIn", "VDL-FSR"])
         self.assertNotIn("sixmoon2", names)
+
+    def test_pipeline_knowledge_selects_relevant_sections(self) -> None:
+        sh = select_pipeline_knowledge("Why can't devs precompile shaders for us to use?")
+        self.assertIn("Shader Translation", sh)
+        self.assertIn("ISA", sh)
+
+        fg = select_pipeline_knowledge("How do I enable DLSS frame generation on my RTX 3080?")
+        self.assertIn("RTX 30-series", fg)
+        self.assertIn("OptiScaler", fg)
+
+        wv = select_pipeline_knowledge("I tried PengVIn on Linux NVIDIA and got water and reflection glitches")
+        self.assertIn("Wave64", wv)
+        self.assertIn("RADV", wv)
+
+        sc = select_pipeline_knowledge("Guy in DMs is begging me to download his multiplayer mod exe, is it a scam?")
+        self.assertIn("malware/infostealer", sc)
+
+    def test_readme_candidate_urls_all_hosts(self) -> None:
+        gh = readme_candidate_urls("https://github.com/MandyFR/mandy", branch="dev")
+        self.assertEqual(gh[0], "https://raw.githubusercontent.com/MandyFR/mandy/dev/README.md")
+
+        gl = readme_candidate_urls("https://gitlab.com/foo/bar")
+        self.assertEqual(gl[0], "https://gitlab.com/foo/bar/-/raw/main/README.md")
+
+        fg = readme_candidate_urls("https://git.dumawtf.com/axion-dev/boxon")
+        self.assertEqual(fg[0], "https://git.dumawtf.com/axion-dev/boxon/raw/branch/main/README.md")
+
+        rad = readme_candidate_urls("rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b@iris.radicle.network")
+        self.assertEqual(rad[0], "https://iris.radicle.network/api/v1/projects/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b/readme")
+
+    def test_cnf_does_not_collide_with_retired_larpcity(self) -> None:
+        cache = PortWatchFeedCache()
+        cache.seed_for_test(
+            "community.json",
+            {
+                "builds": {
+                    "cnf": {
+                        "name": "LarpCity",
+                        "status": "retired",
+                        "fpsMedian": 29.1,
+                        "lab": {"score": 0},
+                    }
+                }
+            },
+        )
+        self.assertEqual(cache.lookup_build("cnf"), {})
+
+    def test_top_builds_retains_null_gpu_os_entries(self) -> None:
+        cache = PortWatchFeedCache()
+        cache.seed_for_test(
+            "community.json",
+            {
+                "builds": {
+                    "pengvin": {
+                        "name": "PengVIn",
+                        "status": "testing",
+                        "gpus": None,
+                        "platforms": None,
+                        "fpsMedian": 39.5,
+                        "reports": 314,
+                        "lab": {"score": 98.6, "playable": True},
+                    },
+                    "darner": {
+                        "name": "Darner",
+                        "status": "testing",
+                        "gpus": None,
+                        "platforms": None,
+                        "fpsMedian": 30.0,
+                        "reports": 90,
+                        "lab": {"score": 96.9, "playable": True},
+                    },
+                    "wingvin": {
+                        "name": "WingVIn",
+                        "status": "testing",
+                        "gpus": ["AMD"],
+                        "platforms": ["Windows"],
+                        "fpsMedian": 41.0,
+                        "reports": 31,
+                        "lab": {"score": 97.2, "playable": True},
+                    },
+                }
+            },
+        )
+        nv_linux = [b["name"] for b in cache.top_builds(gpu="nvidia", os_name="linux", limit=4)]
+        self.assertIn("PengVIn", nv_linux)
+        self.assertIn("Darner", nv_linux)
+        self.assertNotIn("WingVIn", nv_linux)
+
+        nv_win = [b["name"] for b in cache.top_builds(gpu="nvidia", os_name="windows", limit=4)]
+        self.assertIn("Darner", nv_win)
+        self.assertNotIn("PengVIn", nv_win)
+        self.assertNotIn("WingVIn", nv_win)
+
+    def test_stale_report_over_24h_queues_refresh_and_feeds_readme(self) -> None:
+        import time
+
+        mem = MemoryStore(":memory:")
+        try:
+            seed_curated_ledger_entries(mem)
+            # Record one stale build (>30h old) and one fresh build (2h old)
+            mem.record_ledger_validation(
+                repo_key="github.com/mandyfr/mandy",
+                display_repo="MandyFR/mandy",
+                host="github.com",
+                url="https://github.com/MandyFR/mandy",
+                verdict="PASS",
+                fidelity=95,
+                dmca_risk=10,
+                novel_pct=35.6,
+                license_spdx="MIT",
+                branch="main",
+                head_sha="abc1234",
+            )
+            stale_ts = int(time.time()) - (30 * 3600)
+            mem._conn.execute(
+                "UPDATE repo_ledger SET last_validated_at = ? WHERE repo_key = ?",
+                (stale_ts, "github.com/mandyfr/mandy"),
+            )
+            mem.record_ledger_validation(
+                repo_key="github.com/dksus17/suspect",
+                display_repo="DKSus17/Suspect",
+                host="github.com",
+                url="https://github.com/DKSus17/Suspect",
+                verdict="PASS",
+                fidelity=90,
+                dmca_risk=0,
+                novel_pct=42.0,
+                license_spdx="MIT",
+                branch="main",
+                head_sha="def5678",
+            )
+            mem._conn.commit()
+
+            class _FakeValidator:
+                async def validate(self, *args, **kwargs):
+                    await asyncio.sleep(5.0)
+
+            submitter = SubmissionManager(mem, _FakeValidator())
+            # Fresh repo should not queue
+            fresh_res = submitter.enqueue_stale_refresh("github.com/dksus17/suspect")
+            self.assertFalse(fresh_res["stale"])
+            self.assertFalse(fresh_res["queued"])
+
+            # Unvalidated URL-less CNF should never queue
+            cnf_res = submitter.enqueue_stale_refresh("direct/cnf")
+            self.assertFalse(cnf_res["queued"])
+
+            # DeepSeek grounded path with seeded README + stale Mandy should queue refresh & pass both
+            rc = RepoReadmeCache()
+            rc.seed_for_test("github.com/mandyfr/mandy", "# Mandy\nSupports FSR 3 and native KBM via TrueKeys.")
+            captured_prompts: list[str] = []
+
+            class _CaptureDeepSeek:
+                enabled = True
+
+                async def _chat(self, sys_prompt: str, user_content: str, **kwargs) -> str:
+                    captured_prompts.append(str(user_content))
+                    return "Mandy supports FSR 3 and KBM via TrueKeys. Note: Axion Validator's page is ~30h old and has been queued for refresh."
+
+            cache = _sample_pw_cache()
+
+            async def _run_scenario() -> tuple[str, dict, str]:
+                r1 = await build_answer_reply(
+                    question_text="Does Mandy support FSR 3 or KBM?",
+                    pw_cache=cache,
+                    memory=mem,
+                    provenance=_FakeProvenance(),
+                    deepseek=_CaptureDeepSeek(),
+                    submitter=submitter,
+                    readme_cache=rc,
+                )
+                # Second call while job is still in-flight deduplicates cleanly
+                dedup = submitter.enqueue_stale_refresh("github.com/mandyfr/mandy")
+                # Deterministic explicit build card also includes the >24h advisory
+                det = await build_answer_reply(
+                    slug="mandy",
+                    pw_cache=cache,
+                    memory=mem,
+                    provenance=_FakeProvenance(),
+                    submitter=submitter,
+                )
+                for t in list(submitter._tasks):
+                    t.cancel()
+                return r1, dedup, det
+
+            reply, res_dedup, det_reply = asyncio.run(_run_scenario())
+            self.assertIn("queued for refresh", reply)
+            self.assertEqual(len(captured_prompts), 1)
+            self.assertIn("Live project README excerpts", captured_prompts[0])
+            self.assertIn("Supports FSR 3 and native KBM via TrueKeys", captured_prompts[0])
+            self.assertIn(">24h", captured_prompts[0])
+            self.assertIn("queued it for a background refresh", captured_prompts[0])
+            self.assertTrue(res_dedup["queued"])
+            self.assertTrue(res_dedup["already_queued"])
+            self.assertIn(">24h", det_reply)
+            self.assertIn("already queued", det_reply)
+        finally:
+            mem.close()
+
+    def test_followup_question_resolves_build_from_replied_parent_context(self) -> None:
+        cache = _sample_pw_cache()
+        rc = RepoReadmeCache()
+        rc.seed_for_test("github.com/mandyfr/mandy", "# Mandy\nKeyboard and mouse works out of the box.")
+        captured: list[str] = []
+
+        class _CaptureDeepSeek:
+            enabled = True
+
+            async def _chat(self, sys_prompt: str, user_content: str, **kwargs) -> str:
+                captured.append(str(user_content))
+                return "Yes, Mandy's README notes KBM works out of the box."
+
+        out = asyncio.run(
+            build_answer_reply(
+                question_text="Does it have KBM support?",
+                context_lines=["[Replied-to message] alice: Have you guys tried Mandy yet?"],
+                pw_cache=cache,
+                provenance=_FakeProvenance(),
+                deepseek=_CaptureDeepSeek(),
+                readme_cache=rc,
+            )
+        )
+        self.assertIn("Mandy", out)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("Mandy", captured[0])
+        self.assertIn("Keyboard and mouse works out of the box", captured[0])
 
 
 if __name__ == "__main__":

@@ -344,8 +344,17 @@ class FluxerClient:
             failed += bool(await self.write("DELETE", f"/channels/{channel_id}/messages/{mid}", None, reason))
         return f"{failed} of {len(ids)} messages could not be deleted" if failed else ""
 
-    async def get_recent_messages(self, channel_id: str, limit: int = 10) -> list[dict[str, Any]]:
-        resp = await self._http.get(f"/channels/{channel_id}/messages", params={"limit": min(max(limit, 1), 100)})
+    async def get_recent_messages(
+        self,
+        channel_id: str,
+        limit: int = 10,
+        *,
+        before: str = "",
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"limit": min(max(limit, 1), 100)}
+        if before:
+            params["before"] = before
+        resp = await self._http.get(f"/channels/{channel_id}/messages", params=params)
         return resp.json() if resp.status_code == 200 else []
 
     async def send_dm(

@@ -46,6 +46,7 @@ from bot.portwatch_answer import (
     ANSWER_REACTION_EMOJI,
     PORTWATCH_GUILD_ID,
     PortWatchFeedCache,
+    RepoReadmeCache,
     build_answer_reply,
     build_self_invoke_roast,
     get_effective_macros,
@@ -170,8 +171,10 @@ class AxionBot:
         self._upstream_worker_task: asyncio.Task[None] | None = None
         # Reaction-based `!lineage` disambiguation pickers keyed by bot message_id (5-min TTL).
         self._lineage_pickers: dict[str, dict[str, Any]] = {}
-        # Live PortWatch JSON feed cache + cooldown map for moderator-invoked `!answer` / `!a`.
+        # Live PortWatch JSON feed cache, README cache, shared validation submitter, & cooldown map.
         self.pw_feeds = PortWatchFeedCache()
+        self.readme_cache = RepoReadmeCache()
+        self.submitter: Any = None
         self._answer_cooldowns: dict[str, float] = {}
 
     async def close(self) -> None:
@@ -183,6 +186,7 @@ class AxionBot:
                 pass
         await self.tools.close()
         await self.pw_feeds.close()
+        await self.readme_cache.close()
         await self.repo.close()
         await self.fluxer.close()
         await self.deepseek.close()
@@ -464,6 +468,62 @@ class AxionBot:
         if not replaced:
             await self.fluxer.send_message(ch_id, "", embeds=[embed], reply_to_message_id=message_id)
 
+    async def _gather_answer_context(
+        self,
+        channel_id: str,
+        target_msg: dict[str, Any] | None,
+        *,
+        target_msg_id: str = "",
+        exclude_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Collect target-anchored conversation context for `!a` / `📘`:
+        1. If `target_msg` itself replies to a parent message, resolve and prepend that parent message.
+        2. Fetch preceding messages immediately `before=target_msg_id` so fast-moving `#general`
+           chatter posted after the question never crowds out the actual thread context.
+        """
+        ctx_lines: list[str] = []
+        skip = set(exclude_ids or set())
+        if target_msg_id:
+            skip.add(target_msg_id)
+
+        # 1. Parent message the asker was replying to (critical for short follow-ups like "Does it have KBM?")
+        if isinstance(target_msg, dict):
+            parent_obj = target_msg.get("referenced_message") if isinstance(target_msg.get("referenced_message"), dict) else None
+            parent_ref = target_msg.get("message_reference") if isinstance(target_msg.get("message_reference"), dict) else None
+            parent_id = str((parent_obj or {}).get("id") or (parent_ref or {}).get("message_id") or "")
+            if parent_id and not (parent_obj and str(parent_obj.get("content") or "").strip()):
+                try:
+                    fetched_parent = await self.fluxer.read(f"/channels/{channel_id}/messages/{parent_id}")
+                    if isinstance(fetched_parent, dict):
+                        parent_obj = fetched_parent
+                except Exception:
+                    pass
+            if isinstance(parent_obj, dict):
+                p_txt = str(parent_obj.get("content") or "").strip()
+                if p_txt:
+                    p_user = str((parent_obj.get("author") or {}).get("username") or "user")
+                    ctx_lines.append(f"[Replied-to message] {p_user}: {p_txt[:240]}")
+                    if parent_id:
+                        skip.add(parent_id)
+
+        # 2. Immediately preceding messages before `target_msg_id`
+        try:
+            recent = await self.fluxer.get_recent_messages(channel_id, limit=6, before=target_msg_id)
+            preceding: list[str] = []
+            for m in reversed(recent):
+                mid = str(m.get("id") or "")
+                if mid in skip:
+                    continue
+                if (m.get("author") or {}).get("bot"):
+                    continue
+                mc = str(m.get("content") or "").strip()
+                if mc:
+                    preceding.append(f"{(m.get('author') or {}).get('username', 'user')}: {mc[:180]}")
+            ctx_lines.extend(preceding[-4:])
+        except Exception:
+            pass
+        return ctx_lines
+
     async def _handle_answer_reaction(self, data: dict[str, Any]) -> None:
         """1-click moderator quick-answer trigger when an authorized user reacts with `📘`."""
         user_id = str(data.get("user_id") or "")
@@ -507,29 +567,19 @@ class AxionBot:
             await self.fluxer.send_message(ch_id, roast, reply_to_message_id=msg_id, suppress_embeds=True)
             return
 
-        ctx_lines: list[str] = []
-        try:
-            recent = await self.fluxer.get_recent_messages(ch_id, limit=6)
-            for m in reversed(recent):
-                if str(m.get("id") or "") == msg_id:
-                    continue
-                if (m.get("author") or {}).get("bot"):
-                    continue
-                mc = str(m.get("content") or "").strip()
-                if mc:
-                    ctx_lines.append(f"{(m.get('author') or {}).get('username', 'user')}: {mc[:180]}")
-        except Exception:
-            pass
+        ctx_lines = await self._gather_answer_context(ch_id, target, target_msg_id=msg_id)
 
         reply_text = await build_answer_reply(
             question_text=q_text,
-            context_lines=ctx_lines[-3:],
+            context_lines=ctx_lines,
             raw_attachments=target_attachments,
             fluxer=self.fluxer,
             pw_cache=self.pw_feeds,
             memory=self.memory,
             provenance=self.provenance,
             deepseek=self.deepseek,
+            submitter=self.submitter,
+            readme_cache=self.readme_cache,
         )
         if reply_text:
             await self.fluxer.send_message(ch_id, reply_text, reply_to_message_id=msg_id, suppress_embeds=True)
@@ -1191,9 +1241,11 @@ class AxionBot:
                 target_author_id = str(((ref_msg or {}).get("author") or {}).get("id") or "")
                 target_attachments = [a for a in ((ref_msg or {}).get("attachments") or []) if isinstance(a, dict)]
 
-                if target_msg_id and (not target_text or not target_author_id or not target_attachments):
+                target_msg_obj = ref_msg
+                if target_msg_id and (not target_text or not target_author_id or not target_attachments or not target_msg_obj):
                     fetched = await self.fluxer.read(f"/channels/{channel_id}/messages/{target_msg_id}")
                     if isinstance(fetched, dict):
+                        target_msg_obj = fetched
                         if not target_text:
                             target_text = str(fetched.get("content") or "").strip()
                         if not target_author_id:
@@ -1223,28 +1275,25 @@ class AxionBot:
 
                 ctx_lines: list[str] = []
                 if not parsed_ans.slug:
-                    try:
-                        recent = await self.fluxer.get_recent_messages(channel_id, limit=6)
-                        for m in reversed(recent):
-                            mid = str(m.get("id") or "")
-                            if mid in (message_id, target_msg_id) or (m.get("author") or {}).get("bot"):
-                                continue
-                            mc = str(m.get("content") or "").strip()
-                            if mc:
-                                ctx_lines.append(f"{(m.get('author') or {}).get('username', 'user')}: {mc[:180]}")
-                    except Exception:
-                        pass
+                    ctx_lines = await self._gather_answer_context(
+                        channel_id,
+                        target_msg_obj,
+                        target_msg_id=target_msg_id or message_id,
+                        exclude_ids={message_id, target_msg_id},
+                    )
 
                 reply_text = await build_answer_reply(
                     slug=parsed_ans.slug,
                     question_text=question_text,
-                    context_lines=ctx_lines[-3:],
+                    context_lines=ctx_lines,
                     raw_attachments=target_attachments,
                     fluxer=self.fluxer,
                     pw_cache=self.pw_feeds,
                     memory=self.memory,
                     provenance=self.provenance,
                     deepseek=self.deepseek,
+                    submitter=self.submitter,
+                    readme_cache=self.readme_cache,
                 )
                 if reply_text:
                     await self.fluxer.send_message(
@@ -2300,8 +2349,9 @@ async def _amain() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_event.set)
 
-    from .web_dashboard import start_web_dashboard
+    from .web_dashboard import SubmissionManager, start_web_dashboard
 
+    bot.submitter = SubmissionManager(bot.memory, bot.validator, bot.deepseek)
     web_server = None
     if os.environ.get("WEB_DASHBOARD_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
         web_server = await start_web_dashboard(
@@ -2311,6 +2361,7 @@ async def _amain() -> None:
             fluxer=bot.fluxer,
             mod_log_channel_id=cfg.mod_log_channel_id,
             provenance=bot.provenance,
+            submitter=bot.submitter,
         )
 
     resume_task = asyncio.create_task(bot.resume_pending_validations())
