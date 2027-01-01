@@ -279,6 +279,18 @@ class PortWatchAnswerTests(unittest.TestCase):
         assert p3 is not None
         self.assertEqual((p3.action, p3.slug), ("qa_del", "7"))
 
+    def test_fallback_attaches_only_detected_topic_and_suppresses_urls(self) -> None:
+        cache = _sample_pw_cache()
+        reply = asyncio.run(
+            build_answer_reply(
+                question_text="best runner other than pengvin rn? also why did tequila get taken down?",
+                pw_cache=cache,
+            )
+        )
+        self.assertIn("Tequila", reply)
+        self.assertNotIn("PengVIn", reply)
+        self.assertIn("<https://portwatch-vi.xyz>", reply)
+
 
 if __name__ == "__main__":
     unittest.main()

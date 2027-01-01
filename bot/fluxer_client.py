@@ -149,6 +149,7 @@ class FluxerClient:
         embeds: list[dict[str, Any]] | None = None,
         reply_to_message_id: str | None = None,
         notify_all: bool = False,
+        suppress_embeds: bool = False,
     ) -> dict[str, Any] | None:
         """
         Send one message, or several when `content` is too long for one. Returns the last.
@@ -166,6 +167,7 @@ class FluxerClient:
                     embeds=embeds if i == len(parts) - 1 else None,
                     reply_to_message_id=reply_to_message_id if i == 0 else None,
                     notify_all=notify_all,
+                    suppress_embeds=suppress_embeds,
                 )
                 if sent is None:
                     return None
@@ -173,6 +175,8 @@ class FluxerClient:
         payload: dict[str, Any] = {
             "allowed_mentions": {"parse": ["users", "roles", "everyone"] if notify_all else ["users"]}
         }
+        if suppress_embeds:
+            payload["flags"] = 1 << 2  # SUPPRESS_EMBEDS (prevents link preview cards)
         if content:
             payload["content"] = content
         if embeds:

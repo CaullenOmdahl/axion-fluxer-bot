@@ -343,29 +343,32 @@ class PortWatchFeedCache:
     def lookup_build(self, query: str) -> dict[str, Any]:
         """Look up a build across community.json + tracker.json (efforts, candidates, nukedBuilds, flagged, dmca)."""
         q = re.sub(r"[^a-z0-9]+", "", (query or "").lower())
-        if len(q) < 3:
+        if len(q) < 4:
             return {}
 
         out: dict[str, Any] = {}
         comm = self._data.get("community.json") or {}
         builds_map = comm.get("builds") or {}
-        # Prefer exact/substring match on display `name` or `repo` before dict key `_id`
-        # (prevents renamed/reused IDs like `tequila` -> `Merlin` from shadowing `recompdev/tequila`).
+        # Prefer exact match on display `name` / repo tail / `_id` before substring match
+        # (prevents renamed IDs like `tequila` -> `Merlin` or short English words from false-matching).
         best_comm: tuple[int, dict[str, Any]] | None = None
         for bid, b in builds_map.items():
             if not isinstance(b, dict):
                 continue
+            raw_repo = str(b.get("repo") or "")
+            repo_tail = raw_repo.rsplit("/", 1)[-1] if "/" in raw_repo else raw_repo
             name_norm = re.sub(r"[^a-z0-9]+", "", str(b.get("name") or "").lower())
-            repo_norm = re.sub(r"[^a-z0-9]+", "", str(b.get("repo") or "").lower())
+            repo_norm = re.sub(r"[^a-z0-9]+", "", raw_repo.lower())
+            tail_norm = re.sub(r"[^a-z0-9]+", "", repo_tail.lower())
             bid_norm = re.sub(r"[^a-z0-9]+", "", str(bid).lower())
             prio = 0
-            if q == name_norm:
+            if q == name_norm or (tail_norm and q == tail_norm):
                 prio = 4
-            elif q in name_norm or q in repo_norm:
+            elif len(q) >= 5 and (q in name_norm or q in repo_norm):
                 prio = 3
             elif q == bid_norm:
                 prio = 2
-            elif q in bid_norm:
+            elif len(q) >= 5 and q in bid_norm:
                 prio = 1
             if prio > 0 and (best_comm is None or prio > best_comm[0]):
                 best_comm = (prio, dict(b, _id=bid))
@@ -662,6 +665,17 @@ def resolve_macro_slug(raw_slug: str, macros: dict[str, tuple[str, str]]) -> str
     return ""
 
 
+def _suppress_bare_urls(text: str) -> str:
+    """Wrap bare http(s) URLs in `<...>` so Fluxer/Discord never expands giant link preview embeds."""
+    def _wrap(m: re.Match[str]) -> str:
+        raw = m.group(1)
+        trimmed = raw.rstrip(".,;!?*'\"")
+        tail = raw[len(trimmed):]
+        return f"<{trimmed}>{tail}"
+
+    return re.sub(r"(?<![<(])(https?://[^\s>)\]]+)", _wrap, text)
+
+
 async def build_answer_reply(
     *,
     slug: str = "",
@@ -698,12 +712,12 @@ async def build_answer_reply(
                 fused = format_fused_build_summary(resolved, pw_cache, memory, provenance)
                 if fused:
                     parts.append(fused)
-            return "\n\n".join(parts)
+            return _suppress_bare_urls("\n\n".join(parts))
 
         # Not a macro slug -> try direct PortWatch + Axion build lookup (e.g. `@Axion !a mandy`)
         fused = format_fused_build_summary(slug, pw_cache, memory, provenance)
         if fused:
-            return fused
+            return _suppress_bare_urls(fused)
         avail = ", ".join(f"`{k}`" for k in sorted(macros.keys()))
         return f"No saved topic or tracked build matched `{slug}`.\nAvailable topics: {avail}"
 
@@ -789,11 +803,11 @@ async def build_answer_reply(
         try:
             reply = await deepseek._chat(sys_prompt, user_prompt, max_tokens=300, timeout=20.0)
             if reply and reply.strip():
-                return reply.strip()
+                return _suppress_bare_urls(reply.strip())
         except Exception as exc:
             logger.warning("DeepSeek grounded answer failed, falling back to deterministic card: %s", exc)
 
-    # 4. Deterministic fallback (used when DeepSeek is disabled or unreachable)
+    # 4. Deterministic fallback (used when DeepSeek is disabled or rate-limited)
     if detected and detected in macros:
         title, body = macros[detected]
         parts = [f"**{title}**\n{body}"]
@@ -802,14 +816,18 @@ async def build_answer_reply(
             live = _format_live_best_builds(pw_cache, memory, provenance, gpu=gpu, os_name=os_name)
             if live:
                 parts.append(live)
-        elif fused_hits:
-            parts.extend(fused_hits[:1])
-        return "\n\n".join(parts)
+        elif detected in ("tequila", "vodka", "wingvin", "enginehook"):
+            # Only attach the fused card for the detected topic itself — never an unrelated build
+            # that happened to appear earlier in the user's message.
+            fused_self = format_fused_build_summary(detected, pw_cache, memory, provenance)
+            if fused_self:
+                parts.append(fused_self)
+        return _suppress_bare_urls("\n\n".join(parts))
 
     if fused_hits:
-        return "\n\n".join(fused_hits)
+        return _suppress_bare_urls("\n\n".join(fused_hits))
 
-    return (
+    return _suppress_bare_urls(
         "Check **https://portwatch-vi.xyz** (filter by OS/GPU or use the FPS estimator) and `#faq` for common questions. "
         "Moderators can also pass a specific topic: `!a list`."
     )

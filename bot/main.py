@@ -519,7 +519,7 @@ class AxionBot:
             deepseek=self.deepseek,
         )
         if reply_text:
-            await self.fluxer.send_message(ch_id, reply_text, reply_to_message_id=msg_id)
+            await self.fluxer.send_message(ch_id, reply_text, reply_to_message_id=msg_id, suppress_embeds=True)
 
     async def handle_event(self, event_name: str, data: dict[str, Any]) -> None:
         if event_name == "MESSAGE_REACTION_ADD":
@@ -1214,6 +1214,7 @@ class AxionBot:
                         channel_id,
                         reply_text,
                         reply_to_message_id=reply_target_id,
+                        suppress_embeds=True,
                     )
                 return
 
