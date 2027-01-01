@@ -599,6 +599,39 @@ class PortWatchAnswerTests(unittest.TestCase):
                 "UPDATE repo_ledger SET last_validated_at = ? WHERE repo_key = ?",
                 (stale_ts, "github.com/mandyfr/mandy"),
             )
+            # Populate validation_cache with compatibility + deep_summary so `_load_cached_report_details` is verified end-to-end.
+            import json
+            from bot.repo_validator import ValidationReport, _validation_report_to_dict
+
+            rep = ValidationReport(
+                repo="MandyFR/mandy",
+                host="github.com",
+                url="https://github.com/MandyFR/mandy",
+                default_branch="main",
+                license_spdx="MIT",
+                files_scanned=100,
+                tree_entries=200,
+                deep_summary="Vulkan + DX12 fork with Wave32 lowering and FSR 3 support.",
+                compatibility={
+                    "os": {"windows": "native", "linux": "native", "macos": "none"},
+                    "apis": ["Vulkan", "D3D12"],
+                    "shader_pipeline": {"wave32": True},
+                    "gpus": {"amd": "targeted", "nvidia": "targeted", "intel": "unverified", "apple": "none"},
+                    "upscalers": ["FSR 3"],
+                    "min_vram_gb": 8,
+                    "series_s_mode": True,
+                },
+            )
+            mem.put_validation_cache(
+                cache_key="github.com/mandyfr/mandy@abc1234",
+                scope_key="github.com/mandyfr/mandy",
+                host="github.com",
+                repo="MandyFR/mandy",
+                branch="main",
+                head_sha="abc1234",
+                payload=json.dumps(_validation_report_to_dict(rep)),
+                max_entries=100,
+            )
             mem.record_ledger_validation(
                 repo_key="github.com/dksus17/suspect",
                 display_repo="DKSus17/Suspect",
@@ -671,6 +704,8 @@ class PortWatchAnswerTests(unittest.TestCase):
             self.assertEqual(len(captured_prompts), 1)
             self.assertIn("Live project README excerpts", captured_prompts[0])
             self.assertIn("Supports FSR 3 and native KBM via TrueKeys", captured_prompts[0])
+            self.assertIn("Wave32", captured_prompts[0])
+            self.assertIn("Vulkan/D3D12", captured_prompts[0])
             self.assertIn(">24h", captured_prompts[0])
             self.assertIn("queued it for a background refresh", captured_prompts[0])
             self.assertTrue(res_dedup["queued"])

@@ -818,7 +818,6 @@ def _load_cached_report_details(
         return {}
     try:
         from .repo_ledger import canonical_key_from_parts
-        from .repo_validator import ValidationReport
     except Exception:
         return {}
 
@@ -831,7 +830,7 @@ def _load_cached_report_details(
     except Exception:
         return {}
 
-    for _ck, host, repo, branch, head_sha, payload, _stored_at in rows:
+    for host, repo, branch, head_sha, payload, _stored_at in rows:
         rk, _disp, _nh, _nu = canonical_key_from_parts(host, repo)
         if rk != target_rk:
             continue
@@ -846,18 +845,22 @@ def _load_cached_report_details(
     if not best_payload:
         return {}
     try:
-        rep = ValidationReport.from_json(best_payload)
+        data = json.loads(best_payload)
+        if not isinstance(data, dict):
+            return {}
     except Exception:
         return {}
 
     sec_names = [
-        str(c[0]) for c in (getattr(rep, "security_capabilities", None) or []) if isinstance(c, (list, tuple)) and c
+        str(c[0]) for c in (data.get("security_capabilities") or []) if isinstance(c, (list, tuple)) and c
     ]
+    compat = data.get("compatibility")
+    rel_prov = data.get("release_provenance")
     return {
-        "branch": best_branch or str(getattr(rep, "default_branch", "") or ""),
-        "compatibility": dict(getattr(rep, "compatibility", None) or {}),
-        "release_provenance": dict(getattr(rep, "release_provenance", None) or {}),
-        "deep_summary": str(getattr(rep, "deep_summary", "") or "").strip()[:420],
+        "branch": best_branch or str(data.get("default_branch") or ""),
+        "compatibility": dict(compat) if isinstance(compat, dict) else {},
+        "release_provenance": dict(rel_prov) if isinstance(rel_prov, dict) else {},
+        "deep_summary": str(data.get("deep_summary") or "").strip()[:420],
         "security_capabilities": sec_names[:6],
     }
 
