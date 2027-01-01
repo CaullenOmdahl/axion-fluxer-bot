@@ -1338,6 +1338,7 @@ class AxionBot:
                     deepseek=self.deepseek,
                     submitter=self.submitter,
                     readme_cache=self.readme_cache,
+                    guild_id=guild_id or PORTWATCH_GUILD_ID,
                 )
                 if reply_text:
                     await self.fluxer.send_message(
@@ -1757,16 +1758,26 @@ class AxionBot:
         reply_to_message_id: str | None = None,
     ) -> None:
         """Run repository validation and replace the placeholder message with the result card."""
-        report = await self.validator.validate(
-            val_repo,
-            channel_id=channel_id,
-            deep=True,
-            deepseek=self.deepseek,
-            extra_anchors=self.memory.list_anchors(),
-            mode=val_mode or None,
-            allow_mod_scans=(is_dm or guild_id not in self.cfg.mod_scans_disabled_guild_ids),
-            dev_mode=is_dev,
-        )
+        queue_job_id = ""
+        progress_cb = None
+        if self.submitter is not None and hasattr(self.submitter, "begin_external_job"):
+            queue_job_id, progress_cb = self.submitter.begin_external_job(val_repo, source="chat")
+        try:
+            report = await self.validator.validate(
+                val_repo,
+                channel_id=channel_id,
+                deep=True,
+                deepseek=self.deepseek,
+                extra_anchors=self.memory.list_anchors(),
+                mode=val_mode or None,
+                allow_mod_scans=(is_dm or guild_id not in self.cfg.mod_scans_disabled_guild_ids),
+                dev_mode=is_dev,
+                progress_cb=progress_cb,
+            )
+        except Exception as exc:
+            if queue_job_id and self.submitter is not None and hasattr(self.submitter, "finish_external_job"):
+                self.submitter.finish_external_job(queue_job_id, error=f"Validation failed: {exc}")
+            raise
         # Surface cross-repo relocation lineage (e.g. DMCA takedown -> new host) on cards.
         repo_key, display_repo, norm_host, norm_url = canonical_key_from_parts(report.host, report.repo, report.url)
         preds, succs = self.memory.get_repo_lineage(repo_key)
@@ -1829,6 +1840,8 @@ class AxionBot:
         for part in below:
             await self.fluxer.send_message(channel_id, "", embeds=[part])
         if not report.error or is_dmca_takedown_error(report.error):
+            if progress_cb is not None:
+                progress_cb("Reviewing merges", 97)
             try:
                 await review_merge_candidates(
                     self.memory,
@@ -1838,6 +1851,16 @@ class AxionBot:
                 )
             except Exception:
                 logger.exception("AI merge review failed after validating %s", repo_key)
+        if queue_job_id and self.submitter is not None and hasattr(self.submitter, "finish_external_job"):
+            if report.error and not is_dmca_takedown_error(report.error):
+                self.submitter.finish_external_job(queue_job_id, error=str(report.error))
+            else:
+                verdict_val = "FAIL" if is_dmca_takedown_error(report.error or "") else str(getattr(report, "verdict", None) or getattr(report, "overall_status", "") or "")
+                self.submitter.finish_external_job(
+                    queue_job_id,
+                    repo_key=repo_key,
+                    verdict=verdict_val,
+                )
         if not report.error:
             self.enqueue_missing_upstreams(upstream_specs_from_report(report))
 

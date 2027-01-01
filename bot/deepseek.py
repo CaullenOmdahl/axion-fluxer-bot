@@ -264,6 +264,114 @@ class DeepSeekClient:
             )
         return content
 
+    async def chat_with_tools(
+        self,
+        system_prompt: str,
+        user_content: str | list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]],
+        execute_tool: Any,
+        max_rounds: int = 4,
+        max_tokens: int = 2000,
+        timeout: float = 35.0,
+    ) -> str:
+        """Bounded single-turn chat with optional read-only tool calls (used by `!a`).
+
+        Falls back cleanly to `_chat` if no tools are provided, and enforces a strict round cap
+        so moderator quick-answers stay fast and never loop.
+        """
+        if not tools:
+            return await self._chat(system_prompt, user_content, max_tokens=max_tokens, timeout=timeout)
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+        last_text = ""
+        for round_idx in range(max(1, max_rounds)):
+            is_last = round_idx == max(1, max_rounds) - 1
+            payload: dict[str, Any] = {
+                "model": self._model,
+                "messages": messages,
+                "temperature": 0.25,
+                "max_tokens": max_tokens,
+            }
+            if not is_last:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+            if self._is_commandcode():
+                payload["reasoning_effort"] = "low"
+
+            resp: httpx.Response | None = None
+            for attempt in range(3):
+                try:
+                    resp = await self._http.post(
+                        f"{self._base_url}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {self._api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                        timeout=timeout,
+                    )
+                    if resp.status_code in (400, 422) and isinstance(messages[1].get("content"), list):
+                        text_only = "\n".join(
+                            str(p.get("text") or "")
+                            for p in messages[1]["content"]
+                            if isinstance(p, dict) and p.get("type") == "text"
+                        )
+                        messages[1]["content"] = text_only
+                        continue
+                    if resp.status_code == 429 and any(
+                        tok in resp.text.lower() for tok in ("weekly usage limit", "quota", "insufficient_quota")
+                    ):
+                        break
+                    if resp.status_code != 429 and resp.status_code < 500:
+                        break
+                except httpx.TransportError:
+                    if attempt == 2:
+                        raise
+                await asyncio.sleep(1.5 * (attempt + 1))
+
+            assert resp is not None
+            resp.raise_for_status()
+            data = resp.json()
+            msg = (data.get("choices") or [{}])[0].get("message") or {}
+            text = str(msg.get("content") or "").strip()
+            if text:
+                last_text = text
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls or is_last:
+                return text or last_text
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": tool_calls,
+                }
+            )
+            for tc in tool_calls[:6]:
+                fn = tc.get("function") or {}
+                fn_name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except Exception:
+                    parsed_args = {}
+                try:
+                    result = await execute_tool(fn_name, parsed_args)
+                except Exception as exc:
+                    result = f"Tool error ({fn_name}): {exc}"
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(tc.get("id") or ""),
+                        "content": str(result)[:12000],
+                    }
+                )
+        return last_text
+
     async def investigate(
         self,
         system_prompt: str,

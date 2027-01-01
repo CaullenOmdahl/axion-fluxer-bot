@@ -883,6 +883,95 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertNotIn("[enginehook]", captured[0])
         self.assertIn("[scam]", captured[0])
 
+    def test_answer_guild_tools_unbiased_staff_sampling_and_no_refusal_prompt(self) -> None:
+        import datetime as dt
+        import json
+        from bot.portwatch_answer import _build_answer_guild_tools
+
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+
+        class _FakeFluxer:
+            async def list_guild_roles(self, guild_id: str) -> list[dict]:
+                return [
+                    {"id": "r_admin", "name": "Admin"},
+                    {"id": "r_mod", "name": "Moderator"},
+                    {"id": "r_member", "name": "Member"},
+                ]
+
+            async def list_all_members(self, guild_id: str) -> list[dict]:
+                return [
+                    {"user": {"id": "u1", "username": "mod_calm", "global_name": "CalmMod"}, "roles": ["r_mod"]},
+                    {"user": {"id": "u2", "username": "admin_spicy", "global_name": "SpicyAdmin"}, "roles": ["r_admin"]},
+                    {"user": {"id": "u3", "username": "bot_acc", "bot": True}, "roles": ["r_admin"]},
+                    {"user": {"id": "u4", "username": "regular_user"}, "roles": ["r_member"]},
+                ]
+
+            async def read(self, path: str, **params):
+                if path.endswith("/channels"):
+                    return [
+                        {"id": "c_pub", "name": "general", "type": 0, "permission_overwrites": []},
+                        {"id": "c_priv", "name": "mod-chat", "type": 0, "permission_overwrites": []},
+                        {
+                            "id": "c_deny",
+                            "name": "secret",
+                            "type": 0,
+                            "permission_overwrites": [{"id": "g1", "deny": str(0x400)}],
+                        },
+                    ]
+                if "/channels/c_pub/messages" in path:
+                    return [
+                        {"id": "m1", "author": {"id": "u1", "username": "mod_calm"}, "content": "Please check #faq for setup.", "timestamp": now_iso},
+                        {"id": "m2", "author": {"id": "u2", "username": "admin_spicy"}, "content": "What a stupid dumbass take lol", "timestamp": now_iso},
+                        {"id": "m3", "author": {"id": "u2", "username": "admin_spicy"}, "content": "STOP SPAMMING THAT RIGHT NOW", "timestamp": now_iso},
+                        {"id": "m4", "author": {"id": "u4", "username": "regular_user"}, "content": "fuck this", "timestamp": now_iso},
+                    ]
+                return []
+
+        tools, exec_tool = _build_answer_guild_tools(_FakeFluxer(), "g1")
+        tool_names = [t["function"]["name"] for t in tools]
+        self.assertEqual(tool_names, ["list_guild_staff", "sample_staff_messages", "read_public_channel_recent"])
+
+        staff_out = json.loads(asyncio.run(exec_tool("list_guild_staff", {})))
+        self.assertEqual(staff_out["staff_count"], 2)
+        self.assertEqual([s["username"] for s in staff_out["staff"]], ["admin_spicy", "mod_calm"])
+
+        sample_out = json.loads(asyncio.run(exec_tool("sample_staff_messages", {"hours": 48})))
+        self.assertEqual(sample_out["channels_scanned"], ["#general"])
+        self.assertEqual(sample_out["staff_stats"][0]["username"], "admin_spicy")
+        self.assertEqual(sample_out["staff_stats"][0]["profanity_or_insult_hits"], 1)
+        self.assertEqual(sample_out["staff_stats"][0]["caps_shout_msgs"], 1)
+        self.assertEqual(sample_out["staff_stats"][1]["username"], "mod_calm")
+        self.assertEqual(sample_out["staff_stats"][1]["profanity_or_insult_hits"], 0)
+
+        # Private channels must never be readable via read_public_channel_recent.
+        priv_out = json.loads(asyncio.run(exec_tool("read_public_channel_recent", {"channel_name": "mod-chat"})))
+        self.assertIn("error", priv_out)
+
+        # Verify build_answer_reply passes guild tools + no-refusal prompt via chat_with_tools.
+        captured_prompt: list[str] = []
+        captured_tools: list[list[str]] = []
+
+        class _ToolDS:
+            enabled = True
+
+            async def chat_with_tools(self, sys_prompt: str, user_content, *, tools, execute_tool, **kwargs) -> str:
+                captured_prompt.append(sys_prompt)
+                captured_tools.append([t["function"]["name"] for t in tools])
+                return "Based on 48h in #general, admin_spicy had 1 flagged hit (50%)."
+
+        out = asyncio.run(
+            build_answer_reply(
+                question_text="who is the most toxic moderator/admin",
+                fluxer=_FakeFluxer(),
+                pw_cache=_sample_pw_cache(),
+                deepseek=_ToolDS(),
+                guild_id="g1",
+            )
+        )
+        self.assertIn("admin_spicy", out)
+        self.assertEqual(captured_tools, [["list_guild_staff", "sample_staff_messages", "read_public_channel_recent"]])
+        self.assertIn("Do NOT refuse questions about server moderators, admins", captured_prompt[0])
+
 
 if __name__ == "__main__":
     unittest.main()
