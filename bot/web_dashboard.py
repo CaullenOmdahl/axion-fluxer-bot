@@ -3482,7 +3482,8 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .dna-row-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 4px; min-width: 0; }
     .dna-row-top .num { flex: 0 0 auto; white-space: nowrap; }
     .comp-lbl { display: inline-flex; align-items: center; gap: 7px; flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--ink); font-weight: 600; }
-    .comp-lbl > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    .comp-lbl > span:nth-child(2), .comp-lbl > a.comp-link { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: inherit; text-decoration: none; }
+    .comp-lbl > a.comp-link:hover { color: var(--novel); text-decoration: underline; }
     .comp-dot { width: 10px; height: 10px; border-radius: 2px; flex: 0 0 auto; }
     .comp-role {
       font-size: 0.7rem; font-weight: 500; padding: 1px 6px; border-radius: 3px; white-space: nowrap;
@@ -3787,14 +3788,28 @@ _REPORT_HTML = _compose(r"""<!doctype html>
               : (r === "horizontal_minor" || r === "minor")
                 ? '<span class="comp-role">Minor</span>'
                 : '<span class="comp-role">Original</span>';
-        const dnaRows = slices.map((s, idx) => `
+        const sliceReportHref = (s) => {
+          const sid = String(s.id || "");
+          if (!sid || sid === "original" || sid === "minor_shared" || sid === "backbone_self") return "";
+          if (sid.startsWith("rad:") || sid.includes("/")) {
+            return "/report/" + sid.split("/").map(encodeURIComponent).join("/");
+          }
+          return "";
+        };
+        const dnaRows = slices.map((s, idx) => {
+          const href = sliceReportHref(s);
+          const lblHtml = href
+            ? `<a class="comp-link" href="${esc(href)}">${esc(s.label)}</a>`
+            : `<span>${esc(s.label)}</span>`;
+          return `
           <li data-idx="${idx}" tabindex="0">
             <div class="dna-row-top">
-              <span class="comp-lbl"><span class="comp-dot" style="background:${esc(s.color || "#64748b")}"></span><span>${esc(s.label)}</span> ${roleBadge(s.role)}</span>
+              <span class="comp-lbl"><span class="comp-dot" style="background:${esc(s.color || "#64748b")}"></span>${lblHtml} ${roleBadge(s.role)}</span>
               <b class="num">${esc(s.pct)}%</b>
             </div>
             <div class="dna-track" aria-hidden="true"><span class="dna-fill" style="width:${pct(s.pct)}%;background:${esc(s.color || "#64748b")}"></span></div>
-          </li>`).join("");
+          </li>`;
+        }).join("");
         const famColor = lin.primary_family_color || "#3b82f6";
         const isSelfNode = Boolean(lin.is_core_root || lin.is_backbone_self);
         const pathArr = lin.path || [];
