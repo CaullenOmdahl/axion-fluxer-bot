@@ -271,6 +271,40 @@ class FluxerClient:
         """Current member record (roles included), or None when not in the server."""
         return await self.read(f"/guilds/{guild_id}/members/{user_id}")
 
+    async def search_messages(
+        self,
+        guild_id: str,
+        *,
+        author_ids: list[str] | None = None,
+        content: str | None = None,
+        channel_ids: list[str] | None = None,
+        hits_per_page: int = 25,
+        page: int = 1,
+    ) -> dict[str, Any]:
+        """Search indexed messages in `guild_id` via Fluxer's `POST /search/messages` endpoint.
+
+        Returns the parsed JSON dict (`messages`, `channels`, `total`, `page`, `cursor`) or `{}`
+        on failure. Fluxer caps `hits_per_page` at 25.
+        """
+        body: dict[str, Any] = {
+            "scope": "current",
+            "context_guild_id": str(guild_id),
+            "hits_per_page": max(1, min(int(hits_per_page), 25)),
+            "page": max(1, int(page)),
+        }
+        if author_ids:
+            body["author_id"] = [str(a) for a in author_ids]
+        if content:
+            body["content"] = str(content)
+        if channel_ids:
+            body["channel_id"] = [str(c) for c in channel_ids]
+        resp = await self._request("POST", "/search/messages", json=body)
+        if resp.status_code == 200:
+            data = resp.json()
+            return data if isinstance(data, dict) else {}
+        logger.warning("POST /search/messages failed: HTTP %s %s", resp.status_code, resp.text[:200])
+        return {}
+
     async def start_thread(self, channel_id: str, message_id: str, name: str) -> str:
         """Open a thread on one message and return its ID, or "" where that is not possible.
 

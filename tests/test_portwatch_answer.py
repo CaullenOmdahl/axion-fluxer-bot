@@ -929,21 +929,60 @@ class PortWatchAnswerTests(unittest.TestCase):
                     ]
                 return []
 
+            async def search_messages(
+                self,
+                guild_id: str,
+                *,
+                author_ids=None,
+                content=None,
+                channel_ids=None,
+                hits_per_page=25,
+                page=1,
+            ):
+                if page > 1:
+                    return {"messages": [], "total": 0}
+                uid = (author_ids or [""])[0]
+                if uid == "u1":
+                    return {
+                        "total": 120,
+                        "messages": [
+                            {"id": "m1", "channel_id": "c_pub", "author": {"id": "u1", "username": "mod_calm"}, "content": "Please check #faq for setup.", "timestamp": now_iso},
+                        ],
+                    }
+                if uid == "u2":
+                    return {
+                        "total": 340,
+                        "messages": [
+                            {"id": "m2", "channel_id": "c_pub", "author": {"id": "u2", "username": "admin_spicy"}, "content": "What a stupid dumbass take lol", "timestamp": now_iso},
+                            {"id": "m3", "channel_id": "c_pub", "author": {"id": "u2", "username": "admin_spicy"}, "content": "STOP SPAMMING THAT RIGHT NOW", "timestamp": now_iso},
+                            {"id": "m_priv", "channel_id": "c_priv", "author": {"id": "u2", "username": "admin_spicy"}, "content": "private staff secret fuck", "timestamp": now_iso},
+                        ],
+                    }
+                return {"messages": [], "total": 0}
+
         tools, exec_tool = _build_answer_guild_tools(_FakeFluxer(), "g1")
         tool_names = [t["function"]["name"] for t in tools]
-        self.assertEqual(tool_names, ["list_guild_staff", "sample_staff_messages", "read_public_channel_recent"])
+        self.assertEqual(
+            tool_names,
+            ["list_guild_staff", "sample_staff_messages", "search_user_messages", "read_public_channel_recent"],
+        )
 
         staff_out = json.loads(asyncio.run(exec_tool("list_guild_staff", {})))
         self.assertEqual(staff_out["staff_count"], 2)
         self.assertEqual([s["username"] for s in staff_out["staff"]], ["admin_spicy", "mod_calm"])
 
-        sample_out = json.loads(asyncio.run(exec_tool("sample_staff_messages", {"hours": 48})))
-        self.assertEqual(sample_out["channels_scanned"], ["#general"])
+        sample_out = json.loads(asyncio.run(exec_tool("sample_staff_messages", {"pages_per_staff": 2})))
+        self.assertEqual(sample_out["method"], "search_messages")
         self.assertEqual(sample_out["staff_stats"][0]["username"], "admin_spicy")
+        self.assertEqual(sample_out["staff_stats"][0]["sampled_public_messages"], 2)
         self.assertEqual(sample_out["staff_stats"][0]["profanity_or_insult_hits"], 1)
         self.assertEqual(sample_out["staff_stats"][0]["caps_shout_msgs"], 1)
         self.assertEqual(sample_out["staff_stats"][1]["username"], "mod_calm")
         self.assertEqual(sample_out["staff_stats"][1]["profanity_or_insult_hits"], 0)
+
+        user_search = json.loads(asyncio.run(exec_tool("search_user_messages", {"username": "spicy"})))
+        self.assertEqual(user_search["public_hits_returned"], 2)
+        self.assertTrue(all("private staff secret" not in m for m in user_search["messages"]))
 
         # Private channels must never be readable via read_public_channel_recent.
         priv_out = json.loads(asyncio.run(exec_tool("read_public_channel_recent", {"channel_name": "mod-chat"})))
@@ -959,7 +998,7 @@ class PortWatchAnswerTests(unittest.TestCase):
             async def chat_with_tools(self, sys_prompt: str, user_content, *, tools, execute_tool, **kwargs) -> str:
                 captured_prompt.append(sys_prompt)
                 captured_tools.append([t["function"]["name"] for t in tools])
-                return "Based on 48h in #general, admin_spicy had 1 flagged hit (50%)."
+                return "Based on public search, admin_spicy had 1 flagged hit (50%)."
 
         out = asyncio.run(
             build_answer_reply(
@@ -971,7 +1010,10 @@ class PortWatchAnswerTests(unittest.TestCase):
             )
         )
         self.assertIn("admin_spicy", out)
-        self.assertEqual(captured_tools, [["list_guild_staff", "sample_staff_messages", "read_public_channel_recent"]])
+        self.assertEqual(
+            captured_tools,
+            [["list_guild_staff", "sample_staff_messages", "search_user_messages", "read_public_channel_recent"]],
+        )
         self.assertIn("Do NOT refuse questions about server moderators, admins", captured_prompt[0])
 
 
