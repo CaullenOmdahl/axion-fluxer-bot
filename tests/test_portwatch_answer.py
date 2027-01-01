@@ -509,7 +509,7 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertEqual(fg[0], "https://git.dumawtf.com/axion-dev/boxon/raw/branch/main/README.md")
 
         rad = readme_candidate_urls("rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b@iris.radicle.network")
-        self.assertEqual(rad[0], "https://iris.radicle.network/api/v1/projects/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b/readme")
+        self.assertEqual(rad[0], "https://iris.radicle.network/api/v1/repos/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b")
 
     def test_cnf_does_not_collide_with_retired_larpcity(self) -> None:
         cache = PortWatchFeedCache()
@@ -629,7 +629,7 @@ class PortWatchAnswerTests(unittest.TestCase):
                 repo="MandyFR/mandy",
                 branch="main",
                 head_sha="abc1234",
-                payload=json.dumps(_validation_report_to_dict(rep)),
+                payload=json.dumps({"report": _validation_report_to_dict(rep)}),
                 max_entries=100,
             )
             mem.record_ledger_validation(

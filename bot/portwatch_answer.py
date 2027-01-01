@@ -640,7 +640,7 @@ def readme_candidate_urls(
                 if s not in seeds:
                     seeds.append(s)
             for seed in seeds[:3]:
-                urls.append(f"https://{seed}/api/v1/projects/{rid}/readme")
+                urls.append(f"https://{seed}/api/v1/repos/{rid}")
             return urls
 
     target_url = raw
@@ -740,6 +740,7 @@ class RepoReadmeCache:
         repo_url: str = "",
         branch: str = "",
         host: str = "",
+        head_sha: str = "",
     ) -> str:
         """Fetch (or return cached) cleaned README excerpt for a public repository."""
         ckey = (repo_key or repo_url or "").strip().lower()
@@ -764,6 +765,45 @@ class RepoReadmeCache:
         client = self._client()
         for url in urls[:4]:
             try:
+                # Radicle httpd v1: resolve HEAD commit SHA from `/api/v1/repos/<rid>` then read `/readme/<sha>`.
+                if "/api/v1/repos/rad:" in url:
+                    target_sha = head_sha.strip() if re.fullmatch(r"[0-9a-fA-F]{40}", (head_sha or "").strip()) else ""
+                    base_repo_url = url
+                    if not target_sha:
+                        meta_resp = await safe_http_get(
+                            client,
+                            url,
+                            max_redirects=2,
+                            allowed_schemes=("https",),
+                            allowed_ports=(443,),
+                            timeout=self._timeout,
+                        )
+                        if meta_resp.status_code != 200:
+                            continue
+                        base_repo_url = str(meta_resp.url).rstrip("/")
+                        meta = json.loads(meta_resp.content[: self._max_bytes].decode("utf-8", errors="replace"))
+                        proj = (meta.get("payloads") or {}).get("xyz.radicle.project") if isinstance(meta, dict) else None
+                        target_sha = str(((proj or {}).get("meta") or {}).get("head") or "").strip()
+                    if not re.fullmatch(r"[0-9a-fA-F]{40}", target_sha):
+                        continue
+                    resp = await safe_http_get(
+                        client,
+                        f"{base_repo_url}/readme/{target_sha}",
+                        max_redirects=2,
+                        allowed_schemes=("https",),
+                        allowed_ports=(443,),
+                        timeout=self._timeout,
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    parsed_rad = json.loads(resp.content[: self._max_bytes].decode("utf-8", errors="replace"))
+                    text = str(parsed_rad.get("content") or "") if isinstance(parsed_rad, dict) else ""
+                    cleaned = _clean_readme_excerpt(text)
+                    if len(cleaned) >= 24:
+                        excerpt = cleaned
+                        break
+                    continue
+
                 resp = await safe_http_get(
                     client,
                     url,
@@ -777,14 +817,7 @@ class RepoReadmeCache:
                 ctype = (resp.headers.get("content-type") or "").lower()
                 raw_bytes = resp.content[: self._max_bytes]
                 text = raw_bytes.decode("utf-8", errors="replace")
-                if "/api/v1/projects/" in url and "json" in ctype:
-                    try:
-                        parsed_json = json.loads(text)
-                        if isinstance(parsed_json, dict) and isinstance(parsed_json.get("content"), str):
-                            text = parsed_json["content"]
-                    except Exception:
-                        pass
-                elif "text/html" in ctype and "<html" in text[:400].lower():
+                if "text/html" in ctype and "<html" in text[:400].lower():
                     # Ignore HTML error/login pages masquerading as 200 OK
                     continue
                 cleaned = _clean_readme_excerpt(text)
@@ -845,9 +878,10 @@ def _load_cached_report_details(
     if not best_payload:
         return {}
     try:
-        data = json.loads(best_payload)
-        if not isinstance(data, dict):
+        raw_obj = json.loads(best_payload)
+        if not isinstance(raw_obj, dict):
             return {}
+        data = raw_obj.get("report") if isinstance(raw_obj.get("report"), dict) else raw_obj
     except Exception:
         return {}
 
@@ -1578,6 +1612,7 @@ async def build_answer_reply(
                     repo_url=str(b.get("repo_url") or ""),
                     branch=str(b.get("branch") or ""),
                     host=str(b.get("host") or ""),
+                    head_sha=str((b.get("ax") or {}).get("head_sha") or ""),
                 )
                 return (b["name"], txt)
 
