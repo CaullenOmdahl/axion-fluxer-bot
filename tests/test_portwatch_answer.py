@@ -9,9 +9,11 @@ from bot.memory import MemoryStore
 from bot.portwatch_answer import (
     PortWatchFeedCache,
     build_answer_reply,
+    build_self_invoke_roast,
     detect_macro_slug,
     distill_qa_pairs_with_toxicity_filter,
     format_fused_build_summary,
+    is_roast_exempt,
     parse_answer_command,
 )
 
@@ -326,6 +328,16 @@ class PortWatchAnswerTests(unittest.TestCase):
         )
         self.assertIn("AMD", r_9070)
         self.assertIn("WingVIn", r_9070)
+
+    def test_self_invoke_roast_and_vip_exemptions(self) -> None:
+        self.assertTrue(is_roast_exempt("4lwayz"))
+        self.assertTrue(is_roast_exempt("4lways"))
+        self.assertTrue(is_roast_exempt("nullishcat"))
+        self.assertTrue(is_roast_exempt("Nullish"))
+        self.assertFalse(is_roast_exempt("Caullen"))
+        self.assertFalse(is_roast_exempt("Holo143"))
+        roast = asyncio.run(build_self_invoke_roast("Holo143", "what build do i play", deepseek=None))
+        self.assertTrue(len(roast) > 20)
 
 
 if __name__ == "__main__":

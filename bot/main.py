@@ -47,8 +47,10 @@ from bot.portwatch_answer import (
     PORTWATCH_GUILD_ID,
     PortWatchFeedCache,
     build_answer_reply,
+    build_self_invoke_roast,
     get_effective_macros,
     harvest_portwatch_qa,
+    is_roast_exempt,
     parse_answer_command,
 )
 from bot.repo_ledger import (
@@ -494,6 +496,12 @@ class AxionBot:
             return
         q_text = str(target.get("content") or "").strip()
         if not q_text:
+            return
+        target_author_id = str(target_author.get("id") or "")
+        target_author_name = str(target_author.get("username") or "")
+        if target_author_id and target_author_id == user_id and not is_roast_exempt(target_author_name):
+            roast = await build_self_invoke_roast(target_author_name, q_text, self.deepseek)
+            await self.fluxer.send_message(ch_id, roast, reply_to_message_id=msg_id, suppress_embeds=True)
             return
 
         ctx_lines: list[str] = []
@@ -1171,11 +1179,26 @@ class AxionBot:
                 ref_obj = data.get("message_reference") if isinstance(data.get("message_reference"), dict) else None
                 target_msg_id = str((ref_msg or {}).get("id") or (ref_obj or {}).get("message_id") or "")
                 target_text = str((ref_msg or {}).get("content") or "").strip()
+                target_author_id = str(((ref_msg or {}).get("author") or {}).get("id") or "")
 
-                if target_msg_id and not target_text:
+                if target_msg_id and (not target_text or not target_author_id):
                     fetched = await self.fluxer.read(f"/channels/{channel_id}/messages/{target_msg_id}")
                     if isinstance(fetched, dict):
-                        target_text = str(fetched.get("content") or "").strip()
+                        if not target_text:
+                            target_text = str(fetched.get("content") or "").strip()
+                        if not target_author_id:
+                            target_author_id = str((fetched.get("author") or {}).get("id") or "")
+
+                # Easter egg: if a non-exempt moderator invokes `!a` on their own message, roast them.
+                if target_msg_id and target_author_id == author_id and not is_roast_exempt(author_name):
+                    roast = await build_self_invoke_roast(author_name, target_text, self.deepseek)
+                    await self.fluxer.send_message(
+                        channel_id,
+                        roast,
+                        reply_to_message_id=target_msg_id,
+                        suppress_embeds=True,
+                    )
+                    return
 
                 reply_target_id = target_msg_id or message_id
                 question_text = target_text or parsed_ans.text

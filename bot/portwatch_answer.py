@@ -37,6 +37,49 @@ PORTWATCH_HARVEST_CHANNELS = (
 )
 AXION_REPORT_BASE = "https://builds.dumawtf.com/report"
 ANSWER_REACTION_EMOJI = "📘"
+ROAST_EXEMPT_USERNAMES = frozenset({"4lwayz", "4lways", "nullishcat", "nullish"})
+
+_SELF_ROAST_FALLBACKS: tuple[str, ...] = (
+    "You really just summoned a bot to answer your own message? Read `#faq` yourself, chief.",
+    "Self-replying with `!a` is crazy work — even an AI can't bail you out of that sentence.",
+    "Imagine having mod perms and still needing me to explain your own post back to you.",
+    "Bold of you to `@Axion !a` yourself. Next time try reading what you just typed before hitting send.",
+    "Brother, you wrote the message *and* called the bot on it. Touch grass and come back in 5 minutes.",
+)
+
+
+def is_roast_exempt(username: str) -> bool:
+    """VIP exemption: 4lwayz and nullishcat are never roasted on self-invocation."""
+    return (username or "").strip().lower() in ROAST_EXEMPT_USERNAMES
+
+
+async def build_self_invoke_roast(
+    author_name: str,
+    self_text: str,
+    deepseek: Any | None = None,
+) -> str:
+    """Playful, over-the-top comedic roast when a non-exempt mod invokes `!a` on their own message."""
+    if deepseek is not None and getattr(deepseek, "enabled", False):
+        sys_prompt = (
+            "A server moderator just hilariously invoked you (`!a`) on THEIR OWN message in chat. "
+            "Reply with a sharp, over-the-top, brutally sarcastic 1-2 sentence comedic roast mocking them for "
+            "calling a bot on their own post (and riffing on what they wrote if funny).\n"
+            "STRICT SAFETY RULES: Keep it purely playful comedic banter — NO slurs, NO hate speech, "
+            "NO threats, NO self-harm, NO personal attacks on protected traits. Under 220 characters."
+        )
+        try:
+            out = await deepseek._chat(
+                sys_prompt,
+                f"Moderator `{author_name}` invoked !a on their own message:\n{self_text[:300]}",
+                max_tokens=600,
+                timeout=15.0,
+            )
+            if out and out.strip():
+                return out.strip()
+        except Exception as exc:
+            logger.warning("Self-roast DeepSeek call failed, using fallback: %s", exc)
+    idx = abs(hash((author_name, self_text))) % len(_SELF_ROAST_FALLBACKS)
+    return _SELF_ROAST_FALLBACKS[idx]
 
 # Built-in default macros. Any slug can be overridden or extended live in SQLite
 # via `!a set <slug> <text>` without redeploying the bot.
