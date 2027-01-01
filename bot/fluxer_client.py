@@ -328,14 +328,26 @@ class FluxerClient:
         self._channel_cache.pop(channel_id, None)
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
-        """Send a request, waiting once when Fluxer asks the bot to slow down."""
+        """Send a request, respecting Fluxer rate limits (header or JSON `retry_after`)."""
         resp = await self._http.request(method, path, **kwargs)
-        if resp.status_code == 429:
-            try:
-                wait = float(resp.headers.get("Retry-After", "1"))
-            except ValueError:
-                wait = 1.0
-            await asyncio.sleep(min(max(wait, 0.2), 15.0))
+        for _ in range(3):
+            if resp.status_code != 429:
+                break
+            wait = 0.5
+            hdr = resp.headers.get("Retry-After")
+            if hdr:
+                try:
+                    wait = float(hdr)
+                except ValueError:
+                    pass
+            else:
+                try:
+                    body = resp.json()
+                    if isinstance(body, dict) and body.get("retry_after") is not None:
+                        wait = float(body["retry_after"])
+                except Exception:
+                    pass
+            await asyncio.sleep(min(max(wait + 0.05, 0.15), 15.0))
             resp = await self._http.request(method, path, **kwargs)
         return resp
 

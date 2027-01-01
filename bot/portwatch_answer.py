@@ -1758,12 +1758,14 @@ def _build_answer_guild_tools(fluxer: Any, guild_id: str) -> tuple[list[dict[str
             method_used = "search_messages"
 
             if hasattr(fluxer, "search_messages") and pub_ids:
-                sem = asyncio.Semaphore(5)
+                sem = asyncio.Semaphore(2)
 
                 async def _scan_one_staff(uid: str) -> int:
                     scanned = 0
                     async with sem:
                         for page in range(1, pages_per_staff + 1):
+                            if page > 1:
+                                await asyncio.sleep(0.15)
                             res = await fluxer.search_messages(
                                 guild_id,
                                 author_ids=[uid],
