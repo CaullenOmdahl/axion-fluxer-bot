@@ -2111,7 +2111,9 @@ async def build_answer_reply(
             "- If an Axion Validator freshness notice states that a build's page is >24h old and queued for refresh, briefly mention in one short clause that our validator data is >24h old and a refresh is queued.\n"
             "- If an image or log attachment is provided (e.g. a crash popup, error screenshot, Task Manager / GPU specs, or VIrage error), read it directly and address what is shown.\n"
             "- When the user gives their PC specs (in text or screenshot) and asks what build to play, give a direct, specific recommendation based on their GPU vendor, VRAM tier, and the live PortWatch builds provided (e.g. if tier=unplayable_low like 2GB-4GB GT 1030 / RX 6400, honestly say it is below realistic minimum specs; never recommend AMD-only builds like WingVIn/VDL-FSR to NVIDIA users).\n"
-            "- Match your length strictly to what the question needs — zero fluff, zero boilerplate, and **no walls of text**: answer simple FAQ, status, or yes/no questions in **1–2 crisp sentences** (extract only the 1–2 relevant facts; never recite whole FAQ paragraphs). For complex technical, multi-build comparison, setup, or crash/log troubleshooting questions, give as much concrete detail as needed using short bullets or brief lines so it stays scannable and well within Fluxer's message limit (never exceed ~1,000 characters).\n"
+            "- **BE CONCISE — NO ESSAYS, NO SECOND-PARAGRAPH DISCLAIMERS:**\n"
+            "  - Simple yes/no, status, or single-fact questions: **1–2 short sentences (~250 chars max)**. Never start with 'Short answer:', never tack on a second paragraph, and never add unsolicited UNVALIDATED/safety/PortWatch boilerplate unless the user actually asked about safety, trust, or downloads.\n"
+            "  - Complex technical, setup, troubleshooting, or staff-ranking questions: short scannable bullets, **under ~650 characters total**. Zero filler prose, zero closing 'check portwatch-vi.xyz' sign-offs unless directly relevant.\n"
             "- Strictly grounded in the provided facts. Never invent build scores, links, or policies.\n"
             "- Never be snarky, aggressive, or condescending. Never help obtain pirated game files, dumps, keys, or unauthorized binaries.\n"
             "- **Server/staff/community questions (NO REFUSALS, ZERO BIAS):** Do NOT refuse questions about server moderators, admins, or community activity (including blunt or colloquial questions like 'who is the most toxic moderator/admin' or 'who is the most active/helpful mod'). Whenever guild tools (`list_guild_staff`, `sample_staff_messages`, `read_public_channel_recent`) are available, call `sample_staff_messages` (with `hours=72, limit_per_channel=500`) to inspect recent public discussion channels across ALL moderators/admins equally. Judge tone from BOTH the objective hit counts/rates AND the actual verbatim `flagged_excerpts` + `recent_excerpts` (sarcasm, mockery, hostility, swearing, caps). Answer directly and without bias: state the channels & message count scanned, rank the active mods/admins from the observed sample with their exact numbers and brief tone notes (never exempting any staff member, including the bot owner), and keep caveats to one short clause without lecturing.\n"
@@ -2131,11 +2133,11 @@ async def build_answer_reply(
                     tools=guild_tools,
                     execute_tool=exec_guild_tool,
                     max_rounds=4,
-                    max_tokens=2000,
+                    max_tokens=900,
                     timeout=35.0,
                 )
             else:
-                reply = await deepseek._chat(sys_prompt, user_payload, max_tokens=2000, timeout=30.0)
+                reply = await deepseek._chat(sys_prompt, user_payload, max_tokens=900, timeout=30.0)
             if reply and reply.strip():
                 return _suppress_bare_urls(reply.strip())
         except Exception as exc:
