@@ -495,7 +495,8 @@ class AxionBot:
         if target_author.get("bot"):
             return
         q_text = str(target.get("content") or "").strip()
-        if not q_text:
+        target_attachments = [a for a in (target.get("attachments") or []) if isinstance(a, dict)]
+        if not q_text and not target_attachments:
             return
         target_author_id = str(target_author.get("id") or "")
         target_author_name = str(target_author.get("username") or "")
@@ -521,6 +522,8 @@ class AxionBot:
         reply_text = await build_answer_reply(
             question_text=q_text,
             context_lines=ctx_lines[-3:],
+            raw_attachments=target_attachments,
+            fluxer=self.fluxer,
             pw_cache=self.pw_feeds,
             memory=self.memory,
             provenance=self.provenance,
@@ -1180,14 +1183,17 @@ class AxionBot:
                 target_msg_id = str((ref_msg or {}).get("id") or (ref_obj or {}).get("message_id") or "")
                 target_text = str((ref_msg or {}).get("content") or "").strip()
                 target_author_id = str(((ref_msg or {}).get("author") or {}).get("id") or "")
+                target_attachments = [a for a in ((ref_msg or {}).get("attachments") or []) if isinstance(a, dict)]
 
-                if target_msg_id and (not target_text or not target_author_id):
+                if target_msg_id and (not target_text or not target_author_id or not target_attachments):
                     fetched = await self.fluxer.read(f"/channels/{channel_id}/messages/{target_msg_id}")
                     if isinstance(fetched, dict):
                         if not target_text:
                             target_text = str(fetched.get("content") or "").strip()
                         if not target_author_id:
                             target_author_id = str((fetched.get("author") or {}).get("id") or "")
+                        if not target_attachments:
+                            target_attachments = [a for a in (fetched.get("attachments") or []) if isinstance(a, dict)]
 
                 # Easter egg: if a non-exempt moderator invokes `!a` on their own message, roast them.
                 if target_msg_id and target_author_id == author_id and not is_roast_exempt(author_name):
@@ -1227,6 +1233,8 @@ class AxionBot:
                     slug=parsed_ans.slug,
                     question_text=question_text,
                     context_lines=ctx_lines[-3:],
+                    raw_attachments=target_attachments,
+                    fluxer=self.fluxer,
                     pw_cache=self.pw_feeds,
                     memory=self.memory,
                     provenance=self.provenance,

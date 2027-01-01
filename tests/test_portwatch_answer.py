@@ -339,6 +339,37 @@ class PortWatchAnswerTests(unittest.TestCase):
         roast = asyncio.run(build_self_invoke_roast("Holo143", "what build do i play", deepseek=None))
         self.assertTrue(len(roast) > 20)
 
+    def test_answer_reads_attached_screenshot(self) -> None:
+        class _FakeFluxer:
+            async def download_attachment(self, att: dict, **kwargs):
+                # Minimal valid PNG header bytes
+                return (b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png")
+
+        captured: list = []
+
+        class _FakeVisionDeepSeek:
+            enabled = True
+
+            async def _chat(self, sys_prompt: str, user_content, **kwargs) -> str:
+                captured.append(user_content)
+                return "That screenshot shows a Vulkan out-of-memory error; try a Series S target."
+
+        cache = _sample_pw_cache()
+        out = asyncio.run(
+            build_answer_reply(
+                question_text="",
+                raw_attachments=[{"filename": "crash.png", "url": "https://cdn.example/crash.png", "content_type": "image/png", "size": 40}],
+                fluxer=_FakeFluxer(),
+                pw_cache=cache,
+                deepseek=_FakeVisionDeepSeek(),
+            )
+        )
+        self.assertIn("Vulkan out-of-memory", out)
+        self.assertEqual(len(captured), 1)
+        self.assertIsInstance(captured[0], list)
+        self.assertEqual(captured[0][1]["type"], "image_url")
+        self.assertTrue(captured[0][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
 
 if __name__ == "__main__":
     unittest.main()

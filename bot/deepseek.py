@@ -192,7 +192,7 @@ class DeepSeekClient:
     async def _chat(
         self,
         system_prompt: str,
-        user_content: str,
+        user_content: str | list[dict[str, Any]],
         *,
         json_mode: bool = False,
         max_tokens: int = 350,
@@ -227,6 +227,12 @@ class DeepSeekClient:
                     json=payload,
                     timeout=req_timeout,
                 )
+                if resp.status_code in (400, 422) and isinstance(user_content, list):
+                    logger.warning("DeepSeek _chat rejected multimodal input (HTTP %s); retrying text-only", resp.status_code)
+                    text_only = "\n".join(str(p.get("text") or "") for p in user_content if isinstance(p, dict) and p.get("type") == "text")
+                    payload["messages"][1]["content"] = text_only
+                    user_content = text_only
+                    continue
                 if resp.status_code != 429 and resp.status_code < 500:
                     break
                 problem = f"HTTP {resp.status_code}"
