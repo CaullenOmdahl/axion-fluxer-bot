@@ -944,3 +944,186 @@ class ProvenanceStore:
             return out
 
         return self.run_read_provenance(_ro)
+
+    def load_pairwise_shared_files(
+        self,
+        target_repo_id: str,
+        peer_repo_id: str,
+        *,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        """Return forensic file-level overlap evidence between `target_repo_id` and `peer_repo_id`.
+
+        Zero raw source code is returned — strictly file paths, match types (`blob_exact` or
+        `kgram_dual`), token counts, match percentages, and verifiable 12-char git blob SHAs.
+        """
+        from .constants import FP_VERSION, is_denom_source_path
+        from .fingerprint import interval_length, match_colinear_spans, merge_intervals, unpack_spans
+
+        # Expand peer_repo_id across any `repo_relocations` aliases so merged slices show all matches.
+        peer_ids: set[str] = {peer_repo_id}
+        try:
+            with self._write_lock:
+                rel_rows = self._mem_conn.execute("SELECT from_repo_key, to_repo_key FROM repo_relocations").fetchall()
+            adj: dict[str, set[str]] = {}
+            for src, dst in rel_rows:
+                a, b = str(src).strip(), str(dst).strip()
+                if a and b:
+                    adj.setdefault(a, set()).add(b)
+                    adj.setdefault(b, set()).add(a)
+                    adj.setdefault(a.lower(), set()).add(b.lower())
+                    adj.setdefault(b.lower(), set()).add(a.lower())
+            stack = [peer_repo_id, peer_repo_id.lower()]
+            visited: set[str] = set()
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                peer_ids.add(cur)
+                stack.extend(adj.get(cur, ()))
+        except sqlite3.OperationalError:
+            pass
+
+        def _ro(p: sqlite3.Connection) -> dict[str, Any]:
+            th = p.execute(
+                "SELECT oid_algo, head_sha FROM repo_commit_heads WHERE repo_id = ? ORDER BY is_default_branch DESC, observed_at DESC LIMIT 1",
+                (target_repo_id,),
+            ).fetchone()
+            if th is None:
+                return {"target_repo_id": target_repo_id, "peer_repo_id": peer_repo_id, "exact_count": 0, "files": []}
+            t_algo, t_head = str(th[0]), str(th[1])
+
+            # Resolve active head(s) for peer_ids
+            q_pids = ",".join("?" * len(peer_ids))
+            p_heads = p.execute(
+                f"SELECT repo_id, oid_algo, head_sha FROM repo_commit_heads WHERE repo_id IN ({q_pids}) ORDER BY is_default_branch DESC, observed_at DESC",
+                list(peer_ids),
+            ).fetchall()
+            active_peers: dict[str, tuple[str, str]] = {}
+            for pr_id, pr_algo, pr_sha in p_heads:
+                s_pr = str(pr_id)
+                if s_pr not in active_peers:
+                    active_peers[s_pr] = (str(pr_algo), str(pr_sha))
+            if not active_peers:
+                return {"target_repo_id": target_repo_id, "peer_repo_id": peer_repo_id, "exact_count": 0, "files": []}
+
+            # 1. Exact blob_sha matches (single fast SQL join, deduplicated by target path)
+            exact_by_tpath: dict[str, dict[str, Any]] = {}
+            for pr_id, (pr_algo, pr_sha) in active_peers.items():
+                rows = p.execute(
+                    """
+                    SELECT bo1.path, bo2.path, bo1.blob_sha, b.token_count
+                    FROM blob_occurrences bo1
+                    JOIN blob_occurrences bo2
+                      ON bo2.oid_algo = bo1.oid_algo AND bo2.blob_sha = bo1.blob_sha
+                    JOIN blobs b
+                      ON b.oid_algo = bo1.oid_algo AND b.blob_sha = bo1.blob_sha AND b.fp_version = ?
+                    WHERE bo1.repo_id = ? AND bo1.oid_algo = ? AND bo1.commit_sha = ?
+                      AND bo2.repo_id = ? AND bo2.oid_algo = ? AND bo2.commit_sha = ?
+                      AND b.token_count > 0
+                    ORDER BY b.token_count DESC
+                    """,
+                    (FP_VERSION, target_repo_id, t_algo, t_head, pr_id, pr_algo, pr_sha),
+                ).fetchall()
+                for tp, pp, bsha, tok in rows:
+                    tp_s, pp_s = str(tp), str(pp)
+                    if not is_denom_source_path(tp_s):
+                        continue
+                    tok_i = int(tok)
+                    prev = exact_by_tpath.get(tp_s)
+                    if prev is None or tok_i > prev["matched_tokens"]:
+                        exact_by_tpath[tp_s] = {
+                            "target_path": tp_s,
+                            "peer_path": pp_s,
+                            "match_type": "blob_exact",
+                            "matched_tokens": tok_i,
+                            "target_tokens": tok_i,
+                            "matched_pct": 100.0,
+                            "blob_sha": str(bsha)[:12],
+                        }
+
+            results = sorted(exact_by_tpath.values(), key=lambda x: (-x["matched_tokens"], x["target_path"]))
+            exact_count = len(results)
+
+            # 2. If fewer than `limit` exact matches, check top non-exact k-gram matches (bounded for <80ms latency)
+            if len(results) < limit:
+                peer_blobs: list[tuple[str, str, Any, Any]] = []
+                seen_p_shas: set[str] = set()
+                for pr_id, (pr_algo, pr_sha) in active_peers.items():
+                    for pp, bsha, raw_b, norm_b in p.execute(
+                        """
+                        SELECT bo.path, bo.blob_sha, b.raw_winnow_spans, b.norm_winnow_spans
+                        FROM blob_occurrences bo
+                        JOIN blobs b ON b.oid_algo = bo.oid_algo AND b.blob_sha = bo.blob_sha AND b.fp_version = ?
+                        WHERE bo.repo_id = ? AND bo.oid_algo = ? AND bo.commit_sha = ? AND b.token_count >= 40
+                        ORDER BY b.token_count DESC
+                        LIMIT 120
+                        """,
+                        (FP_VERSION, pr_id, pr_algo, pr_sha),
+                    ).fetchall():
+                        bs = str(bsha)
+                        if bs in seen_p_shas or not is_denom_source_path(str(pp)):
+                            continue
+                        seen_p_shas.add(bs)
+                        peer_blobs.append((str(pp), bs, unpack_spans(raw_b), unpack_spans(norm_b)))
+
+                if peer_blobs:
+                    # Index peer blobs by basename / tail for fast pairing, plus top-30 fallback
+                    by_base: dict[str, list[tuple[str, str, Any, Any]]] = {}
+                    for pb in peer_blobs:
+                        base = pb[0].rsplit("/", 1)[-1].lower()
+                        by_base.setdefault(base, []).append(pb)
+
+                    kgram_hits: list[dict[str, Any]] = []
+                    for tp, bsha, tok, raw_b, norm_b in p.execute(
+                        """
+                        SELECT bo.path, bo.blob_sha, b.token_count, b.raw_winnow_spans, b.norm_winnow_spans
+                        FROM blob_occurrences bo
+                        JOIN blobs b ON b.oid_algo = bo.oid_algo AND b.blob_sha = bo.blob_sha AND b.fp_version = ?
+                        WHERE bo.repo_id = ? AND bo.oid_algo = ? AND bo.commit_sha = ? AND b.token_count >= 40
+                        ORDER BY b.token_count DESC
+                        LIMIT 80
+                        """,
+                        (FP_VERSION, target_repo_id, t_algo, t_head),
+                    ).fetchall():
+                        tp_s = str(tp)
+                        if tp_s in exact_by_tpath or not is_denom_source_path(tp_s):
+                            continue
+                        tok_i = int(tok)
+                        t_raw = unpack_spans(raw_b)
+                        t_norm = unpack_spans(norm_b)
+                        base = tp_s.rsplit("/", 1)[-1].lower()
+                        cands = by_base.get(base) or peer_blobs[:25]
+                        best_len = 0
+                        best_pp = ""
+                        for pp_s, _pb_sha, p_raw, p_norm in cands[:12]:
+                            iv = merge_intervals(
+                                match_colinear_spans(t_raw, p_raw) + match_colinear_spans(t_norm, p_norm),
+                                max_len=tok_i,
+                            )
+                            mlen = interval_length(iv)
+                            if mlen > best_len:
+                                best_len = mlen
+                                best_pp = pp_s
+                        if best_len >= 40 and (100.0 * best_len / tok_i) >= 10.0:
+                            kgram_hits.append({
+                                "target_path": tp_s,
+                                "peer_path": best_pp,
+                                "match_type": "kgram_dual",
+                                "matched_tokens": best_len,
+                                "target_tokens": tok_i,
+                                "matched_pct": round(100.0 * best_len / tok_i, 1),
+                                "blob_sha": str(bsha)[:12],
+                            })
+                    kgram_hits.sort(key=lambda x: (-x["matched_tokens"], x["target_path"]))
+                    results.extend(kgram_hits[: max(0, limit - len(results))])
+
+            return {
+                "target_repo_id": target_repo_id,
+                "peer_repo_id": peer_repo_id,
+                "exact_count": exact_count,
+                "files": results[:limit],
+            }
+
+        return self.run_read_provenance(_ro)

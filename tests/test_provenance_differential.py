@@ -1063,3 +1063,51 @@ def test_commit_dag_identifies_fork_parent_over_lateral_overlap(tmp_path: Path) 
         assert rep.dag_shared_commits == 2
     finally:
         store.close()
+
+
+def test_third_party_sdk_paths_excluded_and_pairwise_forensic_files(tmp_path: Path) -> None:
+    """Third-party SDK headers/dirs (NIS, FSR, ImGui, stb) are excluded from denom, and pairwise forensic lookup returns exact files."""
+    from bot.provenance.constants import is_denom_source_path
+
+    assert not is_denom_source_path("crates/leonida-gpu/src/nis/NIS_Scaler.h")
+    assert not is_denom_source_path("src/fsr2/ffx_fsr2.cpp")
+    assert not is_denom_source_path("src/imgui/imgui_draw.cpp")
+    assert not is_denom_source_path("src/stb_image.h")
+    assert is_denom_source_path("crates/boxon-formats/src/xma/tables.rs")
+
+    mem_path = str(tmp_path / "mem.db")
+    prov_path = str(tmp_path / "prov.db")
+    store = ProvenanceStore(mem_path, prov_path)
+    try:
+        shared = _sample_gpu_rust("shared_xma", "")
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/a/upstream",
+            display_repo="a/upstream",
+            host="github.com",
+            url="https://github.com/a/upstream",
+            branch="main",
+            head_sha="a" * 40,
+            files={"crates/up/src/xma.rs": shared, "src/nis/NIS_Scaler.h": shared},
+            observed_at=1767200100,
+        )
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/b/fork",
+            display_repo="b/fork",
+            host="github.com",
+            url="https://github.com/b/fork",
+            branch="main",
+            head_sha="b" * 40,
+            files={"crates/fork/src/xma.rs": shared, "src/nis/NIS_Scaler.h": shared},
+            observed_at=1767200100,
+        )
+        ev = store.load_pairwise_shared_files("github.com/b/fork", "github.com/a/upstream")
+        assert ev["exact_count"] == 1
+        assert len(ev["files"]) == 1
+        assert ev["files"][0]["target_path"] == "crates/fork/src/xma.rs"
+        assert ev["files"][0]["peer_path"] == "crates/up/src/xma.rs"
+        assert ev["files"][0]["match_type"] == "blob_exact"
+        assert len(ev["files"][0]["blob_sha"]) == 12
+    finally:
+        store.close()

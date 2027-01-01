@@ -1769,6 +1769,28 @@ def handle_request(
             extra_headers={"Access-Control-Allow-Origin": "*"},
         )
 
+    if path == "/api/builds/overlap":
+        raw_repo = unquote((query.get("repo") or [""])[0]).strip()
+        raw_peer = unquote((query.get("peer") or [""])[0]).strip()
+        if not raw_repo or not raw_peer:
+            return as_json(400, "Bad Request", b'{"error":"Missing repo or peer parameter"}')
+        if provenance is None:
+            return as_json(200, "OK", json.dumps({"target_repo_id": raw_repo, "peer_repo_id": raw_peer, "exact_count": 0, "files": []}).encode("utf-8"))
+        from .provenance.constants import canonical_repo_id
+        entry = memory.get_ledger_entry(memory._norm_repo_key(raw_repo))
+        if entry is not None:
+            target_cid = canonical_repo_id(entry.host or "", entry.display_repo or entry.repo_key, url=entry.url or "")
+        else:
+            target_cid = canonical_repo_id("", raw_repo)
+        data = provenance.load_pairwise_shared_files(target_cid, raw_peer, limit=25)
+        return as_json(
+            200,
+            "OK",
+            json.dumps(data, separators=(",", ":")).encode("utf-8"),
+            cache_control=_REVALIDATE,
+            extra_headers={"Access-Control-Allow-Origin": "*"},
+        )
+
     if path == "/api/lineage":
         payload = build_lineage_api_payload(memory, provenance=provenance)
         return as_json(
@@ -3492,6 +3514,19 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .comp-role.horiz { border-color: var(--signal); color: var(--ink); }
     .dna-track { height: 7px; width: 100%; border-radius: 99px; background: var(--ground); border: 1px solid var(--rule); overflow: hidden; }
     .dna-fill { display: block; height: 100%; border-radius: 99px; }
+    .forensic-drawer {
+      margin-top: 8px; padding: 8px 10px; border-radius: 5px; background: var(--ground);
+      border: 1px solid var(--rule); font-size: 0.74rem; color: var(--muted); overflow-x: auto;
+    }
+    .forensic-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--ink); font-weight: 600; }
+    .forensic-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; }
+    .forensic-item {
+      display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+      padding: 3px 0; border-top: 1px solid var(--rule-soft); font-family: var(--mono); font-size: 0.7rem;
+    }
+    .forensic-paths { min-width: 0; overflow-wrap: anywhere; color: var(--ink); }
+    .forensic-peer { color: var(--muted); display: block; }
+    .forensic-meta { flex: 0 0 auto; white-space: nowrap; color: var(--muted); }
     .comp-note { font-size: 0.76rem; color: var(--muted); margin: 10px 0 0; }
     @media (max-width: 560px) { .comp-box { grid-template-columns: 1fr; justify-items: center; } .comp-meta { width: 100%; } }
     .item-card {
@@ -4205,6 +4240,49 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         el.addEventListener("focus", () => activate(idx));
         el.addEventListener("mouseleave", reset);
         el.addEventListener("blur", reset);
+      });
+      // Forensic row click: clicking anywhere on a peer row (outside the repo-name link)
+      // expands an inline file-level evidence drawer from `/api/builds/overlap`.
+      const overlapCache = new Map();
+      rows.forEach((row) => {
+        const idx = Number(row.dataset.idx);
+        const s = slices[idx];
+        if (!s || !s.id || s.id === "original" || s.id === "minor_shared" || s.id === "backbone_self") return;
+        row.title = "Click row to inspect shared files · click repo name to open report";
+        row.addEventListener("click", async (ev) => {
+          if (ev.target && ev.target.closest && ev.target.closest("a.comp-link")) return;
+          const existing = row.querySelector(".forensic-drawer");
+          if (existing) { existing.remove(); return; }
+          const drawer = document.createElement("div");
+          drawer.className = "forensic-drawer";
+          drawer.textContent = "Loading shared file evidence…";
+          row.appendChild(drawer);
+          try {
+            let data = overlapCache.get(s.id);
+            if (!data) {
+              const url = `/api/builds/overlap?repo=${encodeURIComponent(d.repo_key || "")}&peer=${encodeURIComponent(s.id)}`;
+              const resp = await fetch(url, { cache: "no-store" });
+              data = await resp.json();
+              overlapCache.set(s.id, data);
+            }
+            const files = Array.isArray(data.files) ? data.files : [];
+            if (!files.length) {
+              drawer.innerHTML = `<div class="forensic-head"><span>Shared file evidence (${esc(s.label)})</span></div><div>Matched via archived v1 line fingerprints or k-gram spans (no active blob-index pair on default head).</div>`;
+              return;
+            }
+            const items = files.map((f) => {
+              const tag = f.match_type === "blob_exact" ? "Exact SHA" : `K-gram ${esc(f.matched_pct)}%`;
+              const samePath = f.target_path === f.peer_path;
+              return `<li class="forensic-item">
+                <div class="forensic-paths">${esc(f.target_path)}${samePath ? "" : `<span class="forensic-peer">↔ ${esc(f.peer_path)}</span>`}</div>
+                <div class="forensic-meta">${tag} · ${esc(f.matched_tokens)} tok · <code>${esc(f.blob_sha)}</code></div>
+              </li>`;
+            }).join("");
+            drawer.innerHTML = `<div class="forensic-head"><span>Forensic overlap with ${esc(s.label)}</span><span>${esc(files.length)} top file(s) · ${esc(data.exact_count || 0)} exact SHA</span></div><ul class="forensic-list">${items}</ul>`;
+          } catch (_err) {
+            drawer.textContent = "Could not load shared file evidence.";
+          }
+        });
       });
     }
 

@@ -68,7 +68,13 @@ SHADER_SOURCE_EXTS: frozenset[str] = frozenset({
 })
 
 VENDORED_DIR_RE = re.compile(
-    r"(?:^|/)(?:third[_-]?party|3rd[_-]?party|vendor(?:ed)?|external|extern|deps|submodules|node_modules|target|dist|build)/",
+    r"(?:^|/)(?:third[_-]?party|3rd[_-]?party|vendor(?:ed)?|external|extern|deps|submodules|node_modules|target|dist|build|"
+    r"nis|fsr|fsr2|fsr3|fidelityfx|dlss|xess|imgui|opus(?:-[0-9.]+)?|celt|spirv-cross|directx-headers)/",
+    re.IGNORECASE,
+)
+THIRD_PARTY_SDK_FILE_RE = re.compile(
+    r"(?:^|/)(?:nis_scaler\.h|ffx_[a-z0-9_]+\.[ch](?:pp)?|imgui(?:_[a-z0-9_]+)?\.(?:cpp|h)|imstb_[a-z0-9_]+\.h|"
+    r"stb_[a-z0-9_]+\.h|miniz\.[ch]|lz4(?:hc)?\.[ch]|xxhash\.[ch]|zstd[a-z0-9_]*\.[ch])$",
     re.IGNORECASE,
 )
 REPLACEMENT_OVERLAP_DIR_RE = re.compile(
@@ -94,7 +100,12 @@ def is_denom_source_path(path: str) -> bool:
     ext = base[dot:] if dot >= 0 else ""
     if ext not in FINGERPRINT_SOURCE_EXTS or ext in SHADER_SOURCE_EXTS:
         return False
-    if VENDORED_DIR_RE.search(low) or REPLACEMENT_OVERLAP_DIR_RE.search(low) or NON_RUNTIME_PATH_RE.search(low):
+    if (
+        VENDORED_DIR_RE.search(low)
+        or THIRD_PARTY_SDK_FILE_RE.search(low)
+        or REPLACEMENT_OVERLAP_DIR_RE.search(low)
+        or NON_RUNTIME_PATH_RE.search(low)
+    ):
         return False
     return True
 
