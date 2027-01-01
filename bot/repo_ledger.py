@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .repo_validator import _validation_report_from_dict, parse_validate_args
+from .source_sanitize import sanitize_chat_sources, strip_repo_source_label
 
 logger = logging.getLogger("axion.repo_ledger")
 
@@ -667,11 +668,11 @@ def format_ledger_list_embed(
         lines: list[str] = []
         for e in entries[:25]:
             badge = _STATUS_BADGE.get(e.status, e.status)
-            label = f"[`{e.repo_key}`]({e.url})" if e.url else f"`{e.repo_key}`"
+            label = f"`{strip_repo_source_label(e.display_repo or e.repo_key)}`"
             line = f"• {label} — {badge} · {_fmt_scores(e)} · {_fmt_age(e.last_validated_at)}"
             outs = relocations.get(e.repo_key) or []
             if outs:
-                dests = ", ".join(f"`{edge.to_repo_key}` ({edge.reason})" for edge in outs[:2])
+                dests = ", ".join(f"`{strip_repo_source_label(edge.to_repo_key)}` ({edge.reason})" for edge in outs[:2])
                 line += f"\n  ↳ relocated → {dests}"
             lines.append(line)
         if len(entries) > 25:
@@ -708,28 +709,28 @@ def format_ledger_entry_embed(
         },
     ]
     if entry.notes:
-        fields.append({"name": "Notes", "value": entry.notes[:1000], "inline": False})
+        fields.append({"name": "Notes", "value": sanitize_chat_sources(entry.notes)[:1000], "inline": False})
     if predecessors:
         prev_lines = []
         for edge, prev_entry in predecessors[:10]:
             extra = f" ({_STATUS_BADGE.get(prev_entry.status, prev_entry.status)}, {_fmt_scores(prev_entry)})" if prev_entry else ""
-            prev_lines.append(f"• `{edge.from_repo_key}` — *{edge.reason}*{extra}")
+            prev_lines.append(f"• `{strip_repo_source_label(edge.from_repo_key)}` — *{edge.reason}*{extra}")
         fields.append({"name": "Prior Location(s) / Relocated From", "value": "\n".join(prev_lines)[:1024], "inline": False})
     if successors:
         next_lines = []
         for edge, next_entry in successors[:10]:
             extra = f" ({_STATUS_BADGE.get(next_entry.status, next_entry.status)}, {_fmt_scores(next_entry)})" if next_entry else ""
-            next_lines.append(f"• `{edge.to_repo_key}` — *{edge.reason}*{extra}")
+            next_lines.append(f"• `{strip_repo_source_label(edge.to_repo_key)}` — *{edge.reason}*{extra}")
         fields.append({"name": "New Location(s) / Relocated To", "value": "\n".join(next_lines)[:1024], "inline": False})
 
+    clean_title = strip_repo_source_label(entry.display_repo or entry.repo_key)
     return {
         "author": {"name": "Axion Validator Ledger"},
-        "title": f"{entry.display_repo} ({entry.host})",
-        "url": entry.url or None,
+        "title": clean_title,
         "color": 0xE74C3C if entry.status == "dmca_removed" else (0xF39C12 if entry.status == "relocated" else 0x2ECC71),
         "fields": fields,
         "timestamp": datetime.fromtimestamp(time.time(), tz=timezone.utc).isoformat(),
-        "footer": {"text": f"Key: {entry.repo_key}"},
+        "footer": {"text": f"Build: {clean_title}"},
     }
 
 

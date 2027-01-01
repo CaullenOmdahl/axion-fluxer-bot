@@ -743,6 +743,86 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertIn("Mandy", captured[0])
         self.assertIn("Keyboard and mouse works out of the box", captured[0])
 
+    def test_chat_outputs_strip_all_source_hosts_and_direct_repo_urls(self) -> None:
+        from bot.repo_validator import ValidationReport, format_lineage_embed, format_validation_embed, format_validation_short
+        from bot.source_sanitize import sanitize_chat_sources, sanitize_embed_sources, strip_repo_source_label
+
+        self.assertEqual(strip_repo_source_label("git.gtahub.st/skodar/cointosser"), "skodar/cointosser")
+        self.assertEqual(strip_repo_source_label("https://codefloe.com/ClemEsBot1/vodka-continued"), "ClemEsBot1/vodka-continued")
+        self.assertEqual(strip_repo_source_label("https://github.com/shadder6/SHADDER"), "shadder6/SHADDER")
+        self.assertEqual(strip_repo_source_label("WingVIn (rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho)"), "WingVIn")
+        self.assertEqual(strip_repo_source_label("rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b"), "PengVIn")
+
+        cleaned = sanitize_chat_sources(
+            "Check https://github.com/shadder6/SHADDER and git.gtahub.st/skodar/cointosser and "
+            "[vodka](https://codefloe.com/ClemEsBot1/vodka-continued). "
+            "Precedent: [dmca](https://github.com/github/dmca/blob/master/2026/12/2026-12-22-take-two.md). "
+            "Report: https://builds.dumawtf.com/report/github.com/shadder6/shadder"
+        )
+        self.assertIn("shadder6/SHADDER", cleaned)
+        self.assertIn("skodar/cointosser", cleaned)
+        self.assertIn("github.com/github/dmca/", cleaned)
+        self.assertIn("[Axion report](<https://builds.dumawtf.com/report/github.com/shadder6/shadder>)", cleaned)
+        self.assertNotIn("https://github.com/shadder6", cleaned)
+        self.assertNotIn("codefloe.com", cleaned)
+        self.assertNotIn("git.gtahub.st", cleaned)
+
+        # Validation embed never sets `url` to GitHub/Codefloe/gtahub
+        rep = ValidationReport(
+            repo="shadder6/SHADDER",
+            host="github.com",
+            url="https://github.com/shadder6/SHADDER",
+            default_branch="main",
+            license_spdx="GPL-3.0",
+            files_scanned=100,
+            tree_entries=100,
+        )
+        emb = format_validation_embed(rep)
+        self.assertNotIn("url", emb)
+        short = format_validation_short(rep, report_url="https://builds.dumawtf.com/report/github.com/shadder6/shadder")
+        self.assertEqual(short.get("url"), "https://builds.dumawtf.com/report/github.com/shadder6/shadder")
+
+        # Lineage embed strips git.gtahub.st / git.larpcity.xyz and merges duplicate larpcity/larp slices
+        lin = format_lineage_embed(
+            {
+                "repo_id": "github.com/shadder6/shadder",
+                "denom_tokens": 1000,
+                "novel_tokens": 100,
+                "novel_pct": 10.0,
+                "lineage_state": "indeterminate_co_origin",
+                "primary_parent_repo_id": "git.gtahub.st/skodar/cointosser",
+                "slices": [
+                    {"id": "original", "role": "original", "tokens": 100, "pct": 10.0},
+                    {"id": "git.gtahub.st/skodar/cointosser", "label": "git.gtahub.st/skodar/cointosser", "role": "co_origin", "tokens": 500, "pct": 50.0},
+                    {"id": "github.com/larpcity/larp", "label": "github.com/larpcity/larp", "role": "co_origin", "tokens": 300, "pct": 30.0},
+                    {"id": "git.larpcity.xyz/larpcity/larp", "label": "git.larpcity.xyz/larpcity/larp", "role": "co_origin", "tokens": 100, "pct": 10.0},
+                ],
+            },
+            display_repo="shadder6/SHADDER",
+            repo_url="https://github.com/shadder6/SHADDER",
+            report_url="https://builds.dumawtf.com/report/github.com/shadder6/shadder",
+        )
+        comp_val = lin["fields"][0]["value"]
+        self.assertNotIn("git.gtahub.st", comp_val)
+        self.assertNotIn("git.larpcity.xyz", comp_val)
+        self.assertIn("**skodar/cointosser**", comp_val)
+        self.assertIn("**larpcity/larp**", comp_val)
+        self.assertEqual(comp_val.count("**larpcity/larp**"), 1)
+        self.assertIn("40.0%", comp_val)
+        self.assertNotIn("git.gtahub.st", lin["description"])
+
+        # sanitize_embed_sources strips legacy embed `url` pointing to github/codefloe/gtahub
+        legacy = sanitize_embed_sources(
+            {
+                "title": "WingVIn (rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho) (main)",
+                "url": "https://app.radicle.xyz/nodes/oak.radicle.garden/rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho",
+                "fields": [{"name": "Full Report", "value": "[View full audit report](https://builds.dumawtf.com/report/rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho)"}],
+            },
+            report_url="https://builds.dumawtf.com/report/rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho",
+        )
+        self.assertEqual(legacy["title"], "WingVIn (main)")
+        self.assertEqual(legacy["url"], "https://builds.dumawtf.com/report/rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho")
+
 
 if __name__ == "__main__":
     unittest.main()

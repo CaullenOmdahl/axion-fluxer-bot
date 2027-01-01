@@ -151,11 +151,18 @@ class TestRepoLedger(unittest.TestCase):
             "github.com/old/proj",
         ])
 
-        # Embeds format cleanly
+        # Embeds format cleanly and strip all git host prefixes / source URLs
         list_embed = format_ledger_list_embed(self.mem.list_ledger_entries(), self.mem.list_relocations_map())
-        self.assertIn("github.com/old/proj", list_embed["description"])
+        self.assertIn("`old/proj`", list_embed["description"])
+        self.assertIn("`new/proj`", list_embed["description"])
+        self.assertIn("`PengVIn`", list_embed["description"])
+        self.assertNotIn("github.com/", list_embed["description"])
+        self.assertNotIn("codeberg.org/", list_embed["description"])
+        self.assertNotIn("https://", list_embed["description"])
         self.assertIn("relocated →", list_embed["description"])
         entry_embed = format_ledger_entry_embed(e1_after, predecessors=preds, successors=succs)
+        self.assertNotIn("url", entry_embed)
+        self.assertEqual(entry_embed["title"], "old/proj")
         self.assertTrue(any(f["name"] == "New Location(s) / Relocated To" for f in entry_embed["fields"]))
 
         # Unlink removes the edge

@@ -94,6 +94,7 @@ from bot.rules import (
     ACTION_DELETE_STRIKE,
     evaluate_message,
 )
+from bot.source_sanitize import strip_repo_source_label
 from bot.strikes import StrikeStore
 
 logging.basicConfig(
@@ -1779,7 +1780,7 @@ class AxionBot:
                     )
             if succs:
                 rel_lines = ", ".join(
-                    f"`{e.to_repo_key}` ({e.reason})" for e, _ in succs[:3]
+                    f"`{strip_repo_source_label(e.to_repo_key)}` ({e.reason})" for e, _ in succs[:3]
                 )
                 report.error = f"{report.error}\n\n**Relocated →** {rel_lines}"
         # Shown as it is, also for our own repositories: editing a result would defeat its purpose.
@@ -1805,9 +1806,9 @@ class AxionBot:
         if not report.error and (preds or succs) and isinstance(card.get("fields"), list):
             lineage_parts: list[str] = []
             if preds:
-                lineage_parts.append("Prior: " + ", ".join(f"`{e.from_repo_key}` ({e.reason})" for e, _ in preds[:3]))
+                lineage_parts.append("Prior: " + ", ".join(f"`{strip_repo_source_label(e.from_repo_key)}` ({e.reason})" for e, _ in preds[:3]))
             if succs:
-                lineage_parts.append("Moved → " + ", ".join(f"`{e.to_repo_key}` ({e.reason})" for e, _ in succs[:3]))
+                lineage_parts.append("Moved → " + ", ".join(f"`{strip_repo_source_label(e.to_repo_key)}` ({e.reason})" for e, _ in succs[:3]))
             card["fields"].append({"name": "Cross-Repo Lineage", "value": "\n".join(lineage_parts)[:1024], "inline": False})
         below = []
         if not report_url and not fits_one_card(card):

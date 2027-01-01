@@ -34,6 +34,7 @@ from urllib.parse import quote, unquote, urlsplit
 import httpx
 
 from . import anchor_snapshot, default_settings, name_scan, net_guard, platform_compat, repo_facts, source_resolver
+from .source_sanitize import sanitize_chat_sources, strip_repo_source_label
 from .deepseek import DeepSeekClient
 from .fluxer_client import split_message
 from .git_source import GitError, GitRepo, RepoFile, default_branch as remote_default_branch, find_commit, private_access, remote_refs
@@ -1364,12 +1365,10 @@ def format_lineage_picker_message(
         f"<@{author_id}> Multiple repositories match **`{query}`** — click a reaction below to view its lineage:"
     ]
     for emoji, rid, display_repo, mat in candidates:
-        host = rid.split("/", 1)[0] if "/" in rid else ""
-        label = display_repo or (rid.split("/", 1)[1] if "/" in rid else rid)
+        label = strip_repo_source_label(display_repo or rid) or rid
         novel_pct = mat.get("novel_pct")
         novel_bit = f" — `{float(novel_pct):.1f}%` novel" if novel_pct is not None else ""
-        host_bit = f" (`{host}`)" if host else ""
-        lines.append(f"{emoji} **{label}**{host_bit}{novel_bit}")
+        lines.append(f"{emoji} **{label}**{novel_bit}")
     return "\n".join(lines)
 
 
@@ -1386,20 +1385,22 @@ def format_lineage_embed(
     from .provenance.constants import MINOR_SLICE_FOLD_PCT
 
     repo_id = str(mat.get("repo_id") or "")
-    title = display_repo or repo_id or "Repository Lineage"
+    title = strip_repo_source_label(display_repo or repo_id) or "Repository Lineage"
     denom_tok = int(mat.get("denom_tokens") or 0)
     novel_tok = int(mat.get("novel_tokens") or 0)
     novel_pct = round(float(mat.get("novel_pct") or 0.0), 1)
     lineage_state = str(mat.get("lineage_state") or "independent")
-    primary_parent = str(mat.get("primary_parent_repo_id") or "")
+    primary_parent = strip_repo_source_label(str(mat.get("primary_parent_repo_id") or ""))
     commit_sha = str(mat.get("commit_sha") or "")
     fp_ver = mat.get("fp_version") or ""
 
     # Fold `< 0.5%` co-origin/horizontal dust slices into `Minor shared` for parity with builds.dumawtf.com.
     # INVARIANT (original-slice-id): `axion-provenance.db` emits the novel slice as `id="original", role="original"`.
+    # INVARIANT (no-source-exposure-in-chat): strip all git host prefixes (`github.com/`, `git.gtahub.st/`,
+    # `git.larpcity.xyz/`, `codefloe.com/`, `rad:...`) and merge duplicate `Developer/Name` slices.
     _NOVEL_KEYS = frozenset({"novel", "original"})
     raw_slices = [s for s in (mat.get("slices") or []) if isinstance(s, dict)]
-    display_slices: list[dict[str, Any]] = []
+    merged_by_key: dict[str, dict[str, Any]] = {}
     minor_pct = 0.0
     minor_tok = 0
     for sl in raw_slices:
@@ -1416,21 +1417,22 @@ def format_lineage_embed(
             minor_tok += tok
         else:
             raw_lbl = str(sl.get("label") or sid)
-            if is_novel_slice:
-                clean_lbl = "Novel (Not in Tracked Corpus)"
-            elif raw_lbl.startswith(("github.com/", "gitlab.com/", "codeberg.org/", "codefloe.com/")):
-                clean_lbl = raw_lbl.split("/", 1)[1]
+            clean_lbl = "Novel (Not in Tracked Corpus)" if is_novel_slice else (strip_repo_source_label(raw_lbl) or raw_lbl)
+            mkey = "novel" if is_novel_slice else clean_lbl.lower()
+            if mkey in merged_by_key:
+                merged_by_key[mkey]["tokens"] += tok
+                merged_by_key[mkey]["pct"] += pct
+                if role == "primary":
+                    merged_by_key[mkey]["role"] = "primary"
             else:
-                clean_lbl = raw_lbl
-            display_slices.append(
-                {
+                merged_by_key[mkey] = {
                     "id": "novel" if is_novel_slice else sid,
                     "label": clean_lbl,
                     "role": "novel" if is_novel_slice else role,
                     "tokens": tok,
                     "pct": pct,
                 }
-            )
+    display_slices: list[dict[str, Any]] = list(merged_by_key.values())
     if minor_pct >= 0.05:
         display_slices.append(
             {
@@ -1490,13 +1492,13 @@ def format_lineage_embed(
     rel_lines: list[str] = []
     for item in (preds or [])[:4]:
         edge = item[0] if isinstance(item, tuple) and item else item
-        from_k = getattr(edge, "from_repo_key", "") or ""
+        from_k = strip_repo_source_label(getattr(edge, "from_repo_key", "") or "")
         reason = getattr(edge, "reason", "relocated") or "relocated"
         if from_k:
-            rel_lines.append(f"• Moved from `{from_k}` (*{reason}*)")
+            rel_lines.append(f"• Prior: `{from_k}` (*{reason}*)")
     for item in (succs or [])[:4]:
         edge = item[0] if isinstance(item, tuple) and item else item
-        to_k = getattr(edge, "to_repo_key", "") or ""
+        to_k = strip_repo_source_label(getattr(edge, "to_repo_key", "") or "")
         reason = getattr(edge, "reason", "relocated") or "relocated"
         if to_k:
             rel_lines.append(f"• Moved to `{to_k}` (*{reason}*)")
@@ -1525,8 +1527,8 @@ def format_lineage_embed(
         "fields": fields,
         "footer": {"text": " · ".join(footer_bits)},
     }
-    if report_url or repo_url:
-        embed["url"] = report_url or repo_url
+    if report_url:
+        embed["url"] = report_url
     return embed
 
 
@@ -2919,9 +2921,7 @@ def _overlap_text(report: ValidationReport) -> str:
         if shared_slices:
             def _clean_lbl(s: dict[str, Any]) -> str:
                 lbl = str(s.get("label") or s.get("id") or "")
-                if lbl.startswith(("github.com/", "gitlab.com/", "codeberg.org/", "codefloe.com/")):
-                    return lbl.split("/", 1)[1]
-                return lbl
+                return strip_repo_source_label(lbl) or lbl
 
             shared_text = " · ".join(
                 f"**{_clean_lbl(s)}** `{float(s.get('pct') or 0.0):.1f}%`"
@@ -2980,7 +2980,12 @@ def format_validation_short(
     else:
         full_val = "In the thread on this message." if threaded else "In the messages below."
     fields.append({"name": "Full Report", "value": full_val, "inline": False})
-    return {**card, "fields": fields}
+    out_card = {**card, "fields": fields}
+    if report_url:
+        out_card["url"] = report_url
+    else:
+        out_card.pop("url", None)
+    return out_card
 
 
 def format_validation_details(report: ValidationReport) -> list[dict[str, Any]]:
@@ -3015,20 +3020,22 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
     from datetime import datetime, timezone
 
     now_iso = datetime.now(timezone.utc).isoformat()
+    clean_title_repo = strip_repo_source_label(report.repo) or report.repo
     if report.error:
+        clean_err = sanitize_chat_sources(report.error)
         if report.is_mod:
             return {
                 "author": {"name": "Axion Validator"},
-                "title": f"🚫 Mod Scan Disabled — {report.repo}",
-                "description": report.error,
+                "title": f"🚫 Mod Scan Disabled — {clean_title_repo}",
+                "description": clean_err,
                 "color": 0xE67E22,
                 "timestamp": now_iso,
                 "footer": {"text": "Runner Audits Only"},
             }
         return {
             "author": {"name": "Axion Validator"},
-            "title": f"🔴 Validation Error — {report.repo}",
-            "description": report.error,
+            "title": f"🔴 Validation Error — {clean_title_repo}",
+            "description": clean_err,
             "color": 0xE74C3C,
             "timestamp": now_iso,
             "footer": {"text": "Deterministic Rubric v1"},
@@ -3072,8 +3079,7 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
         )
         return {
             "author": {"name": "Axion Validator · Mod Audit"},
-            "title": f"{report.repo} ({report.default_branch})",
-            "url": report.url or f"https://{report.host}/{report.repo}",
+            "title": f"{clean_title_repo} ({report.default_branch})",
             "color": color,
             "fields": fields,
             "timestamp": now_iso,
@@ -3130,8 +3136,7 @@ def format_validation_embed(report: ValidationReport) -> dict[str, Any]:
     )
     return {
         "author": {"name": "Axion Validator"},
-        "title": f"{report.repo} ({report.default_branch})",
-        "url": report.url or f"https://{report.host}/{report.repo}",
+        "title": f"{clean_title_repo} ({report.default_branch})",
         "color": color,
         "fields": fields,
         "timestamp": now_iso,
