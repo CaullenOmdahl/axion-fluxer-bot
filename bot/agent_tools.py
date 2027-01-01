@@ -805,11 +805,14 @@ class ToolExecutor:
                 else:
                     msgs = await self.fluxer.get_recent_messages(chan_id, limit=limit)
 
-                lines: list[str] = []
+                # Pack newest-first within `char_budget`, then reverse back to chronological order
+                # so busy channels always preserve the MOST RECENT messages instead of cutting them off.
+                kept_rev: list[str] = []
+                kept_ts: list[str] = []
                 total_chars = 0
-                char_budget = 22_000 if (hours is not None or limit > 50) else 16_000
+                char_budget = 24_000 if (hours is not None or limit > 50) else 16_000
                 per_msg_cap = 4000 if (hours is None and limit <= 10) else 260
-                for m in reversed(msgs):
+                for m in msgs:  # `msgs` is newest-first from Fluxer API
                     uname = (m.get("author") or {}).get("username", "unknown")
                     ts_short = str(m.get("timestamp") or "")[11:16]
                     ts_prefix = f"{ts_short} " if ts_short else ""
@@ -818,14 +821,22 @@ class ToolExecutor:
                     cards = " ".join(f"[card: {e.get('title')}] {e.get('description') or ''}" for e in m.get("embeds") or [])
                     body = f"{m.get('content') or ''} {cards}".strip().replace("\n", " ")
                     line = f"[{ts_prefix}{uname}] (id={m.get('id')}): {body[:per_msg_cap]}"
-                    if total_chars + len(line) > char_budget:
-                        lines.append(f"... ({len(msgs) - len(lines)} older/extra messages omitted for length)")
+                    if total_chars + len(line) > char_budget and kept_rev:
                         break
-                    lines.append(line)
+                    kept_rev.append(line)
+                    if ts_short:
+                        kept_ts.append(ts_short)
                     total_chars += len(line) + 1
+                lines = list(reversed(kept_rev))
                 if not lines:
                     return f"No messages found in the last {hours:g}h." if hours is not None else "No recent messages."
-                header = f"({len(lines)} messages from last {hours:g}h)\n" if hours is not None else ""
+                omitted = len(msgs) - len(lines)
+                if hours is not None:
+                    span = f", {kept_ts[-1]}–{kept_ts[0]} UTC" if len(kept_ts) >= 2 else ""
+                    omit_note = f"; {omitted} older messages omitted" if omitted > 0 else ""
+                    header = f"({len(lines)} of {len(msgs)} messages from last {hours:g}h{span}{omit_note})\n"
+                else:
+                    header = f"({omitted} older messages omitted for length)\n" if omitted > 0 else ""
                 return header + "\n".join(lines)
 
             if name == "pin_message":

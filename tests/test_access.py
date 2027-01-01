@@ -65,6 +65,12 @@ class FakeFluxer:
     async def get_channel(self, cid):
         return {"id": cid, "name": "dm", "type": 1} if cid == DM else {"id": cid, "name": "general", "type": 0, "guild_id": GUILD}
 
+    async def read(self, path, **params):
+        if hasattr(self, "messages_by_id") and "/messages/" in path:
+            mid = path.rsplit("/", 1)[-1]
+            return self.messages_by_id.get(mid)
+        return None
+
     async def get_recent_messages(self, cid, limit=10, *, before=""):
         if hasattr(self, "channel_messages") and str(cid) in self.channel_messages:
             rows = self.channel_messages[str(cid)]
@@ -521,6 +527,37 @@ class TestActions(BotCase):
         self.assertIn("Only the bot owner", denied1)
         denied2 = await self.bot.tools.execute("list_channels", {"server": "portwatch"}, maint_ctx)
         self.assertIn("Only the bot owner", denied2)
+
+    async def test_gather_answer_context_walks_multihop_reply_chain_including_bot_replies(self):
+        self.fx.messages_by_id = {
+            "m1": {
+                "id": "m1",
+                "author": {"id": OWNER, "username": "Caullen"},
+                "content": "why does Enginehook need 150GB for shaders?",
+            },
+            "m2": {
+                "id": "m2",
+                "author": {"id": BOT, "username": "Axion", "bot": True},
+                "content": "So the 150GB is the shader cache.",
+                "message_reference": {"message_id": "m1"},
+            },
+            "m3": {
+                "id": "m3",
+                "author": {"id": "77", "username": "qFane"},
+                "content": "so when you said 190gb of shaders you were wrong",
+                "message_reference": {"message_id": "m2"},
+            },
+        }
+        self.fx.channel_messages = {
+            GENERAL: [
+                {"id": "m2", "author": {"id": BOT, "username": "Axion", "bot": True}, "content": "So the 150GB is the shader cache."},
+                {"id": "m1", "author": {"id": OWNER, "username": "Caullen"}, "content": "why does Enginehook need 150GB for shaders?"},
+            ]
+        }
+        ctx_lines = await self.bot._gather_answer_context(GENERAL, self.fx.messages_by_id["m3"], target_msg_id="m3")
+        joined = "\n".join(ctx_lines)
+        self.assertIn("[Earlier in reply thread #1] Caullen: why does Enginehook need 150GB for shaders?", joined)
+        self.assertIn("[Replied-to message] Axion (your previous reply): So the 150GB is the shader cache.", joined)
 
 
 class TestSplit(unittest.TestCase):

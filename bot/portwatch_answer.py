@@ -674,7 +674,7 @@ def readme_candidate_urls(
     return urls
 
 
-def _clean_readme_excerpt(raw_text: str, *, max_chars: int = 1800) -> str:
+def _clean_readme_excerpt(raw_text: str, *, max_chars: int = 3600) -> str:
     """Strip noisy markdown badges/HTML and trim a README to a compact factual excerpt."""
     txt = (raw_text or "").replace("\r\n", "\n").strip()
     if not txt:
@@ -1577,12 +1577,16 @@ async def build_answer_reply(
                     matched_bundles.append(bundle)
 
     _scan_tokens_for_builds(q, limit=2)
-    # If the user's message is a short follow-up (e.g. "Does it have KBM?"), also check any
-    # replied-to parent message included in `context_lines`.
+    # If the user's message is a short follow-up (e.g. "Does it have KBM?" or replying to an
+    # earlier turn), scan the reply thread first and then recent surrounding context for builds.
     if len(matched_bundles) < 2 and context_lines:
-        parent_ctx = " ".join(line for line in context_lines if "[Replied-to" in line)
-        if parent_ctx:
-            _scan_tokens_for_builds(parent_ctx, limit=2)
+        thread_ctx = " ".join(
+            line for line in context_lines if "[Replied-to" in line or "[Earlier in reply thread" in line
+        )
+        if thread_ctx:
+            _scan_tokens_for_builds(thread_ctx, limit=2)
+    if len(matched_bundles) < 2 and context_lines:
+        _scan_tokens_for_builds(" ".join(context_lines[-4:]), limit=2)
     if detected in ("tequila", "vodka", "wingvin", "enginehook", "cnf") and detected not in seen_toks:
         bundle = _resolve_build_bundle(detected, pw_cache, memory, provenance)
         if bundle and bundle.get("card") and bundle["repo_key"] not in seen_keys:
@@ -1694,6 +1698,8 @@ async def build_answer_reply(
             "RULES:\n"
             "- Never claim to be the official PortWatch bot; speak neutrally and cite PortWatch (<https://portwatch-vi.xyz>) or Axion Validator (<https://builds.dumawtf.com>) when referencing data.\n"
             "- Use the provided Technical pipeline engineering knowledge, PortWatch Lab data, Axion Validator compatibility/provenance, and live project README excerpts to give accurate, concrete technical answers.\n"
+            "- Never blindly accept a mistaken premise in the user's question (e.g. assuming converted game data is a shader cache) — verify against the README and engineering facts and politely correct the premise.\n"
+            "- Follow multi-turn continuity: read `[Earlier in reply thread]` / `[Replied-to message]` and any `Axion (your previous reply)` lines carefully. If new evidence or a follow-up corrects something you said earlier, own it briefly and update the answer cleanly.\n"
             "- If an Axion Validator freshness notice states that a build's page is >24h old and queued for refresh, briefly mention in one short clause that our validator data is >24h old and a refresh is queued.\n"
             "- If an image or log attachment is provided (e.g. a crash popup, error screenshot, Task Manager / GPU specs, or VIrage error), read it directly and address what is shown.\n"
             "- When the user gives their PC specs (in text or screenshot) and asks what build to play, give a direct, specific recommendation based on their GPU vendor, VRAM tier, and the live PortWatch builds provided (e.g. if tier=unplayable_low like 2GB-4GB GT 1030 / RX 6400, honestly say it is below realistic minimum specs; never recommend AMD-only builds like WingVIn/VDL-FSR to NVIDIA users).\n"

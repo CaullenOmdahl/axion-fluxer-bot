@@ -476,50 +476,82 @@ class AxionBot:
         target_msg_id: str = "",
         exclude_ids: set[str] | None = None,
     ) -> list[str]:
-        """Collect target-anchored conversation context for `!a` / `📘`:
-        1. If `target_msg` itself replies to a parent message, resolve and prepend that parent message.
-        2. Fetch preceding messages immediately `before=target_msg_id` so fast-moving `#general`
-           chatter posted after the question never crowds out the actual thread context.
+        """Collect multi-turn, target-anchored conversation context for `!a` / `📘`:
+        1. Walk `message_reference` backwards up to 6 hops (oldest -> newest), preserving
+           BOTH user messages and Axion's own previous replies so multi-turn follow-ups and
+           corrections have full thread memory.
+        2. Fetch preceding messages immediately `before=target_msg_id` (including Axion's own
+           recent replies, labeled `Axion (you)`) so fast-moving `#general` chatter posted
+           after the question never crowds out the actual exchange.
         """
         ctx_lines: list[str] = []
         skip = set(exclude_ids or set())
         if target_msg_id:
             skip.add(target_msg_id)
+        bot_uid = str(self.fluxer.bot_user_id or "")
 
-        # 1. Parent message the asker was replying to (critical for short follow-ups like "Does it have KBM?")
-        if isinstance(target_msg, dict):
-            parent_obj = target_msg.get("referenced_message") if isinstance(target_msg.get("referenced_message"), dict) else None
-            parent_ref = target_msg.get("message_reference") if isinstance(target_msg.get("message_reference"), dict) else None
+        def _fmt_author(msg_obj: dict[str, Any]) -> str:
+            a = msg_obj.get("author") or {}
+            uid = str(a.get("id") or "")
+            if (bot_uid and uid == bot_uid) or a.get("bot"):
+                return "Axion (your previous reply)"
+            return str(a.get("username") or "user")
+
+        # 1. Walk the explicit reply chain up to 6 hops back (oldest -> newest)
+        chain: list[dict[str, Any]] = []
+        cur = target_msg if isinstance(target_msg, dict) else None
+        visited: set[str] = set(skip)
+        for _ in range(6):
+            if not isinstance(cur, dict):
+                break
+            parent_obj = cur.get("referenced_message") if isinstance(cur.get("referenced_message"), dict) else None
+            parent_ref = cur.get("message_reference") if isinstance(cur.get("message_reference"), dict) else None
             parent_id = str((parent_obj or {}).get("id") or (parent_ref or {}).get("message_id") or "")
-            if parent_id and not (parent_obj and str(parent_obj.get("content") or "").strip()):
+            if not parent_id or parent_id in visited:
+                break
+            visited.add(parent_id)
+            if not (parent_obj and str(parent_obj.get("content") or "").strip()):
                 try:
                     fetched_parent = await self.fluxer.read(f"/channels/{channel_id}/messages/{parent_id}")
                     if isinstance(fetched_parent, dict):
                         parent_obj = fetched_parent
                 except Exception:
-                    pass
-            if isinstance(parent_obj, dict):
-                p_txt = str(parent_obj.get("content") or "").strip()
-                if p_txt:
-                    p_user = str((parent_obj.get("author") or {}).get("username") or "user")
-                    ctx_lines.append(f"[Replied-to message] {p_user}: {p_txt[:240]}")
-                    if parent_id:
-                        skip.add(parent_id)
+                    parent_obj = None
+            if not isinstance(parent_obj, dict):
+                break
+            chain.append(parent_obj)
+            cur = parent_obj
 
-        # 2. Immediately preceding messages before `target_msg_id`
+        for idx, node in enumerate(reversed(chain), 1):
+            p_txt = str(node.get("content") or "").strip()
+            p_att = [str(a.get("filename") or "") for a in (node.get("attachments") or []) if isinstance(a, dict) and a.get("filename")]
+            if p_att:
+                p_txt = f"{p_txt} [attachments: {', '.join(p_att[:3])}]".strip()
+            if p_txt:
+                label = "[Replied-to message]" if idx == len(chain) else f"[Earlier in reply thread #{idx}]"
+                ctx_lines.append(f"{label} {_fmt_author(node)}: {p_txt[:450]}")
+                nid = str(node.get("id") or "")
+                if nid:
+                    skip.add(nid)
+
+        # 2. Immediately preceding messages before `target_msg_id` (keep Axion's own recent replies too)
         try:
-            recent = await self.fluxer.get_recent_messages(channel_id, limit=6, before=target_msg_id)
+            recent = await self.fluxer.get_recent_messages(channel_id, limit=10, before=target_msg_id)
             preceding: list[str] = []
             for m in reversed(recent):
                 mid = str(m.get("id") or "")
                 if mid in skip:
                     continue
-                if (m.get("author") or {}).get("bot"):
+                a = m.get("author") or {}
+                uid = str(a.get("id") or "")
+                is_self_bot = bool(bot_uid and uid == bot_uid)
+                if a.get("bot") and not is_self_bot:
                     continue
                 mc = str(m.get("content") or "").strip()
                 if mc:
-                    preceding.append(f"{(m.get('author') or {}).get('username', 'user')}: {mc[:180]}")
-            ctx_lines.extend(preceding[-4:])
+                    who = "Axion (your previous reply)" if is_self_bot else str(a.get("username") or "user")
+                    preceding.append(f"{who}: {mc[:320 if is_self_bot else 200]}")
+            ctx_lines.extend(preceding[-6:])
         except Exception:
             pass
         return ctx_lines

@@ -610,11 +610,12 @@ class DeepSeekClient:
                     fn_args = {}
                 logger.info("Executing tool %s(%s)", fn_name, list(fn_args.keys()))
                 result_text = await execute_tool(fn_name, fn_args)
+                result_cap = 28_000 if is_owner else 12_000
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc["id"],
-                        "content": str(result_text)[:9000],
+                        "content": str(result_text)[:result_cap],
                     }
                 )
 
