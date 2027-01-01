@@ -17,6 +17,8 @@ runs it after the same person confirms; the model cannot confirm on their behalf
 from __future__ import annotations
 
 import ipaddress
+import asyncio
+import datetime as dt
 import json
 import logging
 import re
@@ -208,20 +210,42 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_channels",
-            "description": "List channels and categories in the server.",
-            "parameters": {"type": "object", "properties": {}},
+            "description": "List channels and categories in the server. The bot owner can also pass server='portwatch' (or a guild ID) to list channels in another connected server.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {
+                        "type": "string",
+                        "description": "Optional server name ('axion', 'portwatch') or guild ID (bot owner only for external servers).",
+                    },
+                },
+            },
         },
     },
     {
         "type": "function",
         "function": {
             "name": "read_channel_messages",
-            "description": "Read the most recent messages in the current channel. Maintainers and the owner can name another channel.",
+            "description": (
+                "Read recent messages in a channel (or a time window such as hours=2 to summarize chat history). "
+                "Maintainers and the owner can name another channel; the bot owner can also pass server='portwatch' "
+                "(or channel='portwatch general') to read and summarize channels in PortWatch."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-                    "channel": {"type": "string", "description": "Channel name or ID; leave out for the current one"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 300},
+                    "hours": {
+                        "type": "number",
+                        "minimum": 0.25,
+                        "maximum": 48,
+                        "description": "Optional lookback window in hours (e.g. 2 for the last 2 hours of chat history).",
+                    },
+                    "channel": {"type": "string", "description": "Channel name or ID (e.g. 'general'); leave out for the current one"},
+                    "server": {
+                        "type": "string",
+                        "description": "Optional server name ('axion', 'portwatch') or guild ID (bot owner only for external servers).",
+                    },
                 },
             },
         },
@@ -546,11 +570,47 @@ class ToolExecutor:
             return f"NOT DONE YET. Queued: {action.summary[:500]} The system will show this and ask the requester to reply yes."
         return await self.perform(action, f"{ctx.author_name} ({ctx.author_id})")
 
-    async def _channel_id(self, args: dict[str, Any], ctx: ToolContext) -> str:
+    def _resolve_read_guild(self, args: dict[str, Any], ctx: ToolContext) -> tuple[str, str]:
+        """Resolve `(guild_id, channel_arg)` for read-only channel tools.
+
+        INVARIANT (owner-only-cross-guild-read): Only `Tier.OWNER` may target an external guild
+        (such as `portwatch` / `pw`). Non-owner tiers are strictly confined to `ctx.guild_id`.
+        """
+        from bot.mod_investigate import resolve_guild_id
+
+        raw_srv = str(args.get("server") or args.get("guild") or "").strip()
+        raw_chan = str(args.get("channel") or "").strip()
+
+        # Gracefully split `channel="portwatch general"` / `"pw #general"` into `(server, channel)`.
+        if not raw_srv and raw_chan:
+            m_pref = re.match(r"^(portwatch|pw|axion)[\s:/#-]+(.+)$", raw_chan, re.I)
+            if m_pref:
+                raw_srv = m_pref.group(1).strip()
+                raw_chan = m_pref.group(2).strip()
+
+        if not raw_srv:
+            return ctx.guild_id, raw_chan
+
+        target_gid = resolve_guild_id(raw_srv, default_guild_id=ctx.guild_id)
+        if target_gid != ctx.guild_id and ctx.tier < Tier.OWNER:
+            raise Refused("Only the bot owner can inspect another server.")
+        return target_gid, raw_chan
+
+    async def _channel_id(
+        self,
+        args: dict[str, Any],
+        ctx: ToolContext,
+        *,
+        guild_id: str | None = None,
+        channel_arg: str | None = None,
+        text_only: bool = False,
+    ) -> str:
         """The channel named in `args`, or the current one."""
-        if not args.get("channel"):
+        target_chan = channel_arg if channel_arg is not None else str(args.get("channel") or "").strip()
+        target_gid = guild_id or ctx.guild_id
+        if not target_chan:
             return ctx.channel_id
-        chan = await self.admin.channel(ctx.guild_id, args["channel"])
+        chan = await self.admin.channel(target_gid, target_chan, text_only=text_only)
         # The bot sees every channel, so moderators may only name the one they are in.
         if str(chan["id"]) != ctx.channel_id and ctx.tier < Tier.MAINTAINER:
             raise Refused("Moderators can only do this in the current channel.")
@@ -653,7 +713,8 @@ class ToolExecutor:
                 return f"Poll created with {len(options)} reaction options (message_id={msg['id']})."
 
             if name == "list_channels":
-                chans = await self.fluxer.list_guild_channels(ctx.guild_id)
+                target_gid, _ = self._resolve_read_guild(args, ctx)
+                chans = await self.fluxer.list_guild_channels(target_gid)
                 names = {str(c["id"]): c.get("name") for c in chans if c.get("type") == CATEGORY}
                 kinds = {0: "text", 2: "voice", 4: "category", 5: "announcement", 15: "forum"}
                 return "\n".join(
@@ -700,17 +761,72 @@ class ToolExecutor:
                 return json.dumps(log, ensure_ascii=False)[:8000] if log else "Fluxer did not return the audit log."
 
             if name == "read_channel_messages":
-                limit = min(max(int(args.get("limit") or 8), 1), 50)
-                msgs = await self.fluxer.get_recent_messages(await self._channel_id(args, ctx), limit=limit)
-                lines = []
+                target_gid, raw_chan = self._resolve_read_guild(args, ctx)
+                chan_id = await self._channel_id(args, ctx, guild_id=target_gid, channel_arg=raw_chan, text_only=True)
+                raw_hours = args.get("hours")
+                hours = min(max(float(raw_hours), 0.25), 48.0) if raw_hours is not None else None
+                max_cap = 300 if ctx.tier >= Tier.MAINTAINER else 50
+                limit = min(max(int(args.get("limit") or (250 if hours is not None else 8)), 1), max_cap)
+
+                msgs: list[dict[str, Any]] = []
+                if hours is not None or limit > 100:
+                    cutoff = (
+                        dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
+                        if hours is not None
+                        else None
+                    )
+                    before_id = ""
+                    max_pages = 5 if hours is not None else min(4, (limit + 99) // 100)
+                    for _ in range(max_pages):
+                        batch_lim = 100 if hours is not None else min(100, limit - len(msgs))
+                        if batch_lim <= 0:
+                            break
+                        batch = await self.fluxer.get_recent_messages(chan_id, limit=batch_lim, before=before_id)
+                        if not batch:
+                            break
+                        hit_cutoff = False
+                        for m in batch:
+                            if cutoff is not None:
+                                ts_s = str(m.get("timestamp") or "")
+                                try:
+                                    ts_dt = dt.datetime.fromisoformat(ts_s.replace("Z", "+00:00"))
+                                    if ts_dt < cutoff:
+                                        hit_cutoff = True
+                                        continue
+                                except Exception:
+                                    pass
+                            msgs.append(m)
+                            if len(msgs) >= limit:
+                                break
+                        before_id = str(batch[-1].get("id") or "")
+                        if hit_cutoff or len(msgs) >= limit or len(batch) < batch_lim or not before_id:
+                            break
+                        await asyncio.sleep(0.05)
+                else:
+                    msgs = await self.fluxer.get_recent_messages(chan_id, limit=limit)
+
+                lines: list[str] = []
+                total_chars = 0
+                char_budget = 22_000 if (hours is not None or limit > 50) else 16_000
+                per_msg_cap = 4000 if (hours is None and limit <= 10) else 260
                 for m in reversed(msgs):
                     uname = (m.get("author") or {}).get("username", "unknown")
+                    ts_short = str(m.get("timestamp") or "")[11:16]
+                    ts_prefix = f"{ts_short} " if ts_short else ""
                     # Long enough that the bot can read back and edit its own posts. Cards have no
                     # content, so their title and text are shown instead.
                     cards = " ".join(f"[card: {e.get('title')}] {e.get('description') or ''}" for e in m.get("embeds") or [])
-                    body = f"{m.get('content') or ''} {cards}".strip()
-                    lines.append(f"[{uname}] (id={m.get('id')}): {body[:4000 if limit <= 10 else 300]}")
-                return "\n".join(lines) or "No recent messages."
+                    body = f"{m.get('content') or ''} {cards}".strip().replace("\n", " ")
+                    line = f"[{ts_prefix}{uname}] (id={m.get('id')}): {body[:per_msg_cap]}"
+                    if total_chars + len(line) > char_budget:
+                        lines.append(f"... ({len(msgs) - len(lines)} older/extra messages omitted for length)")
+                        break
+                    lines.append(line)
+                    total_chars += len(line) + 1
+                if not lines:
+                    return f"No messages found in the last {hours:g}h." if hours is not None else "No recent messages."
+                header = f"({len(lines)} messages from last {hours:g}h)\n" if hours is not None else ""
+                return header + "\n".join(lines)
 
             if name == "pin_message":
                 chan_id, mid = await self._channel_id(args, ctx), str(args["message_id"])

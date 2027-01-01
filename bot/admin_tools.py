@@ -222,12 +222,16 @@ class AdminTools:
         listed = ", ".join(f"`{m['user']['username']}` (ID {m['user']['id']})" for m in options[:8])
         raise Refused(f"`{needle}` is not an exact match. Ask which one is meant: {listed}")
 
-    async def channel(self, guild: str, raw: Any, *, category: bool = False) -> dict[str, Any]:
+    async def channel(self, guild: str, raw: Any, *, category: bool = False, text_only: bool = False) -> dict[str, Any]:
         exact = str(raw or "").strip().strip("<#>").strip().lstrip("#")
         needle = exact.lower()
         chans = await self.fluxer.list_guild_channels(guild)
         if category:
             chans = [c for c in chans if c.get("type") == CATEGORY]
+        elif text_only:
+            text_chans = [c for c in chans if c.get("type") in (0, 5, 11, 12, 15)]
+            if text_chans:
+                chans = text_chans
         hits = [c for c in chans if str(c["id"]) == needle or str(c.get("name", "")).lower() == needle]
         if len(hits) > 1:  # `general` and `General` are different channels.
             hits = [c for c in hits if c.get("name") == exact] or hits

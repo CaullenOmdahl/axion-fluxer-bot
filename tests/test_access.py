@@ -58,12 +58,23 @@ class FakeFluxer:
         return self.roles
 
     async def list_guild_channels(self, guild):
+        if hasattr(self, "guild_channels") and str(guild) in self.guild_channels:
+            return self.guild_channels[str(guild)]
         return self.channels
 
     async def get_channel(self, cid):
         return {"id": cid, "name": "dm", "type": 1} if cid == DM else {"id": cid, "name": "general", "type": 0, "guild_id": GUILD}
 
-    async def get_recent_messages(self, cid, limit=10):
+    async def get_recent_messages(self, cid, limit=10, *, before=""):
+        if hasattr(self, "channel_messages") and str(cid) in self.channel_messages:
+            rows = self.channel_messages[str(cid)]
+            if before:
+                ids = [str(r["id"]) for r in rows]
+                if before in ids:
+                    rows = rows[ids.index(before) + 1 :]
+                else:
+                    return []
+            return rows[:limit]
         return [{"id": str(i), "author": {"id": MEMBER, "username": "sam"}, "content": "hi"} for i in range(50, 40, -1)]
 
     async def send_message(self, cid, content="", **kw):
@@ -469,6 +480,47 @@ class TestActions(BotCase):
         # Regular DM assistant chat still refuses non-owner allowlisted user.
         await self.say(NOBODY, "hello bot", DM)
         self.assertEqual(self.fx.sent[-1][1], DM_REFUSAL)
+
+    async def test_owner_can_read_and_summarize_portwatch_channel_while_non_owners_are_refused(self):
+        import datetime as dt
+
+        pw_gid = "1576681696193949697"
+        pw_gen = "1576681696193949700"
+        self.fx.guild_channels = {
+            pw_gid: [
+                {"id": pw_gen, "name": "general", "type": 0},
+                {"id": "1576681696193949701", "name": "General", "type": 2},
+            ]
+        }
+        now = dt.datetime.now(dt.timezone.utc)
+        recent_ts = (now - dt.timedelta(minutes=25)).isoformat()
+        old_ts = (now - dt.timedelta(hours=5)).isoformat()
+        self.fx.channel_messages = {
+            pw_gen: [
+                {"id": "2002", "timestamp": recent_ts, "author": {"id": "77", "username": "alice"}, "content": "WingVIn is AMD-only"},
+                {"id": "2001", "timestamp": old_ts, "author": {"id": "78", "username": "bob"}, "content": "Too old for 2h window"},
+            ]
+        }
+
+        owner_ctx = await self.ctx(OWNER, DM)
+        listed = await self.bot.tools.execute("list_channels", {"server": "portwatch"}, owner_ctx)
+        self.assertIn("general", listed)
+
+        # Works both with explicit server="portwatch" and inline channel="portwatch general"
+        out1 = await self.bot.tools.execute("read_channel_messages", {"server": "portwatch", "channel": "general", "hours": 2}, owner_ctx)
+        self.assertIn("WingVIn is AMD-only", out1)
+        self.assertNotIn("Too old for 2h window", out1)
+        self.assertTrue(owner_ctx.read_outside_text)
+
+        out2 = await self.bot.tools.execute("read_channel_messages", {"channel": "portwatch General", "hours": 2}, owner_ctx)
+        self.assertIn("WingVIn is AMD-only", out2)
+
+        # Non-owners (even maintainers/mods) are strictly blocked from reading external servers
+        maint_ctx = await self.ctx(MAINT, GENERAL)
+        denied1 = await self.bot.tools.execute("read_channel_messages", {"server": "portwatch", "channel": "general"}, maint_ctx)
+        self.assertIn("Only the bot owner", denied1)
+        denied2 = await self.bot.tools.execute("list_channels", {"server": "portwatch"}, maint_ctx)
+        self.assertIn("Only the bot owner", denied2)
 
 
 class TestSplit(unittest.TestCase):
