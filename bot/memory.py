@@ -201,6 +201,27 @@ class MemoryStore:
             )
             """
         )
+        # Self-reinforcing Q&A knowledge base harvested every 24h from verified moderator/staff
+        # replies (passed through a DeepSeek anti-toxicity & shitpost filter before storage).
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS learned_qa (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                question TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                source_author TEXT NOT NULL DEFAULT '',
+                source_msg_id TEXT NOT NULL UNIQUE,
+                confidence TEXT NOT NULL DEFAULT 'medium',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_learned_qa_guild_updated ON learned_qa (guild_id, updated_at DESC)"
+        )
         # Human-reviewed web report disputes (comments never enter any scoring LLM prompt).
         self._conn.execute(
             """
@@ -1180,3 +1201,108 @@ class MemoryStore:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Harvested moderator Q&A knowledge base (`learned_qa`)
+    # ------------------------------------------------------------------
+
+    def upsert_learned_qa(
+        self,
+        *,
+        guild_id: str,
+        topic: str,
+        question: str,
+        answer: str,
+        source_author: str,
+        source_msg_id: str,
+        confidence: str = "medium",
+    ) -> None:
+        """Insert or update a distilled, toxicity-filtered moderator Q&A entry."""
+        now = int(time.time())
+        self._conn.execute(
+            """
+            INSERT INTO learned_qa (
+                guild_id, topic, question, answer, source_author, source_msg_id, confidence, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_msg_id) DO UPDATE SET
+                topic = excluded.topic,
+                question = excluded.question,
+                answer = excluded.answer,
+                confidence = excluded.confidence,
+                updated_at = excluded.updated_at
+            """,
+            (
+                guild_id,
+                topic.strip().lower()[:60],
+                question.strip()[:400],
+                answer.strip()[:800],
+                source_author.strip()[:80],
+                source_msg_id.strip(),
+                confidence.strip().lower()[:16],
+                now,
+                now,
+            ),
+        )
+        self._conn.commit()
+
+    def list_learned_qa(self, guild_id: str = "", *, limit: int = 40) -> list[dict[str, Any]]:
+        """List recent distilled moderator Q&A entries (newest first)."""
+        if guild_id:
+            rows = self._conn.execute(
+                """
+                SELECT id, guild_id, topic, question, answer, source_author, source_msg_id, confidence, updated_at
+                FROM learned_qa
+                WHERE guild_id = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (guild_id, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT id, guild_id, topic, question, answer, source_author, source_msg_id, confidence, updated_at
+                FROM learned_qa
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": int(r[0]),
+                "guild_id": str(r[1]),
+                "topic": str(r[2]),
+                "question": str(r[3]),
+                "answer": str(r[4]),
+                "source_author": str(r[5]),
+                "source_msg_id": str(r[6]),
+                "confidence": str(r[7]),
+                "updated_at": int(r[8]),
+            }
+            for r in rows
+        ]
+
+    def delete_learned_qa(self, qa_id: int) -> bool:
+        """Delete one learned Q&A entry by ID."""
+        cur = self._conn.execute("DELETE FROM learned_qa WHERE id = ?", (int(qa_id),))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def prune_stale_learned_qa(self, max_age_days: int = 14) -> int:
+        """Remove learned Q&A entries older than `max_age_days` so stale drama expires."""
+        cutoff = int(time.time()) - max(1, max_age_days) * 86400
+        cur = self._conn.execute("DELETE FROM learned_qa WHERE updated_at < ?", (cutoff,))
+        self._conn.commit()
+        return int(cur.rowcount or 0)
+
+    def latest_learned_qa_ts(self, guild_id: str = "") -> int:
+        """Timestamp of the most recent learned_qa update (0 if empty)."""
+        if guild_id:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(updated_at), 0) FROM learned_qa WHERE guild_id = ?", (guild_id,)
+            ).fetchone()
+        else:
+            row = self._conn.execute("SELECT COALESCE(MAX(updated_at), 0) FROM learned_qa").fetchone()
+        return int(row[0] or 0) if row else 0

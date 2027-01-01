@@ -44,9 +44,11 @@ from bot.provenance.db import ProvenanceStore
 from bot.repo_knowledge import RepoKnowledge
 from bot.portwatch_answer import (
     ANSWER_REACTION_EMOJI,
+    PORTWATCH_GUILD_ID,
     PortWatchFeedCache,
     build_answer_reply,
     get_effective_macros,
+    harvest_portwatch_qa,
     parse_answer_command,
 )
 from bot.repo_ledger import (
@@ -1021,7 +1023,7 @@ class AxionBot:
                 require_mention=is_external_guild,
             )
             if parsed_ans is not None:
-                is_write_macro = parsed_ans.action in ("set", "del")
+                is_write_macro = parsed_ans.action in ("set", "del", "harvest", "qa_del")
                 if not await self._can_validate(guild_id, author_id, data, is_dm, admin_only=is_write_macro):
                     await self.fluxer.send_message(
                         channel_id,
@@ -1035,11 +1037,80 @@ class AxionBot:
                     await self.fluxer.send_message(
                         channel_id,
                         f"**Quick-Answer Helper (`!a` / `!answer`):**\n"
-                        f"• Reply to a question with `{prefix_hint}!a` — auto-matches saved topics, live PortWatch JSON, and Axion provenance\n"
+                        f"• Reply to a question with `{prefix_hint}!a` — DeepSeek crafts a clean, neutral answer grounded in live PortWatch JSON, Axion provenance DB, saved topics, and learned mod Q&A\n"
                         f"• Reply with `{prefix_hint}!a <topic_or_build>` — instant topic card or fused PortWatch+Axion build summary\n"
-                        f"• React with {ANSWER_REACTION_EMOJI} on any question — 1-click auto-answer\n"
-                        f"• `{prefix_hint}!a list` — list saved topics\n"
-                        f"• `{prefix_hint}!a set <slug> <text>` / `{prefix_hint}!a del <slug>` — add/edit/remove topics live (no redeploy)",
+                        f"• React with {ANSWER_REACTION_EMOJI} on any question — 1-click DeepSeek quick-answer\n"
+                        f"• `{prefix_hint}!a list` / `{prefix_hint}!a set <slug> <text>` / `{prefix_hint}!a del <slug>` — manage saved topics live\n"
+                        f"• `{prefix_hint}!a harvest [hours]` / `{prefix_hint}!a qa list` / `{prefix_hint}!a qa del <id>` — harvest & manage toxicity-filtered mod Q&A (also runs automatically every 24h)",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+
+                if parsed_ans.action == "harvest":
+                    try:
+                        hrs = float(parsed_ans.slug or "24")
+                    except ValueError:
+                        hrs = 24.0
+                    hrs = max(1.0, min(hrs, 72.0))
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"Scanning the last `{hrs:.0f}h` of PortWatch mod/staff replies with the anti-toxicity & shitpost filter...",
+                        reply_to_message_id=message_id,
+                    )
+                    stats = await harvest_portwatch_qa(
+                        fluxer=self.fluxer,
+                        memory=self.memory,
+                        deepseek=self.deepseek,
+                        guild_id=PORTWATCH_GUILD_ID,
+                        hours=hrs,
+                        owner_id=self.admin.owner_id or "",
+                    )
+                    if stats.get("error"):
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Harvest failed: `{stats['error']}`",
+                            reply_to_message_id=message_id,
+                        )
+                    else:
+                        rej = stats.get("rejected") or {}
+                        rej_str = ", ".join(f"{k}={v}" for k, v in rej.items() if v) or "0"
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> **24h Q&A Harvest Complete:** scanned `{stats['scanned_msgs']}` msgs · "
+                            f"`{stats['staff_candidates']}` staff candidates · learned **`{stats['accepted']}`** clean Q&A entries "
+                            f"(filtered out: `{rej_str}`; pruned `{stats['pruned']}` stale).",
+                            reply_to_message_id=message_id,
+                        )
+                    return
+
+                if parsed_ans.action == "qa_list":
+                    rows = self.memory.list_learned_qa(PORTWATCH_GUILD_ID, limit=15)
+                    if not rows:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"No learned moderator Q&A entries yet. Run `{prefix_hint}!a harvest 24` to populate.",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    lines = [f"**Learned Moderator Q&A ({len(rows)} most recent):**"]
+                    for r in rows:
+                        lines.append(f"• `#{r['id']}` [`{r['topic']}`] **{r['question'][:70]}** — {r['answer'][:110]}")
+                    lines.append(f"\nDelete any entry with `{prefix_hint}!a qa del <id>`.")
+                    await self.fluxer.send_message(channel_id, "\n".join(lines), reply_to_message_id=message_id)
+                    return
+
+                if parsed_ans.action == "qa_del":
+                    if not parsed_ans.slug.isdigit():
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Usage: `{prefix_hint}!a qa del <id>`",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    ok = self.memory.delete_learned_qa(int(parsed_ans.slug))
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Deleted learned Q&A `#{parsed_ans.slug}`." if ok else f"<@{author_id}> No learned Q&A entry `#{parsed_ans.slug}`.",
                         reply_to_message_id=message_id,
                     )
                     return
@@ -2141,6 +2212,33 @@ class AxionBot:
             logger.exception("backfill_fidelity_16gb failed")
 
 
+    async def qa_harvest_loop(self) -> None:
+        """Daily background task harvesting toxicity-filtered PortWatch mod Q&A into `learned_qa`."""
+        try:
+            await asyncio.sleep(90.0)
+            while True:
+                try:
+                    last_ts = self.memory.latest_learned_qa_ts(PORTWATCH_GUILD_ID)
+                    age_hours = (time.time() - last_ts) / 3600.0 if last_ts else 999.0
+                    if age_hours >= 12.0 and self.deepseek.enabled:
+                        stats = await harvest_portwatch_qa(
+                            fluxer=self.fluxer,
+                            memory=self.memory,
+                            deepseek=self.deepseek,
+                            guild_id=PORTWATCH_GUILD_ID,
+                            hours=24.0,
+                            owner_id=self.admin.owner_id or "",
+                        )
+                        logger.info("Scheduled 24h PortWatch Q&A harvest finished: %s", stats)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Scheduled 24h PortWatch Q&A harvest failed")
+                await asyncio.sleep(24 * 3600.0)
+        except asyncio.CancelledError:
+            pass
+
+
 async def _amain() -> None:
     cfg = Config.from_env()
     bot = AxionBot(cfg)
@@ -2178,10 +2276,12 @@ async def _amain() -> None:
         )
 
     resume_task = asyncio.create_task(bot.resume_pending_validations())
+    qa_harvest_task = asyncio.create_task(bot.qa_harvest_loop())
     gw_task = asyncio.create_task(bot.fluxer.run_gateway(bot.handle_event))
     stop_task = asyncio.create_task(stop_event.wait())
     done, pending = await asyncio.wait({gw_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
     resume_task.cancel()
+    qa_harvest_task.cancel()
     for task in pending:
         task.cancel()
     if web_server is not None:

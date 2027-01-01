@@ -10,6 +10,7 @@ from bot.portwatch_answer import (
     PortWatchFeedCache,
     build_answer_reply,
     detect_macro_slug,
+    distill_qa_pairs_with_toxicity_filter,
     format_fused_build_summary,
     parse_answer_command,
 )
@@ -180,6 +181,100 @@ class PortWatchAnswerTests(unittest.TestCase):
             self.assertIn("Voluntary **donations**", reply2)
         finally:
             mem.close()
+
+    def test_harvest_toxicity_and_shitpost_filter_and_deepseek_synthesis(self) -> None:
+        import json
+
+        class _FakeDeepSeek:
+            enabled = True
+
+            async def _chat(self, sys_prompt: str, user_content: str, *, json_mode: bool = False, **kwargs) -> str:
+                if json_mode:
+                    return json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "id": "m1",
+                                    "accept": False,
+                                    "reject_reason": "shitpost",
+                                    "topic": "tequila",
+                                    "clean_question": "",
+                                    "clean_answer": "",
+                                    "confidence": "low",
+                                },
+                                {
+                                    "id": "m2",
+                                    "accept": False,
+                                    "reject_reason": "toxic",
+                                    "topic": "virage",
+                                    "clean_question": "",
+                                    "clean_answer": "",
+                                    "confidence": "low",
+                                },
+                                {
+                                    "id": "m3",
+                                    "accept": True,
+                                    "reject_reason": "",
+                                    "topic": "enginehook",
+                                    "clean_question": "Why is EngineHook not listed on PortWatch?",
+                                    "clean_answer": "EngineHook was kept off PortWatch because the developer tried to bypass the nomination process using alt accounts.",
+                                    "confidence": "high",
+                                },
+                            ]
+                        }
+                    )
+                # Synthesis call: verify learned_qa was injected into the prompt
+                assert "bypass the nomination process" in user_content
+                return "EngineHook is not listed on PortWatch because its developer attempted to bypass the nomination process."
+
+        cands = [
+            {"id": "m1", "author": "mod1", "question": "can i talk about tequila here", "reply": "They turn you into a golden eagle for that"},
+            {"id": "m2", "author": "mod2", "question": "why was my report deleted", "reply": "learn to read idiot, stop ruining our data"},
+            {"id": "m3", "author": "nullishcat", "question": "why is enginehook not on portwatch?", "reply": "dev tried to workaround the nomination process using alts"},
+        ]
+        fake_ds = _FakeDeepSeek()
+        accepted, rejects = asyncio.run(distill_qa_pairs_with_toxicity_filter(cands, fake_ds))
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]["topic"], "enginehook")
+        self.assertEqual(rejects["shitpost"], 1)
+        self.assertEqual(rejects["toxic"], 1)
+
+        mem = MemoryStore(":memory:")
+        try:
+            mem.upsert_learned_qa(
+                guild_id="1576681696193949697",
+                topic=accepted[0]["topic"],
+                question=accepted[0]["question"],
+                answer=accepted[0]["answer"],
+                source_author=accepted[0]["source_author"],
+                source_msg_id=accepted[0]["source_msg_id"],
+                confidence=accepted[0]["confidence"],
+            )
+            cache = _sample_pw_cache()
+            out = asyncio.run(
+                build_answer_reply(
+                    question_text="why is enginehook not on portwatch?",
+                    pw_cache=cache,
+                    memory=mem,
+                    deepseek=fake_ds,
+                )
+            )
+            self.assertIn("bypass the nomination process", out)
+        finally:
+            mem.close()
+
+    def test_parse_harvest_and_qa_commands(self) -> None:
+        p1 = parse_answer_command("@Axion !a harvest 48", "123", require_mention=True)
+        assert p1 is not None
+        self.assertEqual((p1.action, p1.slug), ("harvest", "48"))
+
+        p2 = parse_answer_command("!a qa list", "123", require_mention=False)
+        assert p2 is not None
+        self.assertEqual(p2.action, "qa_list")
+
+        p3 = parse_answer_command("!a qa del 7", "123", require_mention=False)
+        assert p3 is not None
+        self.assertEqual((p3.action, p3.slug), ("qa_del", "7"))
 
 
 if __name__ == "__main__":
