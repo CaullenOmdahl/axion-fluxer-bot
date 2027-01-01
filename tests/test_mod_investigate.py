@@ -261,7 +261,8 @@ class LineageCommandTests(unittest.TestCase):
         self.assertIn("Minor shared", comp)
         self.assertNotIn("Dust1", comp)
         self.assertEqual(embed["fields"][1]["name"], "Relocation / DMCA Chain")
-        self.assertIn("github.com/enginehook6/enginehook", embed["fields"][1]["value"])
+        self.assertIn("enginehook6/enginehook", embed["fields"][1]["value"])
+        self.assertNotIn("github.com/", embed["fields"][1]["value"])
 
     def test_match_lineage_candidates_and_picker(self) -> None:
         from bot.repo_validator import (
