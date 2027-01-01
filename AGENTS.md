@@ -58,8 +58,8 @@ The runtime stores two SQLite databases (configured via env vars, defaulting und
 - Provenance registry tables shared in `memory.db`: `repo_registry`, `repo_endpoints`, `repo_status_overrides`, `anchor_pins`, `witness_receipts`, `ai_results`, `discovery_queue`.
 
 ### `axion-provenance.db` (`bot/provenance/db.py`)
-- `materialized_builds` · `materialized_lineage` · `provenance_edges` — computed v4 lineage & composition slices.
-- `blobs` (`blob_id`, `blob_sha`, `fp_version`, `token_count`, zlib `<QI` `raw_winnow_spans`/`norm_winnow_spans`), `blob_occurrences`, `kgram_index`, `idf_clusters`, `idf_stoplist`.
+- `materialized_builds` (`repo_id`, `provenance_epoch`, `status`, `verdict`, `novel_pct`, `primary_family`, `parent_node`, `lineage_state`, `summary_json`, `detail_json`) · `provenance_edges` (`child_repo_id`, `parent_repo_id`, `role`, `shared_tokens`, `exclusive_pct`, `shared_files`, `containment_*`) · `materialized_lineage`.
+- `blobs` (`blob_id`, `blob_sha`, `fp_version`, `token_count`, zlib `<QI` `raw_winnow_spans`/`norm_winnow_spans`), `blob_occurrences`, `kgram_index` (`fp_version`, `channel`, `hash64`, `blob_id`), `idf_clusters`, `idf_stoplist`.
 - `commits` · `repo_commits` · `repo_commit_heads` · `commit_tree_paths` — commit DAG (`--filter=blob:none`) for fork-parent & directionality proofs.
 
 ## 5. Commands Summary
