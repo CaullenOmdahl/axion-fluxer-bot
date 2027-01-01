@@ -895,6 +895,7 @@ class PortWatchAnswerTests(unittest.TestCase):
                 return [
                     {"id": "r_admin", "name": "Admin"},
                     {"id": "r_mod", "name": "Moderator"},
+                    {"id": "r_moddev", "name": "Mod Developer"},
                     {"id": "r_member", "name": "Member"},
                 ]
 
@@ -904,6 +905,7 @@ class PortWatchAnswerTests(unittest.TestCase):
                     {"user": {"id": "u2", "username": "admin_spicy", "global_name": "SpicyAdmin"}, "roles": ["r_admin"]},
                     {"user": {"id": "u3", "username": "bot_acc", "bot": True}, "roles": ["r_admin"]},
                     {"user": {"id": "u4", "username": "regular_user"}, "roles": ["r_member"]},
+                    {"user": {"id": "u5", "username": "game_modder"}, "roles": ["r_moddev"]},
                 ]
 
             async def read(self, path: str, **params):
