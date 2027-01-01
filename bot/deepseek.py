@@ -233,6 +233,11 @@ class DeepSeekClient:
                     payload["messages"][1]["content"] = text_only
                     user_content = text_only
                     continue
+                if resp.status_code == 429 and any(
+                    tok in resp.text.lower() for tok in ("weekly usage limit", "quota", "insufficient_quota")
+                ):
+                    logger.warning("DeepSeek _chat quota/weekly limit reached (HTTP 429); failing fast without retry")
+                    break
                 if resp.status_code != 429 and resp.status_code < 500:
                     break
                 problem = f"HTTP {resp.status_code}"

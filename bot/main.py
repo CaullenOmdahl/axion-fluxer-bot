@@ -1036,11 +1036,15 @@ class AxionBot:
             if parsed_ans is not None:
                 is_write_macro = parsed_ans.action in ("set", "del", "harvest", "qa_del")
                 if not await self._can_validate(guild_id, author_id, data, is_dm, admin_only=is_write_macro):
-                    await self.fluxer.send_message(
-                        channel_id,
-                        f"<@{author_id}> `!answer` is restricted to authorized moderators/helpers or the bot owner.",
-                        reply_to_message_id=message_id,
-                    )
+                    if is_external_guild:
+                        # Keep external channels clean: react with 🔒 instead of posting public refusal spam.
+                        await self.fluxer.add_reaction(channel_id, message_id, "🔒")
+                    else:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> `!answer` is restricted to authorized moderators/helpers or the bot owner.",
+                            reply_to_message_id=message_id,
+                        )
                     return
 
                 prefix_hint = "@Axion " if is_external_guild else ""

@@ -453,6 +453,15 @@ class PortWatchFeedCache:
         return [m for _, m in scored[:limit]]
 
 
+_KNOWN_RADICLE_BUILD_IDS: dict[str, str] = {
+    "pengvin": "rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+    "wingvin": "rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho",
+    "victorybogdy": "rad:zAcnoYcDAjaT2pVwiEwrtdHZ2DRk",
+    "victorybogdyengine": "rad:zAcnoYcDAjaT2pVwiEwrtdHZ2DRk",
+    "bogdy": "rad:zAcnoYcDAjaT2pVwiEwrtdHZ2DRk",
+}
+
+
 def lookup_axion_build(
     query_or_repo: str,
     memory: Any | None = None,
@@ -463,7 +472,7 @@ def lookup_axion_build(
     if len(q_norm) < 3:
         return {}
 
-    matched_key = ""
+    matched_key = _KNOWN_RADICLE_BUILD_IDS.get(q_norm, "")
     ledger_info: dict[str, Any] = {}
     if memory is not None:
         try:
@@ -472,7 +481,7 @@ def lookup_axion_build(
             entries = []
         for e in entries:
             hay = f"{e.repo_key} {e.display_repo} {e.url}".lower()
-            if q_norm in re.sub(r"[^a-z0-9]+", "", hay):
+            if (matched_key and e.repo_key == matched_key) or (q_norm in re.sub(r"[^a-z0-9]+", "", hay)):
                 matched_key = e.repo_key
                 ledger_info = {
                     "repo_key": e.repo_key,
