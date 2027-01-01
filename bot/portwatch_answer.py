@@ -393,14 +393,14 @@ class PortWatchFeedCache:
     def lookup_build(self, query: str) -> dict[str, Any]:
         """Look up a build across community.json + tracker.json (efforts, candidates, nukedBuilds, flagged, dmca)."""
         q = re.sub(r"[^a-z0-9]+", "", (query or "").lower())
-        if len(q) < 4:
+        if len(q) < 3:
             return {}
 
         out: dict[str, Any] = {}
         comm = self._data.get("community.json") or {}
         builds_map = comm.get("builds") or {}
         # Prefer exact match on display `name` / repo tail / `_id` before substring match
-        # (prevents renamed IDs like `tequila` -> `Merlin` or short English words from false-matching).
+        # (3-char queries like `xcl`/`xel`/`lmb` require exact match so common English words never false-match).
         best_comm: tuple[int, dict[str, Any]] | None = None
         for bid, b in builds_map.items():
             if not isinstance(b, dict):
@@ -436,10 +436,23 @@ class PortWatchFeedCache:
             for entry in tr.get(section) or []:
                 if not isinstance(entry, dict):
                     continue
-                hay = " ".join(str(entry.get(f) or "") for f in fields)
-                if q in re.sub(r"[^a-z0-9]+", "", hay.lower()):
-                    out[section] = entry
-                    break
+                if len(q) == 3:
+                    # Exact token/tail match only for 3-char build names
+                    matched_3 = False
+                    for f in fields:
+                        val = str(entry.get(f) or "")
+                        tail = val.rsplit("/", 1)[-1] if "/" in val else val
+                        if q == re.sub(r"[^a-z0-9]+", "", val.lower()) or q == re.sub(r"[^a-z0-9]+", "", tail.lower()):
+                            matched_3 = True
+                            break
+                    if matched_3:
+                        out[section] = entry
+                        break
+                else:
+                    hay = " ".join(str(entry.get(f) or "") for f in fields)
+                    if q in re.sub(r"[^a-z0-9]+", "", hay.lower()):
+                        out[section] = entry
+                        break
         return out
 
     def search_mods(self, query: str, *, limit: int = 4) -> list[dict[str, Any]]:
@@ -487,8 +500,15 @@ def lookup_axion_build(
         except Exception:
             entries = []
         for e in entries:
+            tail = (e.display_repo or e.repo_key).rsplit("/", 1)[-1]
+            tail_norm = re.sub(r"[^a-z0-9]+", "", tail.lower())
             hay = f"{e.repo_key} {e.display_repo} {e.url}".lower()
-            if (matched_key and e.repo_key == matched_key) or (q_norm in re.sub(r"[^a-z0-9]+", "", hay)):
+            is_hit = (
+                (matched_key and e.repo_key == matched_key)
+                or (q_norm == tail_norm)
+                or (len(q_norm) >= 4 and q_norm in re.sub(r"[^a-z0-9]+", "", hay))
+            )
+            if is_hit:
                 matched_key = e.repo_key
                 ledger_info = {
                     "repo_key": e.repo_key,
@@ -511,7 +531,9 @@ def lookup_axion_build(
         mat = all_mat.get(matched_key) if matched_key else None
         if mat is None:
             for rid, m in all_mat.items():
-                if q_norm in re.sub(r"[^a-z0-9]+", "", rid.lower()):
+                tail = rid.rsplit("/", 1)[-1]
+                tail_norm = re.sub(r"[^a-z0-9]+", "", tail.lower())
+                if q_norm == tail_norm or (len(q_norm) >= 4 and q_norm in re.sub(r"[^a-z0-9]+", "", rid.lower())):
                     matched_key = rid
                     mat = m
                     break
@@ -925,11 +947,15 @@ async def build_answer_reply(
     elif hw.gpu and detected == "8gb" and hw.tier == "capable":
         detected = "best"
 
-    build_candidates = re.findall(r"\b[a-zA-Z][a-zA-Z0-9_-]{3,24}\b", q)
+    build_candidates = re.findall(r"\b[a-zA-Z][a-zA-Z0-9_-]{2,24}\b", q)
     stop_words = {
+        "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one",
+        "our", "out", "day", "get", "has", "him", "his", "how", "man", "new", "now", "old", "see",
+        "two", "way", "who", "did", "its", "let", "put", "say", "she", "too", "use", "why", "any",
+        "gpu", "cpu", "ram", "fps", "amd", "rtx", "gtx", "win", "bot", "mod", "yes", "nah", "lol",
         "what", "which", "where", "when", "with", "that", "this", "from", "have", "does",
         "anyone", "somebody", "someone", "help", "please", "build", "port", "fork", "runner",
-        "best", "good", "work", "working", "crash", "crashing", "fps", "vram", "nvidia",
+        "best", "good", "work", "working", "crash", "crashing", "vram", "nvidia",
         "windows", "linux", "game", "files", "download", "link", "github", "portwatch",
     }
     fused_hits: list[str] = []
@@ -1066,7 +1092,7 @@ Each item has: `id` (source message ID), `author`, `question` (the user question
 STRICT REJECTION RULES (set `"accept": false`):
 1. **Toxicity / Aggression / Snark:** Reject any reply that is rude, insulting, mocking, condescending, hostile, or tells someone to "fuck off" / "learn to read".
 2. **Shitposting / Jokes / Sarcasm / Memes:** Reject jokes, hyperbole, sarcasm, or intentionally wrong/inflammatory answers (e.g. "they turn you into a golden eagle for that", inside jokes, banter).
-3. **Not Reusable / Ephemeral Chatter:** Reject one-off personal conversations, greetings, song links, argument threads, or replies that lack concrete factual information.
+3. **Not Reusable / Off-Topic Chatter:** Reject one-off personal conversations, greetings, song links, argument threads, general PC-hardware/AI trivia unrelated to PortWatch or game ports (e.g. NVIDIA Grace CPUs, CUDA local AI, generic GPU debates), or replies that lack concrete factual information.
 4. **Piracy / Unsafe Advice:** Reject anything that shares or hints at pirated game files, dumps, keys, or unauthorized downloads.
 
 ACCEPTANCE & DISTILLATION RULES (set `"accept": true`):

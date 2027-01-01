@@ -370,6 +370,22 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertEqual(captured[0][1]["type"], "image_url")
         self.assertTrue(captured[0][1]["image_url"]["url"].startswith("data:image/png;base64,"))
 
+    def test_three_letter_exact_build_lookup(self) -> None:
+        class _ProvXcl:
+            def load_materialized_builds(self) -> dict[str, dict]:
+                return {"github.com/ivall/xcl": {"novel_pct": 100.0, "primary_origin": ""}}
+
+        cache = _sample_pw_cache()
+        reply = asyncio.run(
+            build_answer_reply(
+                question_text="Is XCL original code?",
+                pw_cache=cache,
+                provenance=_ProvXcl(),
+            )
+        )
+        self.assertIn("Novel `100.0%`", reply)
+        self.assertIn("builds.dumawtf.com/report/github.com/ivall/xcl", reply)
+
 
 if __name__ == "__main__":
     unittest.main()
