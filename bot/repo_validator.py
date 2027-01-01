@@ -1956,6 +1956,7 @@ _REQUIRE_ECOSYSTEM_RELEVANCE: contextvars.ContextVar[bool] = contextvars.Context
 # Never accept these via public submission or auto-adopt them as README mirror relocations.
 OFF_TOPIC_REPO_BLOCKLIST: frozenset[str] = frozenset({
     "gloriouseggroll/proton-ge-custom",
+    "progsunc/experimentalcheck",
     "valvesoftware/proton",
     "hanskristian-work/vkd3d-proton",
     "doitsujin/dxvk",
@@ -5667,7 +5668,12 @@ class PublicRepoValidator:
                 return _failed(f"Branch, tag or full commit `{branch}` was not found, or the repository is empty.")
             run, stored = await _open(branch, head)
             if stored is not None:
-                return stored
+                # Never resurrect a stale cached report whose resolved mirror/source is now blocklisted.
+                if not (
+                    is_off_topic_blocklisted(stored.resolved_target_spec)
+                    or is_off_topic_blocklisted(stored.resolved_source)
+                ):
+                    return stored
             copy = GitRepo(git_url)
             files = await copy.files(await copy.fetch(head))
             source_blobs = _sources(files)
