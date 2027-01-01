@@ -554,13 +554,25 @@ def build_dashboard_payload(
                     )
 
                     if t0_hits and t0_total_pct >= 5.0:
-                        t0_hits.sort(key=lambda x: (-x[0], -x[1]))
-                        deepest_t0 = t0_hits[0][2]
+                        # Only step Direct Lineage down into a deeper child branch (`epoch_rank > 0`)
+                        # when that branch contributes >= 10.0% exclusive tokens above its ancestors;
+                        # smaller matches on deeper branches (e.g. 0.7% ReVIctory on Boxon) are lateral
+                        # shared code, NEVER vertical Direct Lineage parents.
+                        substantial_child_t0 = [h for h in t0_hits if h[0] > 0 and h[1] >= 10.0]
+                        if substantial_child_t0:
+                            substantial_child_t0.sort(key=lambda x: (-x[0], -x[1]))
+                            deepest_t0 = substantial_child_t0[0][2]
+                        else:
+                            # Fall back to the highest-share Tier 0 root (`epoch_rank == 0`), or highest-share Tier 0 hit.
+                            root_t0 = [h for h in t0_hits if h[0] == 0]
+                            pool = root_t0 or t0_hits
+                            pool.sort(key=lambda x: (-x[1], x[0]))
+                            deepest_t0 = pool[0][2]
                         fam_id = deepest_t0.family or "victory"
                         fam_lbl, fam_col = family_meta(fam_id)
                         v4_path = list(node_path(deepest_t0.node_id))
-                        # If the #1 largest actual donor is a non-anchor repo (>= 5%), append it to Direct Lineage!
-                        if top_is_non_t0 and float(top_peer["pct"]) >= 5.0:
+                        # If the #1 largest actual donor is a non-anchor repo (>= 10%), append it to Direct Lineage.
+                        if top_is_non_t0 and float(top_peer["pct"]) >= 10.0:
                             v4_path.append({
                                 "id": top_peer["id"],
                                 "label": top_peer["label"],
