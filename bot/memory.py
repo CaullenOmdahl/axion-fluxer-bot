@@ -188,6 +188,19 @@ class MemoryStore:
             )
             """
         )
+        # Live-editable quick-answer macros (`!answer` / `!a`) so moderators can add or update
+        # recurring FAQ/policy responses without redeploying the bot.
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS answer_macros (
+                slug TEXT PRIMARY KEY COLLATE NOCASE,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                updated_by TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
         # Human-reviewed web report disputes (comments never enter any scoring LLM prompt).
         self._conn.execute(
             """
@@ -1120,3 +1133,50 @@ class MemoryStore:
             return found
 
         return _walk("prev"), _walk("next")
+
+    # ------------------------------------------------------------------
+    # Quick-answer macros (`!answer` / `!a`)
+    # ------------------------------------------------------------------
+
+    def upsert_answer_macro(self, slug: str, title: str, body: str, updated_by: str = "") -> None:
+        """Create or update a live quick-answer macro by slug."""
+        clean_slug = slug.strip().lower()
+        now = int(time.time())
+        self._conn.execute(
+            """
+            INSERT INTO answer_macros (slug, title, body, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(slug) DO UPDATE SET
+                title = excluded.title,
+                body = excluded.body,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
+            """,
+            (clean_slug, title.strip()[:120], body.strip()[:1800], updated_by, now),
+        )
+        self._conn.commit()
+
+    def delete_answer_macro(self, slug: str) -> bool:
+        """Delete a custom/override quick-answer macro. Returns True if a row was deleted."""
+        cur = self._conn.execute(
+            "DELETE FROM answer_macros WHERE slug = ? COLLATE NOCASE",
+            (slug.strip().lower(),),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def list_answer_macros(self) -> list[dict[str, Any]]:
+        """List all custom/override quick-answer macros stored in SQLite."""
+        rows = self._conn.execute(
+            "SELECT slug, title, body, updated_by, updated_at FROM answer_macros ORDER BY slug ASC"
+        ).fetchall()
+        return [
+            {
+                "slug": str(r[0]),
+                "title": str(r[1]),
+                "body": str(r[2]),
+                "updated_by": str(r[3]),
+                "updated_at": int(r[4]),
+            }
+            for r in rows
+        ]

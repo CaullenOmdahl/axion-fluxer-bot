@@ -42,6 +42,13 @@ from bot.fluxer_client import FluxerClient
 from bot.memory import MemoryStore
 from bot.provenance.db import ProvenanceStore
 from bot.repo_knowledge import RepoKnowledge
+from bot.portwatch_answer import (
+    ANSWER_REACTION_EMOJI,
+    PortWatchFeedCache,
+    build_answer_reply,
+    get_effective_macros,
+    parse_answer_command,
+)
 from bot.repo_ledger import (
     VALID_STATUSES,
     backfill_ledger_from_cache,
@@ -157,6 +164,9 @@ class AxionBot:
         self._upstream_worker_task: asyncio.Task[None] | None = None
         # Reaction-based `!lineage` disambiguation pickers keyed by bot message_id (5-min TTL).
         self._lineage_pickers: dict[str, dict[str, Any]] = {}
+        # Live PortWatch JSON feed cache + cooldown map for moderator-invoked `!answer` / `!a`.
+        self.pw_feeds = PortWatchFeedCache()
+        self._answer_cooldowns: dict[str, float] = {}
 
     async def close(self) -> None:
         if self._upstream_worker_task is not None and not self._upstream_worker_task.done():
@@ -166,6 +176,7 @@ class AxionBot:
             except asyncio.CancelledError:
                 pass
         await self.tools.close()
+        await self.pw_feeds.close()
         await self.repo.close()
         await self.fluxer.close()
         await self.deepseek.close()
@@ -447,9 +458,71 @@ class AxionBot:
         if not replaced:
             await self.fluxer.send_message(ch_id, "", embeds=[embed], reply_to_message_id=message_id)
 
+    async def _handle_answer_reaction(self, data: dict[str, Any]) -> None:
+        """1-click moderator quick-answer trigger when an authorized user reacts with `📘`."""
+        user_id = str(data.get("user_id") or "")
+        if not user_id or user_id == self.fluxer.bot_user_id:
+            return
+        emoji_obj = data.get("emoji") or {}
+        emoji_name = str(emoji_obj.get("name") or "") if isinstance(emoji_obj, dict) else str(emoji_obj)
+        if emoji_name != ANSWER_REACTION_EMOJI:
+            return
+        ch_id = str(data.get("channel_id") or "")
+        msg_id = str(data.get("message_id") or "")
+        raw_gid = str(data.get("guild_id") or "")
+        if not ch_id or not msg_id:
+            return
+        if raw_gid and raw_gid in self.cfg.disabled_guild_ids:
+            return
+        # Strictly authorized roles / bot owner only.
+        if not await self._can_validate(raw_gid or self.cfg.guild_id, user_id, {}, is_dm=not raw_gid, admin_only=False):
+            return
+
+        cd_key = f"rx:{ch_id}:{msg_id}"
+        now = time.monotonic()
+        if (now - self._answer_cooldowns.get(cd_key, 0.0)) < 120.0:
+            return
+        self._answer_cooldowns[cd_key] = now
+
+        target = await self.fluxer.read(f"/channels/{ch_id}/messages/{msg_id}")
+        if not isinstance(target, dict):
+            return
+        target_author = target.get("author") or {}
+        if target_author.get("bot"):
+            return
+        q_text = str(target.get("content") or "").strip()
+        if not q_text:
+            return
+
+        ctx_lines: list[str] = []
+        try:
+            recent = await self.fluxer.get_recent_messages(ch_id, limit=6)
+            for m in reversed(recent):
+                if str(m.get("id") or "") == msg_id:
+                    continue
+                if (m.get("author") or {}).get("bot"):
+                    continue
+                mc = str(m.get("content") or "").strip()
+                if mc:
+                    ctx_lines.append(f"{(m.get('author') or {}).get('username', 'user')}: {mc[:180]}")
+        except Exception:
+            pass
+
+        reply_text = await build_answer_reply(
+            question_text=q_text,
+            context_lines=ctx_lines[-3:],
+            pw_cache=self.pw_feeds,
+            memory=self.memory,
+            provenance=self.provenance,
+            deepseek=self.deepseek,
+        )
+        if reply_text:
+            await self.fluxer.send_message(ch_id, reply_text, reply_to_message_id=msg_id)
+
     async def handle_event(self, event_name: str, data: dict[str, Any]) -> None:
         if event_name == "MESSAGE_REACTION_ADD":
             await self._handle_lineage_reaction(data, removed=False)
+            await self._handle_answer_reaction(data)
             return
         if event_name == "MESSAGE_REACTION_REMOVE":
             await self._handle_lineage_reaction(data, removed=True)
@@ -936,6 +1009,141 @@ class AxionBot:
                 finally:
                     if waiting_id:
                         self.memory.remove_pending_validation(waiting_id)
+                return
+
+        # --- Moderator Quick-Answer Helper (`@Axion !a [topic]` / `@Axion !answer [topic]`) ---
+        # INVARIANT (mod-invoked-only): never auto-responds in external guilds; only fires when
+        # explicitly invoked by an authorized moderator/helper or the bot owner.
+        if event_name == "MESSAGE_CREATE":
+            parsed_ans = parse_answer_command(
+                content,
+                self.fluxer.bot_user_id or "",
+                require_mention=is_external_guild,
+            )
+            if parsed_ans is not None:
+                is_write_macro = parsed_ans.action in ("set", "del")
+                if not await self._can_validate(guild_id, author_id, data, is_dm, admin_only=is_write_macro):
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> `!answer` is restricted to authorized moderators/helpers or the bot owner.",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+
+                prefix_hint = "@Axion " if is_external_guild else ""
+                if parsed_ans.action == "help":
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"**Quick-Answer Helper (`!a` / `!answer`):**\n"
+                        f"• Reply to a question with `{prefix_hint}!a` — auto-matches saved topics, live PortWatch JSON, and Axion provenance\n"
+                        f"• Reply with `{prefix_hint}!a <topic_or_build>` — instant topic card or fused PortWatch+Axion build summary\n"
+                        f"• React with {ANSWER_REACTION_EMOJI} on any question — 1-click auto-answer\n"
+                        f"• `{prefix_hint}!a list` — list saved topics\n"
+                        f"• `{prefix_hint}!a set <slug> <text>` / `{prefix_hint}!a del <slug>` — add/edit/remove topics live (no redeploy)",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+
+                if parsed_ans.action == "list":
+                    macros = get_effective_macros(self.memory)
+                    custom_slugs = {r["slug"].lower() for r in self.memory.list_answer_macros()}
+                    lines = [f"**Saved Quick-Answer Topics ({len(macros)}):**"]
+                    for k in sorted(macros.keys()):
+                        tag = " *(custom)*" if k in custom_slugs else ""
+                        lines.append(f"• `{k}` — {macros[k][0]}{tag}")
+                    lines.append(f"\nInvoke by replying with `{prefix_hint}!a <topic>` (or bare `{prefix_hint}!a` / {ANSWER_REACTION_EMOJI} reaction).")
+                    await self.fluxer.send_message(channel_id, "\n".join(lines), reply_to_message_id=message_id)
+                    return
+
+                if parsed_ans.action == "set":
+                    if not parsed_ans.slug or not parsed_ans.text:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Usage: `{prefix_hint}!a set <slug> <answer text>` (optional `Title | Body` format).",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    if "|" in parsed_ans.text:
+                        raw_title, raw_body = parsed_ans.text.split("|", 1)
+                        m_title = raw_title.strip() or parsed_ans.slug.title()
+                        m_body = raw_body.strip()
+                    else:
+                        m_title = parsed_ans.slug.replace("_", " ").replace("-", " ").title()
+                        m_body = parsed_ans.text.strip()
+                    self.memory.upsert_answer_macro(parsed_ans.slug, m_title, m_body, updated_by=author_name)
+                    await self.fluxer.send_message(
+                        channel_id,
+                        f"<@{author_id}> Saved quick-answer topic **`{parsed_ans.slug}`** (`{m_title}`). Use `{prefix_hint}!a {parsed_ans.slug}` anytime.",
+                        reply_to_message_id=message_id,
+                    )
+                    return
+
+                if parsed_ans.action == "del":
+                    if not parsed_ans.slug:
+                        await self.fluxer.send_message(
+                            channel_id,
+                            f"<@{author_id}> Usage: `{prefix_hint}!a del <slug>`",
+                            reply_to_message_id=message_id,
+                        )
+                        return
+                    removed_ok = self.memory.delete_answer_macro(parsed_ans.slug)
+                    msg_out = (
+                        f"<@{author_id}> Removed custom topic override **`{parsed_ans.slug}`**."
+                        if removed_ok
+                        else f"<@{author_id}> No custom override found for `{parsed_ans.slug}`."
+                    )
+                    await self.fluxer.send_message(channel_id, msg_out, reply_to_message_id=message_id)
+                    return
+
+                # action == "answer": resolve replied-to message if present so we ping the asker directly.
+                ref_msg = data.get("referenced_message") if isinstance(data.get("referenced_message"), dict) else None
+                ref_obj = data.get("message_reference") if isinstance(data.get("message_reference"), dict) else None
+                target_msg_id = str((ref_msg or {}).get("id") or (ref_obj or {}).get("message_id") or "")
+                target_text = str((ref_msg or {}).get("content") or "").strip()
+
+                if target_msg_id and not target_text:
+                    fetched = await self.fluxer.read(f"/channels/{channel_id}/messages/{target_msg_id}")
+                    if isinstance(fetched, dict):
+                        target_text = str(fetched.get("content") or "").strip()
+
+                reply_target_id = target_msg_id or message_id
+                question_text = target_text or parsed_ans.text
+
+                cd_key = f"ans:{channel_id}:{parsed_ans.slug or reply_target_id}"
+                now = time.monotonic()
+                if (now - self._answer_cooldowns.get(cd_key, 0.0)) < 30.0:
+                    return
+                self._answer_cooldowns[cd_key] = now
+
+                ctx_lines: list[str] = []
+                if not parsed_ans.slug:
+                    try:
+                        recent = await self.fluxer.get_recent_messages(channel_id, limit=6)
+                        for m in reversed(recent):
+                            mid = str(m.get("id") or "")
+                            if mid in (message_id, target_msg_id) or (m.get("author") or {}).get("bot"):
+                                continue
+                            mc = str(m.get("content") or "").strip()
+                            if mc:
+                                ctx_lines.append(f"{(m.get('author') or {}).get('username', 'user')}: {mc[:180]}")
+                    except Exception:
+                        pass
+
+                reply_text = await build_answer_reply(
+                    slug=parsed_ans.slug,
+                    question_text=question_text,
+                    context_lines=ctx_lines[-3:],
+                    pw_cache=self.pw_feeds,
+                    memory=self.memory,
+                    provenance=self.provenance,
+                    deepseek=self.deepseek,
+                )
+                if reply_text:
+                    await self.fluxer.send_message(
+                        channel_id,
+                        reply_text,
+                        reply_to_message_id=reply_target_id,
+                    )
                 return
 
         if is_external_guild:
