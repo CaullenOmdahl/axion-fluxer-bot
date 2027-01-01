@@ -152,6 +152,11 @@ DEFAULT_ANSWER_MACROS: dict[str, tuple[str, str]] = {
         "PortWatch focuses on clean-room emulation (staying within DMCA's safe scope): it never hosts game files, links to game files, or build binaries, and does not back crypto memecoins, gambling/betting ads, or unfiltered NSFW sites. "
         "Getting listed requires nomination by a **Veteran Tester** (with 10 Trusted Tester endorsements) and community testing/vetting — while no third-party build can be guaranteed 100% malware-free, the vetting process keeps the leaderboard clean and reputable.",
     ),
+    "axion": (
+        "About Axion Bot",
+        "Axion is a moderator-invoked helper & code-lineage validator (<https://builds.dumawtf.com>) — it is **not** the official PortWatch server bot. "
+        "Moderators invoke it to pull live PortWatch Lab scores, FAQs, and forensic provenance checks without repeating the same answers all day.",
+    ),
 }
 
 # Short aliases so mods can type even fewer characters.
@@ -195,6 +200,8 @@ MACRO_ALIASES: dict[str, str] = {
     "safety": "listing",
     "virus": "listing",
     "malware": "listing",
+    "bot": "axion",
+    "about": "axion",
 }
 
 
@@ -632,6 +639,8 @@ def detect_macro_slug(text: str, custom_slugs: set[str] | None = None) -> str | 
     if not low:
         return None
 
+    if re.search(r"\b(what is this.*bot|who (made|is) (this bot|axion)|what does axion do)\b", low):
+        return "axion"
     if re.search(r"\b(gta\s*hub|gtahub\.st)\b", low):
         return "gtahub"
     if re.search(r"\b(memecoin|meme\s*coin|crypto|token|donate|donation|rug\s*pull|betting|gambl)\b", low):
@@ -1089,7 +1098,7 @@ async def distill_qa_pairs_with_toxicity_filter(
     candidates: list[dict[str, str]],
     deepseek: Any,
     *,
-    batch_size: int = 12,
+    batch_size: int = 5,
 ) -> tuple[list[dict[str, str]], dict[str, int]]:
     """Filter candidate Q&A pairs through DeepSeek's anti-toxicity/shitpost rubric.
 
@@ -1108,8 +1117,8 @@ async def distill_qa_pairs_with_toxicity_filter(
                 _HARVEST_FILTER_PROMPT,
                 payload_str,
                 json_mode=True,
-                max_tokens=1400,
-                timeout=45.0,
+                max_tokens=4096,
+                timeout=60.0,
             )
             parsed = json.loads(raw)
         except Exception as exc:
