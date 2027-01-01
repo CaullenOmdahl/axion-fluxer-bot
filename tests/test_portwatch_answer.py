@@ -16,6 +16,7 @@ from bot.portwatch_answer import (
     is_roast_exempt,
     parse_answer_command,
 )
+from bot.repo_ledger import seed_curated_ledger_entries
 
 
 def _sample_pw_cache() -> PortWatchFeedCache:
@@ -144,6 +145,28 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertEqual(detect_macro_slug("vodka-continued is dead? codefloe is 404"), "vodka")
         self.assertEqual(detect_macro_slug("are gifs special permission?"), "roles")
         self.assertEqual(detect_macro_slug("VIrage doesn't support this build, how do I test?"), "virage")
+        self.assertEqual(detect_macro_slug("what is CNF 2.0?"), "cnf")
+        self.assertEqual(detect_macro_slug("where do I get CNF / CNF's Fluxer link?"), "cnf")
+        self.assertEqual(detect_macro_slug("does CNF support keyboard and mouse?"), "cnf")
+
+    def test_cnf_macro_and_unvalidated_ledger_card(self) -> None:
+        mem = MemoryStore(":memory:")
+        try:
+            seed_curated_ledger_entries(mem)
+            cache = _sample_pw_cache()
+            reply = asyncio.run(build_answer_reply(slug="cnf", pw_cache=cache, memory=mem))
+            self.assertIn("CNF (Closed-Source Binary Build)", reply)
+            self.assertIn("Fluxer server", reply)
+            self.assertIn("UNVALIDATED", reply)
+            self.assertIn("builds.dumawtf.com/report/direct/cnf", reply)
+            self.assertNotIn("https://fluxer", reply)
+
+            card = format_fused_build_summary("cnf", cache, mem, None)
+            self.assertIn("**CNF**", card)
+            self.assertIn("Verdict `UNVALIDATED`", card)
+            self.assertIn("builds.dumawtf.com/report/direct/cnf", card)
+        finally:
+            mem.close()
 
     def test_live_best_builds_fused_with_axion_provenance(self) -> None:
         cache = _sample_pw_cache()

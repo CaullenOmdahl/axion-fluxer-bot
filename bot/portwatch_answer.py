@@ -41,15 +41,15 @@ ROAST_EXEMPT_USERNAMES = frozenset({"4lwayz", "4lways", "nullishcat", "nullish"}
 
 _SELF_ROAST_FALLBACKS: tuple[str, ...] = (
     "{name} really hit {trigger} on their own message. Mod perms and still can't read your own post back — impressive.",
-    "You wrote it, you sent it, then you called a bot on it. {name}, blink twice if the mod role is the only thing carrying you.",
+    "You wrote it, you sent it, then you called a bot on it with {trigger}. {name}, blink twice if the mod role is the only thing carrying you.",
     "Self-invoking with {trigger} is the digital equivalent of arguing with your reflection and asking a third opinion. {name}, touch grass.",
-    "Bro {name} just summoned me on his own comment like I'm his unpaid assistant and not a witness to whatever that post was.",
-    "A moderator. A whole moderator. Needed a bot to explain their own message back to them. {name}, that is not the flex you think it is.",
+    "Bro {name} just summoned me on his own comment with {trigger} like I'm his unpaid assistant and not a witness to whatever that post was.",
+    "A moderator. A whole moderator. Needed {trigger} on a bot to explain their own message back to them. {name}, that is not the flex you think it is.",
     "Imagine being {name}, holding actual mod powers, and still outsourcing your own reading comprehension to {trigger}.",
     "{name}, you had one job: type a message and leave it alone. You hit send, then snitched on yourself with {trigger}. Incredible.",
-    "I'm supposed to answer questions, but {name} just made the whole server a question: why did you invoke me on your own post?",
+    "I'm supposed to answer questions, but {name} just used {trigger} on their own post and made the whole server a question: why did you invoke me on your own comment?",
     "The audacity of {name} using {trigger} on their own message — your ego called and it's suing for damages from that post.",
-    "Nothing says 'I'm the authority here' like {name} self-reporting their own message to a bot. Read your own post, champ.",
+    "Nothing says 'I'm the authority here' like {name} self-reporting their own message to a bot with {trigger}. Read your own post, champ.",
 )
 
 
@@ -131,6 +131,15 @@ DEFAULT_ANSWER_MACROS: dict[str, tuple[str, str]] = {
         "EngineHook Status",
         "EngineHook is tracked separately from the main leaderboard until it meets PortWatch's testing/verification criteria. "
         "Always check a build's README before running it — if a tool patches or duplicates game files, keep a clean backup if you switch between builds.",
+    ),
+    "cnf": (
+        "CNF (Closed-Source Binary Build)",
+        "**CNF** is a closed-source C++20/D3D12 Windows build distributed directly by CNF through their **Fluxer server** — "
+        "there is no public repo, source release, or trustworthy download link. **Axion Validator cannot inspect or validate it**; "
+        "it is recorded as **UNVALIDATED** with no PASS/FAIL, fidelity, DMCA, or novel-code score, and no exception is made when "
+        "source cannot be verified. PortWatch has no issue with CNF existing or being discussed, but it is not vetted or officially "
+        "listed — find and try it **at your own risk**, and don't post binaries/mirrors here. Community reports on CNF 2.0/latest "
+        "DX12 mention mixed quality and no keyboard/mouse support; saves live under AppData/Local with an in-menu import option.",
     ),
     "virage": (
         "Testing & VIrage Fallback",
@@ -680,6 +689,8 @@ def detect_macro_slug(text: str, custom_slugs: set[str] | None = None) -> str | 
 
     if re.search(r"\b(what is this.*bot|who (made|is) (this bot|axion)|what does axion do)\b", low):
         return "axion"
+    if re.search(r"\bcnf\b", low):
+        return "cnf"
     if re.search(r"\b(gta\s*hub|gtahub\.st)\b", low):
         return "gtahub"
     if re.search(r"\b(memecoin|meme\s*coin|crypto|token|donate|donation|rug\s*pull|betting|gambl)\b", low):
@@ -946,7 +957,7 @@ async def build_answer_reply(
                 live = _format_live_best_builds(pw_cache, memory, provenance, gpu=gpu, os_name=os_name)
                 if live:
                     parts.append(live)
-            elif resolved in ("tequila", "vodka", "wingvin", "enginehook"):
+            elif resolved in ("tequila", "vodka", "wingvin", "enginehook", "cnf"):
                 fused = format_fused_build_summary(resolved, pw_cache, memory, provenance)
                 if fused:
                     parts.append(fused)
@@ -993,7 +1004,7 @@ async def build_answer_reply(
             fused_hits.append(card)
             if len(fused_hits) >= 2:
                 break
-    if detected in ("tequila", "vodka", "wingvin", "enginehook") and detected not in seen_toks:
+    if detected in ("tequila", "vodka", "wingvin", "enginehook", "cnf") and detected not in seen_toks:
         card = format_fused_build_summary(detected, pw_cache, memory, provenance)
         if card:
             fused_hits.append(card)
@@ -1086,7 +1097,7 @@ async def build_answer_reply(
     if detected and detected in macros:
         title, body = macros[detected]
         parts = [f"**{title}**\n{body}"]
-        if detected in ("tequila", "vodka", "wingvin", "enginehook"):
+        if detected in ("tequila", "vodka", "wingvin", "enginehook", "cnf"):
             # Only attach the fused card for the detected topic itself — never an unrelated build
             # that happened to appear earlier in the user's message.
             fused_self = format_fused_build_summary(detected, pw_cache, memory, provenance)

@@ -161,6 +161,82 @@ def canonical_key_from_parts(host: str, repo: str, url: str = "") -> tuple[str, 
     return (repo_key, clean_slug or display, host_l, resolved_url)
 
 
+CURATED_LEDGER_ENTRIES: tuple[dict[str, Any], ...] = (
+    {
+        "repo_key": "direct/cnf",
+        "display_repo": "CNF",
+        "host": "direct",
+        "url": "",
+        "status": "active",
+        "verdict": "UNVALIDATED",
+        "notes": (
+            "Closed-source direct binary build by CNF — no repository. Files/source are distributed only "
+            "via CNF's Fluxer server; Axion Validator cannot fetch, inspect, or validate the source, so this "
+            "is recorded as UNVALIDATED with no fidelity, DMCA-risk, or novel-code score. No trustworthy "
+            "download link exists and no exception is made for unverifiable sources — PortWatch has no issue "
+            "with CNF, but users find and try it at their own risk. This entry records availability only, not endorsement."
+        ),
+        "registry_notes": (
+            "Curated: CNF — closed-source direct binary distributed via CNF's Fluxer only; no repo/source; unvalidated."
+        ),
+        "reason": (
+            "Curated entry: CNF is a closed-source direct binary distributed only via CNF's Fluxer server; "
+            "no repo/source; cannot validate; no trustworthy link; find and try at own risk."
+        ),
+    },
+)
+
+
+def seed_curated_ledger_entries(memory: Any) -> None:
+    """Ensure curated non-repository build entries exist in the durable ledger + registry.
+
+    `INSERT OR IGNORE` keeps manual operator edits authoritative once a row exists.
+    """
+    now = int(time.time())
+    conn = memory._conn
+    tables = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    for entry in CURATED_LEDGER_ENTRIES:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO repo_ledger (
+                repo_key, display_repo, host, url, status, last_verdict,
+                last_fidelity, last_dmca_risk, last_novel_pct, last_license,
+                last_branch, last_head_sha, last_validated_at, validation_count, notes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, '', '', '', 0, 0, ?, ?)
+            """,
+            (
+                entry["repo_key"], entry["display_repo"], entry["host"], entry["url"],
+                entry["status"], entry["verdict"], entry["notes"], now,
+            ),
+        )
+        if "repo_registry" in tables:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO repo_registry (
+                    repo_id, display_repo, primary_host, primary_url,
+                    discovered_via, quarantined, repo_created_at, first_seen_at, notes, updated_at
+                ) VALUES (?, ?, ?, ?, 'curated', 0, NULL, ?, ?, ?)
+                """,
+                (
+                    entry["repo_key"], entry["display_repo"], entry["host"], entry["url"],
+                    now, entry["registry_notes"], now,
+                ),
+            )
+        if "repo_status_overrides" in tables:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO repo_status_overrides (
+                    repo_id, status, is_manual_lock, reason, set_by, updated_at
+                ) VALUES (?, ?, 1, ?, 'curated', ?)
+                """,
+                (entry["repo_key"], entry["status"], entry["reason"], now),
+            )
+    conn.commit()
+
+
 @dataclass(frozen=True)
 class LedgerCommand:
     """Parsed `!ledger` subcommand."""

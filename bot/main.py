@@ -63,6 +63,7 @@ from bot.repo_ledger import (
     is_dmca_takedown_error,
     normalize_status,
     parse_ledger_command,
+    seed_curated_ledger_entries,
 )
 from bot.repo_merger import review_merge_candidates
 from bot.repo_validator import (
@@ -146,6 +147,7 @@ class AxionBot:
             own_token=cfg.github_token,
         )
         self._seed_local_reports()
+        seed_curated_ledger_entries(self.memory)
         self.validator.backfill_offline_cache_metadata()
         self.repo = RepoKnowledge(cfg.docs_dir, cfg.github_repo, cfg.github_token)
         self.admin = AdminTools(self.fluxer, self.strikes, self.memory, cfg)
@@ -501,7 +503,7 @@ class AxionBot:
         target_author_id = str(target_author.get("id") or "")
         target_author_name = str(target_author.get("username") or "")
         if target_author_id and target_author_id == user_id and not is_roast_exempt(target_author_name):
-            roast = await build_self_invoke_roast(target_author_name, q_text, self.deepseek)
+            roast = await build_self_invoke_roast(target_author_name, q_text, self.deepseek, trigger="📘")
             await self.fluxer.send_message(ch_id, roast, reply_to_message_id=msg_id, suppress_embeds=True)
             return
 
@@ -1201,7 +1203,7 @@ class AxionBot:
 
                 # Easter egg: if a non-exempt moderator invokes `!a` on their own message, roast them.
                 if target_msg_id and target_author_id == author_id and not is_roast_exempt(author_name):
-                    roast = await build_self_invoke_roast(author_name, target_text, self.deepseek)
+                    roast = await build_self_invoke_roast(author_name, target_text, self.deepseek, trigger="!a")
                     await self.fluxer.send_message(
                         channel_id,
                         roast,

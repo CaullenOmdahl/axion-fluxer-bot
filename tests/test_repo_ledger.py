@@ -12,6 +12,7 @@ from bot.repo_ledger import (
     format_ledger_list_embed,
     normalize_status,
     parse_ledger_command,
+    seed_curated_ledger_entries,
 )
 from bot.repo_validator import ValidationReport, _validation_report_to_dict
 
@@ -44,6 +45,42 @@ class TestRepoLedger(unittest.TestCase):
         self.assertEqual(normalize_status("moved"), "relocated")
         self.assertEqual(normalize_status("404"), "unreachable")
         self.assertEqual(normalize_status("unknown"), "")
+
+    def test_seed_curated_ledger_entries_durable(self):
+        from bot.provenance.db import ProvenanceStore
+
+        prov = ProvenanceStore(
+            str(Path(self._tmp.name) / "mem.db"),
+            str(Path(self._tmp.name) / "prov.db"),
+        )
+        try:
+            seed_curated_ledger_entries(self.mem)
+            seed_curated_ledger_entries(self.mem)
+            e = self.mem.get_ledger_entry("direct/cnf")
+            assert e is not None
+            self.assertEqual(e.display_repo, "CNF")
+            self.assertEqual(e.host, "direct")
+            self.assertEqual(e.url, "")
+            self.assertEqual(e.status, "active")
+            self.assertEqual(e.last_verdict, "UNVALIDATED")
+            self.assertEqual(e.validation_count, 0)
+            self.assertIn("Fluxer", e.notes)
+
+            reg = self.mem._conn.execute(
+                "SELECT discovered_via, primary_url FROM repo_registry WHERE repo_id = 'direct/cnf'"
+            ).fetchone()
+            assert reg is not None
+            self.assertEqual(reg[0], "curated")
+            self.assertEqual(reg[1], "")
+
+            ov = self.mem._conn.execute(
+                "SELECT status, is_manual_lock FROM repo_status_overrides WHERE repo_id = 'direct/cnf'"
+            ).fetchone()
+            assert ov is not None
+            self.assertEqual(ov[0], "active")
+            self.assertEqual(ov[1], 1)
+        finally:
+            prov.close()
 
     def test_record_validation_and_cross_repo_relocation_chain(self):
         # 1. Record an initial GitHub validation
