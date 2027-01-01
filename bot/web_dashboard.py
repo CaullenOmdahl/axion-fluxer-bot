@@ -488,8 +488,116 @@ def build_dashboard_payload(
                     "v": 4,
                 })
             if comp_v4:
+                from .lineage import FAMILY_BY_ID, NODE_BY_ID, family_meta, node_path
+
                 item["lineage"]["composition"] = comp_v4
-                item["novel_pct"] = round(float(mat.get("novel_pct") or 0.0), 1)
+                item["lineage"]["exact_breakdown"] = True
+                v4_novel = round(float(mat.get("novel_pct") or 0.0), 1)
+                item["novel_pct"] = v4_novel
+                total_matched_pct = round(max(0.0, 100.0 - v4_novel), 1)
+                lin_state = str(mat.get("lineage_state") or "")
+                peer_comp = [
+                    s for s in comp_v4
+                    if s["id"] not in ("original", "minor_shared", "backbone_self")
+                    and s["role"] not in ("original", "minor", "horizontal_minor")
+                    and float(s["pct"] or 0.0) > 0.0
+                ]
+
+                # Drive `overlap_matches` from actual v4 provenance slices across ALL tracked repos
+                # (preserving legacy file-count metadata when a peer also appeared in legacy anchors).
+                legacy_om_by_slug = {
+                    str(m.get("repo") or "").lower(): m
+                    for m in (item.get("overlap_matches") or [])
+                    if isinstance(m, dict)
+                }
+                v4_overlap: list[dict[str, Any]] = []
+                for ps in peer_comp:
+                    ps_label = str(ps["label"])
+                    leg = legacy_om_by_slug.get(ps_label.lower()) or {}
+                    v4_overlap.append({
+                        "anchor": ps_label,
+                        "repo": ps_label,
+                        "repo_id": ps["id"],
+                        "shared_files": int(leg.get("shared_files") or 0),
+                        "total_files": int(leg.get("total_files") or item.get("source_files") or 0),
+                        "shared_pct": round(float(ps["pct"]), 1),
+                    })
+                if v4_overlap:
+                    item["overlap_matches"] = v4_overlap
+
+                # Drive Direct Lineage (`path`, `parent_node`, `parent_pct`, `primary_family`) from
+                # actual v4 provenance across all tracked repos, not just legacy 19-anchor matches.
+                self_canon_rid = canonical_repo_id(e.host or "", e.display_repo or e.repo_key, url=e.url or "")
+                self_t0 = TIER0_BY_REPO_ID.get(_canon_slice_id(self_canon_rid))
+                if lin_state == "backbone_self" and self_t0 is not None and self_t0.node_id in NODE_BY_ID:
+                    fam_id = self_t0.family or "victory"
+                    fam_lbl, fam_col = family_meta(fam_id)
+                    item["lineage"]["is_backbone_self"] = True
+                    item["lineage"]["primary_family"] = fam_id
+                    item["lineage"]["primary_family_label"] = fam_lbl
+                    item["lineage"]["primary_family_color"] = fam_col
+                    item["lineage"]["parent_node"] = self_t0.node_id
+                    item["lineage"]["parent_pct"] = total_matched_pct if total_matched_pct > 0 else None
+                    item["lineage"]["path"] = node_path(self_t0.node_id)
+                elif peer_comp and total_matched_pct >= 5.0:
+                    # Find deepest Tier 0 backbone node present in v4 slices (highest epoch_rank, tiebreak pct DESC).
+                    t0_hits: list[tuple[int, float, Any]] = []
+                    for ps in peer_comp:
+                        pr = TIER0_BY_REPO_ID.get(ps["id"])
+                        if pr is not None and pr.node_id and pr.node_id in NODE_BY_ID:
+                            t0_hits.append((int(pr.epoch_rank), float(ps["pct"]), pr))
+                    t0_total_pct = sum(h[1] for h in t0_hits)
+                    top_peer = peer_comp[0]
+                    top_is_non_t0 = (
+                        top_peer["id"] not in TIER0_BY_REPO_ID
+                        or (TIER0_BY_REPO_ID[top_peer["id"]].node_id not in NODE_BY_ID)
+                    )
+
+                    if t0_hits and t0_total_pct >= 5.0:
+                        t0_hits.sort(key=lambda x: (-x[0], -x[1]))
+                        deepest_t0 = t0_hits[0][2]
+                        fam_id = deepest_t0.family or "victory"
+                        fam_lbl, fam_col = family_meta(fam_id)
+                        v4_path = list(node_path(deepest_t0.node_id))
+                        # If the #1 largest actual donor is a non-anchor repo (>= 5%), append it to Direct Lineage!
+                        if top_is_non_t0 and float(top_peer["pct"]) >= 5.0:
+                            v4_path.append({
+                                "id": top_peer["id"],
+                                "label": top_peer["label"],
+                                "slug": top_peer["label"],
+                                "color": top_peer["color"],
+                            })
+                        item["lineage"]["primary_family"] = fam_id
+                        item["lineage"]["primary_family_label"] = fam_lbl
+                        item["lineage"]["primary_family_color"] = fam_col
+                        item["lineage"]["parent_node"] = deepest_t0.node_id
+                        item["lineage"]["parent_pct"] = total_matched_pct
+                        item["lineage"]["path"] = v4_path
+                    elif top_is_non_t0 and float(top_peer["pct"]) >= 5.0:
+                        # Actual non-anchor upstream lineage (no Tier 0 backbone >= 5%)!
+                        item["lineage"]["primary_family"] = f"custom:{top_peer['id']}"
+                        item["lineage"]["primary_family_label"] = top_peer["label"]
+                        item["lineage"]["primary_family_color"] = top_peer["color"]
+                        item["lineage"]["parent_node"] = None
+                        item["lineage"]["parent_pct"] = total_matched_pct
+                        item["lineage"]["path"] = [{
+                            "id": top_peer["id"],
+                            "label": top_peer["label"],
+                            "slug": top_peer["label"],
+                            "color": top_peer["color"],
+                        }]
+                elif total_matched_pct < 5.0 and lin_state != "backbone_self":
+                    item["lineage"]["primary_family"] = "independent"
+                    item["lineage"]["primary_family_label"] = "Independent / Clean-Room"
+                    item["lineage"]["primary_family_color"] = "#22c55e"
+                    item["lineage"]["parent_node"] = None
+                    item["lineage"]["parent_pct"] = None
+                    item["lineage"]["path"] = [{
+                        "id": "independent",
+                        "label": "Independent / Clean-Room",
+                        "slug": "",
+                        "color": "#22c55e",
+                    }]
             item["provenance"] = {
                 "epoch": mat.get("provenance_epoch", ""),
                 "fp_version": mat.get("fp_version", 4),
@@ -679,7 +787,71 @@ def build_detail_payload(memory: Any, repo_key: str, *, provenance: Any = None) 
                 item["remediation"] = cached["remediation"]
                 item["name_scan_complete"] = cached["name_scan_complete"]
                 item["dev_mode"] = cached["dev_mode"]
-            item["closest_relatives"] = compute_closest_relatives(item, full["entries"], limit=5)
+            # Prefer actual v4 provenance peer slices (direct + reverse across all tracked repos)
+            # for Closest Relatives; fall back to legacy anchor-vector similarity if unmaterialized.
+            v4_rels: list[dict[str, Any]] = []
+            if item.get("provenance") and isinstance(item["provenance"].get("slices"), list):
+                from .provenance.constants import canonical_repo_id
+
+                target_cid = canonical_repo_id(
+                    item.get("host") or "",
+                    item.get("display_repo") or item["repo_key"],
+                    url=item.get("url") or "",
+                )
+                entry_by_cid: dict[str, dict[str, Any]] = {}
+                for ent in full["entries"]:
+                    ent_cid = canonical_repo_id(
+                        ent.get("host") or "",
+                        ent.get("display_repo") or ent["repo_key"],
+                        url=ent.get("url") or "",
+                    )
+                    entry_by_cid[ent_cid] = ent
+                    entry_by_cid[ent["repo_key"]] = ent
+
+                rel_scores: dict[str, tuple[float, str, dict[str, Any]]] = {}
+                for sl in item["provenance"]["slices"]:
+                    sid = str(sl.get("id") or "")
+                    if sid in ("original", "minor_shared", "backbone_self") or sid == target_cid:
+                        continue
+                    pct_v = round(float(sl.get("pct") or 0.0), 1)
+                    peer_ent = entry_by_cid.get(sid)
+                    if peer_ent is None or peer_ent["repo_key"] == item["repo_key"] or pct_v <= 0.0:
+                        continue
+                    role_lbl = {
+                        "primary": "Direct upstream ancestor",
+                        "co_origin": "Shared codebase peer",
+                        "horizontal": "Ported code donor",
+                    }.get(str(sl.get("role") or ""), "Shared code")
+                    prev = rel_scores.get(peer_ent["repo_key"])
+                    if prev is None or pct_v > prev[0]:
+                        rel_scores[peer_ent["repo_key"]] = (pct_v, role_lbl, peer_ent)
+
+                # Also include reverse matches (other tracked repos whose v4 slices cite this repo).
+                for ent in full["entries"]:
+                    if ent["repo_key"] == item["repo_key"]:
+                        continue
+                    ep = ent.get("provenance")
+                    if not ep or not isinstance(ep.get("slices"), list):
+                        continue
+                    for sl in ep["slices"]:
+                        if str(sl.get("id") or "") in (target_cid, item["repo_key"]):
+                            pct_v = round(float(sl.get("pct") or 0.0), 1)
+                            if pct_v >= 1.0:
+                                prev = rel_scores.get(ent["repo_key"])
+                                if prev is None or pct_v > prev[0]:
+                                    rel_scores[ent["repo_key"]] = (pct_v, "Downstream / sibling build", ent)
+
+                for _rk, (sc, rel_desc, peer_ent) in sorted(
+                    rel_scores.items(), key=lambda kv: (-kv[1][0], kv[0])
+                )[:5]:
+                    v4_rels.append({
+                        "repo_key": peer_ent["repo_key"],
+                        "display_repo": peer_ent.get("display_repo") or peer_ent["repo_key"],
+                        "verdict": peer_ent.get("verdict") or "UNVALIDATED",
+                        "relationship": rel_desc,
+                        "similarity_pct": sc,
+                    })
+            item["closest_relatives"] = v4_rels or compute_closest_relatives(item, full["entries"], limit=5)
             return item
     return None
 
