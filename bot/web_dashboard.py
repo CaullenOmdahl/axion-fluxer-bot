@@ -3443,11 +3443,11 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .over-row:last-child { border-bottom: 0; }
     .over-row b { color: var(--novel); }
     .comp-box {
-      display: grid; grid-template-columns: 156px minmax(0, 1fr); gap: 22px; align-items: start;
-      padding: 16px 18px; margin-bottom: 14px; background: var(--surface-soft); border-radius: 6px;
+      display: grid; grid-template-columns: 164px minmax(200px, 260px) minmax(0, 1fr); gap: 24px; align-items: start;
+      padding: 18px 20px; margin-bottom: 14px; background: var(--surface-soft); border-radius: 6px;
       overflow: hidden;
     }
-    .comp-meta { min-width: 0; width: 100%; }
+    .comp-lineage, .comp-meta { min-width: 0; width: 100%; }
     .donut-col { display: flex; flex-direction: column; align-items: center; gap: 10px; }
     .donut-wrap { position: relative; width: 148px; height: 148px; }
     .donut-wrap svg { display: block; width: 148px; height: 148px; transform: rotate(-90deg); overflow: visible; }
@@ -3514,19 +3514,36 @@ _REPORT_HTML = _compose(r"""<!doctype html>
     .comp-role.horiz { border-color: var(--signal); color: var(--ink); }
     .dna-track { height: 7px; width: 100%; border-radius: 99px; background: var(--ground); border: 1px solid var(--rule); overflow: hidden; }
     .dna-fill { display: block; height: 100%; border-radius: 99px; }
-    .forensic-drawer {
-      margin-top: 8px; padding: 8px 10px; border-radius: 5px; background: var(--ground);
-      border: 1px solid var(--rule); font-size: 0.74rem; color: var(--muted); overflow-x: auto;
+    .forensic-btn {
+      font-family: var(--mono); font-size: 0.68rem; font-weight: 600; padding: 1px 7px; border-radius: 3px;
+      background: var(--well); border: 1px solid var(--rule); color: var(--muted); cursor: pointer;
+      white-space: nowrap; flex: 0 0 auto; transition: border-color 0.12s ease, color 0.12s ease;
     }
-    .forensic-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--ink); font-weight: 600; }
-    .forensic-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; }
-    .forensic-item {
-      display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
-      padding: 3px 0; border-top: 1px solid var(--rule-soft); font-family: var(--mono); font-size: 0.7rem;
+    .forensic-btn:hover, .forensic-btn.open { border-color: var(--novel); color: var(--ink); }
+    .forensic-panel {
+      margin-top: 12px; padding: 14px 16px; border-radius: 6px; background: var(--ground);
+      border: 1px solid var(--rule-strong); font-size: 0.8rem; color: var(--muted);
     }
-    .forensic-paths { min-width: 0; overflow-wrap: anywhere; color: var(--ink); }
-    .forensic-peer { color: var(--muted); display: block; }
-    .forensic-meta { flex: 0 0 auto; white-space: nowrap; color: var(--muted); }
+    .forensic-panel[hidden] { display: none; }
+    .forensic-head {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+      margin-bottom: 10px; color: var(--ink); font-weight: 600;
+    }
+    .forensic-head-meta { display: inline-flex; align-items: center; gap: 10px; font-size: 0.74rem; color: var(--muted); font-weight: 500; }
+    .forensic-table-wrap { overflow-x: auto; max-height: 360px; overflow-y: auto; }
+    .forensic-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 0.74rem; }
+    .forensic-table th {
+      text-align: left; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.05em;
+      color: var(--muted); padding: 6px 10px 6px 0; border-bottom: 1px solid var(--rule); white-space: nowrap;
+    }
+    .forensic-table td {
+      padding: 6px 10px 6px 0; border-bottom: 1px solid var(--rule-soft); color: var(--ink); vertical-align: top;
+    }
+    .forensic-table tr:last-child td { border-bottom: 0; }
+    .forensic-table td.num, .forensic-table th.num { text-align: right; white-space: nowrap; }
+    .forensic-table td.path-cell { word-break: break-word; min-width: 180px; }
+    .forensic-table td.muted-cell { color: var(--muted); white-space: nowrap; }
+    @media (max-width: 820px) { .comp-box { grid-template-columns: 1fr; justify-items: stretch; } .donut-col { align-items: center; } }
     .comp-note { font-size: 0.76rem; color: var(--muted); margin: 10px 0 0; }
     @media (max-width: 560px) { .comp-box { grid-template-columns: 1fr; justify-items: center; } .comp-meta { width: 100%; } }
     .item-card {
@@ -3840,11 +3857,14 @@ _REPORT_HTML = _compose(r"""<!doctype html>
           const lblHtml = href
             ? `<a class="comp-link" href="${esc(href)}">${esc(s.label)}</a>`
             : `<span>${esc(s.label)}</span>`;
+          const inspectBtn = href
+            ? `<button type="button" class="forensic-btn" data-forensic-idx="${idx}" aria-label="Inspect shared files with ${esc(s.label)}">Files</button>`
+            : "";
           return `
           <li data-idx="${idx}" tabindex="0">
             <div class="dna-row-top">
               <span class="comp-lbl"><span class="comp-dot" style="background:${esc(s.color || "#64748b")}"></span>${lblHtml} ${roleBadge(s)}</span>
-              <b class="num">${esc(s.pct)}%</b>
+              <span style="display:inline-flex;align-items:center;gap:8px;flex:0 0 auto">${inspectBtn}<b class="num">${esc(s.pct)}%</b></span>
             </div>
             <div class="dna-track" aria-hidden="true"><span class="dna-fill" style="width:${pct(s.pct)}%;background:${esc(s.color || "#64748b")}"></span></div>
           </li>`;
@@ -3882,14 +3902,17 @@ _REPORT_HTML = _compose(r"""<!doctype html>
               </div>
               <div class="donut-tip" id="donutTip" aria-live="polite">Hover a slice for shared file details</div>
             </div>
-            <div class="comp-meta">
+            <div class="comp-lineage">
               <p class="comp-kicker">Direct Lineage</p>
               <ol class="pedigree" aria-label="Ancestry ladder">${pedSteps.join("")}</ol>
+            </div>
+            <div class="comp-meta">
               <p class="comp-kicker">Codebase Composition (100%)</p>
               <ul class="dna-list" id="dnaList">${dnaRows}</ul>
               ${!lin.exact_breakdown ? '<p class="comp-note">Estimated from cached anchor overlaps (normalized to 100%).</p>' : ""}
             </div>
-          </div>`;
+          </div>
+          <div class="forensic-panel" id="forensicPanel" hidden aria-live="polite"></div>`;
       };
       const compHtml = renderDonut(compSlices);
       const settings = (d.default_settings || []).map((s) => `
@@ -4098,10 +4121,11 @@ _REPORT_HTML = _compose(r"""<!doctype html>
 
         ${points ? `<section class="takeaway" style="border-left-color:${d.verdict === "FAIL" ? "var(--fail)" : (d.verdict === "WARN" ? "var(--warn)" : ((d.verdict === "PASS" || d.dmca_risk === 0) ? "var(--pass)" : "var(--rule-strong)"))}"><h2>Plain-English Takeaway</h2><ul>${points}</ul></section>` : ""}
 
+        ${panel("Overlap & Lineage", compHtml || '<p class="muted">No provenance breakdown recorded yet.</p>')}
+
         <div class="grid-2">
           ${panel("Build Metadata", `<dl class="facts">${facts.map(([k, v, mono]) => `<dt>${esc(k)}</dt><dd${mono ? ' class="num"' : ""}>${esc(v)}</dd>`).join("")}</dl>`)}
-          ${panel("Overlap & Lineage", compHtml + (lineage ? `<ul class="lineage">${lineage}</ul>` : "")
-            + `<p class="rel-head">Closest Relatives · Shared Ancestry</p>`
+          ${panel("Closest Relatives & History", (lineage ? `<ul class="lineage">${lineage}</ul>` : "")
             + (relatives || '<p class="muted">No close relatives detected in the ledger.</p>'))}
         </div>
 
@@ -4241,47 +4265,80 @@ _REPORT_HTML = _compose(r"""<!doctype html>
         el.addEventListener("mouseleave", reset);
         el.addEventListener("blur", reset);
       });
-      // Forensic row click: clicking anywhere on a peer row (outside the repo-name link)
-      // expands an inline file-level evidence drawer from `/api/builds/overlap`.
+      // Forensic evidence panel: clicking `Files` (or anywhere on a peer row outside the repo link)
+      // opens a full-width horizontal table below the composition box from `/api/builds/overlap`.
       const overlapCache = new Map();
+      const forensicPanel = $("forensicPanel");
+      let activeForensicId = "";
+      const closeForensic = () => {
+        activeForensicId = "";
+        if (forensicPanel) { forensicPanel.hidden = true; forensicPanel.innerHTML = ""; }
+        card.querySelectorAll(".forensic-btn.open").forEach((b) => b.classList.remove("open"));
+      };
+      const openForensic = async (s, btnEl) => {
+        if (!forensicPanel || !s || !s.id) return;
+        if (activeForensicId === s.id) { closeForensic(); return; }
+        closeForensic();
+        activeForensicId = s.id;
+        if (btnEl) btnEl.classList.add("open");
+        forensicPanel.hidden = false;
+        forensicPanel.innerHTML = `<div class="forensic-head"><span>Forensic shared files with ${esc(s.label)}</span><button type="button" class="forensic-btn" id="forensicClose">Close</button></div><div>Loading shared file evidence…</div>`;
+        const closeBtn0 = $("forensicClose");
+        if (closeBtn0) closeBtn0.addEventListener("click", closeForensic);
+        try {
+          let data = overlapCache.get(s.id);
+          if (!data) {
+            const url = `/api/builds/overlap?repo=${encodeURIComponent(d.repo_key || "")}&peer=${encodeURIComponent(s.id)}`;
+            const resp = await fetch(url, { cache: "no-store" });
+            data = await resp.json();
+            overlapCache.set(s.id, data);
+          }
+          if (activeForensicId !== s.id) return;
+          const files = Array.isArray(data.files) ? data.files : [];
+          if (!files.length) {
+            forensicPanel.innerHTML = `<div class="forensic-head"><span>Forensic shared files with ${esc(s.label)}</span><button type="button" class="forensic-btn" id="forensicClose">Close</button></div><div>Matched via archived v1 line fingerprints or k-gram spans (no active blob-index pair on default head).</div>`;
+          } else {
+            const trs = files.map((f) => {
+              const tag = f.match_type === "blob_exact" ? "Exact SHA" : `K-gram ${esc(f.matched_pct)}%`;
+              return `<tr>
+                <td class="path-cell">${esc(f.target_path)}</td>
+                <td class="path-cell">${esc(f.peer_path)}</td>
+                <td class="muted-cell">${tag}</td>
+                <td class="num">${esc(f.matched_tokens)}</td>
+                <td class="muted-cell"><code>${esc(f.blob_sha)}</code></td>
+              </tr>`;
+            }).join("");
+            forensicPanel.innerHTML = `
+              <div class="forensic-head">
+                <span>Forensic shared files · ${esc(s.label)} (${esc(s.pct)}%)</span>
+                <span class="forensic-head-meta"><span>Showing top ${esc(files.length)} file(s) · ${esc(data.exact_count || 0)} exact SHA match(es)</span><button type="button" class="forensic-btn" id="forensicClose">Close</button></span>
+              </div>
+              <div class="forensic-table-wrap">
+                <table class="forensic-table">
+                  <thead><tr><th>This Build File</th><th>Peer File (${esc(s.label)})</th><th>Match</th><th class="num">Tokens</th><th>Git Blob</th></tr></thead>
+                  <tbody>${trs}</tbody>
+                </table>
+              </div>`;
+          }
+          const closeBtn = $("forensicClose");
+          if (closeBtn) closeBtn.addEventListener("click", closeForensic);
+        } catch (_err) {
+          if (activeForensicId === s.id) {
+            forensicPanel.innerHTML = `<div class="forensic-head"><span>Forensic shared files with ${esc(s.label)}</span><button type="button" class="forensic-btn" id="forensicClose">Close</button></div><div>Could not load shared file evidence.</div>`;
+            const closeBtn = $("forensicClose");
+            if (closeBtn) closeBtn.addEventListener("click", closeForensic);
+          }
+        }
+      };
       rows.forEach((row) => {
         const idx = Number(row.dataset.idx);
         const s = slices[idx];
         if (!s || !s.id || s.id === "original" || s.id === "minor_shared" || s.id === "backbone_self") return;
-        row.title = "Click row to inspect shared files · click repo name to open report";
-        row.addEventListener("click", async (ev) => {
+        const btn = row.querySelector(".forensic-btn");
+        row.title = "Click Files or row to inspect shared files · click repo name to open report";
+        row.addEventListener("click", (ev) => {
           if (ev.target && ev.target.closest && ev.target.closest("a.comp-link")) return;
-          const existing = row.querySelector(".forensic-drawer");
-          if (existing) { existing.remove(); return; }
-          const drawer = document.createElement("div");
-          drawer.className = "forensic-drawer";
-          drawer.textContent = "Loading shared file evidence…";
-          row.appendChild(drawer);
-          try {
-            let data = overlapCache.get(s.id);
-            if (!data) {
-              const url = `/api/builds/overlap?repo=${encodeURIComponent(d.repo_key || "")}&peer=${encodeURIComponent(s.id)}`;
-              const resp = await fetch(url, { cache: "no-store" });
-              data = await resp.json();
-              overlapCache.set(s.id, data);
-            }
-            const files = Array.isArray(data.files) ? data.files : [];
-            if (!files.length) {
-              drawer.innerHTML = `<div class="forensic-head"><span>Shared file evidence (${esc(s.label)})</span></div><div>Matched via archived v1 line fingerprints or k-gram spans (no active blob-index pair on default head).</div>`;
-              return;
-            }
-            const items = files.map((f) => {
-              const tag = f.match_type === "blob_exact" ? "Exact SHA" : `K-gram ${esc(f.matched_pct)}%`;
-              const samePath = f.target_path === f.peer_path;
-              return `<li class="forensic-item">
-                <div class="forensic-paths">${esc(f.target_path)}${samePath ? "" : `<span class="forensic-peer">↔ ${esc(f.peer_path)}</span>`}</div>
-                <div class="forensic-meta">${tag} · ${esc(f.matched_tokens)} tok · <code>${esc(f.blob_sha)}</code></div>
-              </li>`;
-            }).join("");
-            drawer.innerHTML = `<div class="forensic-head"><span>Forensic overlap with ${esc(s.label)}</span><span>${esc(files.length)} top file(s) · ${esc(data.exact_count || 0)} exact SHA</span></div><ul class="forensic-list">${items}</ul>`;
-          } catch (_err) {
-            drawer.textContent = "Could not load shared file evidence.";
-          }
+          openForensic(s, btn);
         });
       });
     }
