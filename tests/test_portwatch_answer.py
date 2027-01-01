@@ -338,6 +338,29 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertFalse(is_roast_exempt("Holo143"))
         roast = asyncio.run(build_self_invoke_roast("Holo143", "what build do i play", deepseek=None))
         self.assertTrue(len(roast) > 20)
+        emoji_roast = asyncio.run(
+            build_self_invoke_roast("Ftaj", "im I a goyim", deepseek=None, trigger="📘")
+        )
+        self.assertIn("Ftaj", emoji_roast)
+        self.assertIn("📘", emoji_roast)
+
+        class _FakeDeepSeek:
+            enabled = True
+
+            def __init__(self) -> None:
+                self.sys_prompt = ""
+                self.user_content = ""
+
+            async def _chat(self, sys_prompt: str, user_content, **kwargs) -> str:
+                self.sys_prompt = sys_prompt
+                self.user_content = user_content
+                return "Ftaj really summoned a bot on his own banger of a post. Bold."
+
+        fake = _FakeDeepSeek()
+        harsh = asyncio.run(build_self_invoke_roast("Ftaj", "im I a goyim", fake, trigger="📘"))
+        self.assertIn("📘", fake.sys_prompt)
+        self.assertIn("📘", fake.user_content)
+        self.assertIn("Ftaj", harsh)
 
     def test_answer_reads_attached_screenshot(self) -> None:
         class _FakeFluxer:
@@ -385,6 +408,52 @@ class PortWatchAnswerTests(unittest.TestCase):
         )
         self.assertIn("Novel `100.0%`", reply)
         self.assertIn("builds.dumawtf.com/report/github.com/ivall/xcl", reply)
+
+    def test_top_builds_ranks_by_lab_score_not_raw_fps(self) -> None:
+        cache = PortWatchFeedCache()
+        cache.seed_for_test(
+            "community.json",
+            {
+                "builds": {
+                    "sixmoon2": {
+                        "name": "sixmoon2",
+                        "status": "testing",
+                        "fpsMedian": 39.9,
+                        "reports": 4,
+                        "lab": {"score": 0, "playable": False},
+                    },
+                    "vdl-fsr": {
+                        "name": "VDL-FSR",
+                        "status": "testing",
+                        "gpus": ["AMD"],
+                        "platforms": ["Windows"],
+                        "fpsMedian": 42.0,
+                        "reports": 17,
+                        "lab": {"score": 30.0, "playable": True},
+                    },
+                    "wingvin": {
+                        "name": "WingVIn",
+                        "status": "testing",
+                        "gpus": ["AMD"],
+                        "platforms": ["Windows"],
+                        "fpsMedian": 41.0,
+                        "reports": 31,
+                        "lab": {"score": 97.2, "playable": True},
+                    },
+                    "pengvin": {
+                        "name": "PengVIn",
+                        "status": "testing",
+                        "fpsMedian": 39.5,
+                        "reports": 314,
+                        "lab": {"score": 98.6, "playable": True},
+                    },
+                }
+            },
+        )
+        top = cache.top_builds(limit=3)
+        names = [b["name"] for b in top]
+        self.assertEqual(names, ["PengVIn", "WingVIn", "VDL-FSR"])
+        self.assertNotIn("sixmoon2", names)
 
 
 if __name__ == "__main__":

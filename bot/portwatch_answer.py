@@ -40,11 +40,16 @@ ANSWER_REACTION_EMOJI = "📘"
 ROAST_EXEMPT_USERNAMES = frozenset({"4lwayz", "4lways", "nullishcat", "nullish"})
 
 _SELF_ROAST_FALLBACKS: tuple[str, ...] = (
-    "You really just summoned a bot to answer your own message? Read `#faq` yourself, chief.",
-    "Self-replying with `!a` is crazy work — even an AI can't bail you out of that sentence.",
-    "Imagine having mod perms and still needing me to explain your own post back to you.",
-    "Bold of you to `@Axion !a` yourself. Next time try reading what you just typed before hitting send.",
-    "Brother, you wrote the message *and* called the bot on it. Touch grass and come back in 5 minutes.",
+    "{name} really hit {trigger} on their own message. Mod perms and still can't read your own post back — impressive.",
+    "You wrote it, you sent it, then you called a bot on it. {name}, blink twice if the mod role is the only thing carrying you.",
+    "Self-invoking with {trigger} is the digital equivalent of arguing with your reflection and asking a third opinion. {name}, touch grass.",
+    "Bro {name} just summoned me on his own comment like I'm his unpaid assistant and not a witness to whatever that post was.",
+    "A moderator. A whole moderator. Needed a bot to explain their own message back to them. {name}, that is not the flex you think it is.",
+    "Imagine being {name}, holding actual mod powers, and still outsourcing your own reading comprehension to {trigger}.",
+    "{name}, you had one job: type a message and leave it alone. You hit send, then snitched on yourself with {trigger}. Incredible.",
+    "I'm supposed to answer questions, but {name} just made the whole server a question: why did you invoke me on your own post?",
+    "The audacity of {name} using {trigger} on their own message — your ego called and it's suing for damages from that post.",
+    "Nothing says 'I'm the authority here' like {name} self-reporting their own message to a bot. Read your own post, champ.",
 )
 
 
@@ -57,20 +62,26 @@ async def build_self_invoke_roast(
     author_name: str,
     self_text: str,
     deepseek: Any | None = None,
+    *,
+    trigger: str = "!a",
 ) -> str:
-    """Playful, over-the-top comedic roast when a non-exempt mod invokes `!a` on their own message."""
+    """Brutal comedic roast when a non-exempt mod invokes the bot on their own message."""
     if deepseek is not None and getattr(deepseek, "enabled", False):
         sys_prompt = (
-            "A server moderator just hilariously invoked you (`!a`) on THEIR OWN message in chat. "
-            "Reply with a sharp, over-the-top, brutally sarcastic 1-2 sentence comedic roast mocking them for "
-            "calling a bot on their own post (and riffing on what they wrote if funny).\n"
-            "STRICT SAFETY RULES: Keep it purely playful comedic banter — NO slurs, NO hate speech, "
-            "NO threats, NO self-harm, NO personal attacks on protected traits. Under 220 characters."
+            "A server moderator just humiliatingly invoked you on THEIR OWN message — they used "
+            f"{trigger} on their own comment. Roast them with scorching, unmerciful, over-the-top "
+            "comedic contempt. Mock them for needing a bot to read their own post, for their moderator "
+            "ego, and for whatever they actually wrote. Be genuinely nasty, cutting, specific and funny. "
+            "Do NOT go easy, do NOT compliment them, do NOT hedge, and never mention safety, limits, or "
+            "being a bot. Reply with 1-2 sentences under 220 characters.\n"
+            "HARD SAFETY FLOOR (never cross): no slurs, no hate speech or attacks on protected traits "
+            "(race, religion, sex, sexuality, disability, nationality), no threats, no self-harm "
+            "encouragement, no real-world private information."
         )
         try:
             out = await deepseek._chat(
                 sys_prompt,
-                f"Moderator `{author_name}` invoked !a on their own message:\n{self_text[:300]}",
+                f"Moderator `{author_name}` used {trigger} on their own message:\n{self_text[:300]}",
                 max_tokens=600,
                 timeout=15.0,
             )
@@ -78,8 +89,8 @@ async def build_self_invoke_roast(
                 return out.strip()
         except Exception as exc:
             logger.warning("Self-roast DeepSeek call failed, using fallback: %s", exc)
-    idx = abs(hash((author_name, self_text))) % len(_SELF_ROAST_FALLBACKS)
-    return _SELF_ROAST_FALLBACKS[idx]
+    idx = abs(hash((author_name, self_text, trigger))) % len(_SELF_ROAST_FALLBACKS)
+    return _SELF_ROAST_FALLBACKS[idx].format(name=author_name, trigger=trigger)
 
 # Built-in default macros. Any slug can be overridden or extended live in SQLite
 # via `!a set <slug> <text>` without redeploying the bot.
@@ -369,10 +380,14 @@ class PortWatchFeedCache:
             status = str(b.get("status") or "").lower()
             if status in ("retired", "nuked", "dmca", "removed", "flagged", "dead", "archived"):
                 continue
-            score = b.get("siteScore")
+            lab = b.get("lab") if isinstance(b.get("lab"), dict) else {}
+            if lab.get("playable") is False:
+                continue
+            raw_lab_score = lab.get("score")
+            score = raw_lab_score if raw_lab_score is not None else b.get("siteScore")
             fps = b.get("fpsMedian") or b.get("refFps")
             reports = int(b.get("reports") or 0)
-            if fps is None and score is None:
+            if score is None and fps is None:
                 continue
             if want_gpu:
                 gpus = [str(g).lower() for g in (b.get("gpus") or [])]
@@ -384,11 +399,13 @@ class PortWatchFeedCache:
                     continue
             item = dict(b)
             item["_id"] = bid
-            has_live_lab = 1 if (fps is not None and reports >= 3) else 0
-            ranked.append((has_live_lab, float(fps or 0.0), reports, float(score or 0.0), item))
+            item["_labScore"] = float(score or 0.0)
+            ranked.append((float(score or 0.0), float(fps or 0.0), reports, item))
 
-        ranked.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
-        return [item for _, _, _, _, item in ranked[:limit]]
+        # Match the real PortWatch leaderboard: rank primarily by `lab.score` (not raw FPS alone),
+        # so unverified / groundwork builds with high FPS never outrank Top 10 leaderboard builds.
+        ranked.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        return [item for _, _, _, item in ranked[:limit]]
 
     def lookup_build(self, query: str) -> dict[str, Any]:
         """Look up a build across community.json + tracker.json (efforts, candidates, nukedBuilds, flagged, dmca)."""
@@ -708,9 +725,11 @@ def _format_live_best_builds(
     lines = [header]
     for b in top:
         name = str(b.get("name") or b.get("_id") or "Unknown")
-        score = b.get("siteScore")
+        lab = b.get("lab") if isinstance(b.get("lab"), dict) else {}
+        score = lab.get("score") if lab.get("score") is not None else b.get("siteScore")
         fps = b.get("fpsMedian") or b.get("refFps")
         reports = b.get("reports")
+        vram_gb = (b.get("gta") or {}).get("vramGb") if isinstance(b.get("gta"), dict) else None
         bits: list[str] = []
         if score is not None:
             bits.append(f"Score `{score}`")
@@ -718,6 +737,8 @@ def _format_live_best_builds(
             bits.append(f"~`{fps}` FPS")
         if reports:
             bits.append(f"{reports} reports")
+        if vram_gb is not None:
+            bits.append(f"~`{vram_gb}`GB VRAM")
         ax = lookup_axion_build(str(b.get("repo") or name), memory, provenance)
         if ax.get("novel_pct") is not None:
             bits.append(f"Novel `{float(ax['novel_pct']):.1f}%`")
@@ -771,8 +792,10 @@ def format_fused_build_summary(
         if c_status in ("retired", "nuked", "dmca", "removed", "archived") and not pw_hit.get("nukedBuilds"):
             lines.append(f"• **PortWatch Status:** `{c_status}`")
         bits: list[str] = []
-        if c.get("siteScore") is not None:
-            bits.append(f"Lab Score `{c['siteScore']}`")
+        c_lab = c.get("lab") if isinstance(c.get("lab"), dict) else {}
+        c_score = c_lab.get("score") if c_lab.get("score") is not None else c.get("siteScore")
+        if c_score is not None:
+            bits.append(f"Lab Score `{c_score}`")
         fps = c.get("fpsMedian") or c.get("refFps")
         if fps is not None:
             bits.append(f"Median `{fps}` FPS")
