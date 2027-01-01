@@ -172,6 +172,15 @@ CREATE TABLE IF NOT EXISTS repo_commit_heads (
 );
 CREATE INDEX IF NOT EXISTS idx_repo_heads_sha ON repo_commit_heads (oid_algo, head_sha);
 
+CREATE TABLE IF NOT EXISTS repo_scan_snapshots (
+    repo_id      TEXT NOT NULL,
+    oid_algo     TEXT NOT NULL DEFAULT 'sha1',
+    commit_sha   TEXT NOT NULL,
+    observed_at  INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, oid_algo, commit_sha)
+);
+CREATE INDEX IF NOT EXISTS idx_scan_snaps_repo_obs ON repo_scan_snapshots (repo_id, observed_at);
+
 CREATE TABLE IF NOT EXISTS commit_tree_paths (
     repo_id       TEXT NOT NULL,
     oid_algo      TEXT NOT NULL DEFAULT 'sha1',
@@ -854,6 +863,8 @@ class ProvenanceStore:
             "novel_pct": round(float(report.novel_pct), 1),
             "lineage_state": str(report.lineage_state),
             "primary_parent_repo_id": report.primary_parent_repo_id,
+            "dag_fork_parent_repo_id": getattr(report, "dag_fork_parent_repo_id", None),
+            "dag_shared_commits": int(getattr(report, "dag_shared_commits", 0) or 0),
             "slices": list(report.slices),
         }
         summary_raw = json.dumps(summary, separators=(",", ":"))

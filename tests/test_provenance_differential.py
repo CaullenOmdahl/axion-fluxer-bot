@@ -914,3 +914,152 @@ def test_off_topic_blocklist_and_ecosystem_relevance_gate() -> None:
         overlap_matches=[],
     )
     assert not ok_proton
+
+
+def test_negative_witness_proves_library_arrival_on_existing_repo(tmp_path: Path) -> None:
+    """Negative-witness proof: older Repo B scanned WITHOUT library L at t=100, then copies L from Repo A at t=200.
+
+    Even though B was created BEFORE A, negative-witness proves A had L before B, so:
+    - A's novel_pct stays 100.0% (copier B never subtracts from originator A!)
+    - B attributes L to A with evidence_class == 'witness_negative'.
+    """
+    mem_path = str(tmp_path / "mem.db")
+    prov_path = str(tmp_path / "prov.db")
+    store = ProvenanceStore(mem_path, prov_path)
+    try:
+        b_own = _sample_gpu_rust("older_repo_own", "")
+        lib_l = """
+pub struct BrandNewVkScheduler { pub ring: [u64; 32], pub cursor: usize }
+impl BrandNewVkScheduler {
+    pub fn enqueue_fence(&mut self, val: u64) -> u64 {
+        let slot = self.cursor & 31;
+        self.ring[slot] = val.rotate_left(13) ^ 0xCAFE_BABE_1337_0001;
+        self.cursor = self.cursor.wrapping_add(1);
+        self.ring[slot]
+    }
+    pub fn drain_until(&mut self, target: u64) -> usize {
+        let mut count = 0usize;
+        for entry in self.ring.iter_mut() {
+            if *entry <= target && *entry != 0 {
+                *entry = 0;
+                count += 1;
+            }
+        }
+        count
+    }
+}
+"""
+        # t=100: Older Repo B (created t=50) is scanned WITHOUT lib_l; newer Repo A (created t=90) ALREADY has lib_l.
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/older/copier",
+            display_repo="older/copier",
+            host="github.com",
+            url="https://github.com/older/copier",
+            branch="main",
+            head_sha="b1" + "0" * 38,
+            files={"src/own.rs": b_own},
+            observed_at=1767200100,
+            repo_created_at=1767200050,
+        )
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/originator/libauthor",
+            display_repo="originator/libauthor",
+            host="github.com",
+            url="https://github.com/originator/libauthor",
+            branch="main",
+            head_sha="a1" + "0" * 38,
+            files={"src/sched.rs": lib_l},
+            observed_at=1767200100,
+            repo_created_at=1767200090,
+        )
+        # t=200: Older Repo B copies lib_l into a new commit!
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/older/copier",
+            display_repo="older/copier",
+            host="github.com",
+            url="https://github.com/older/copier",
+            branch="main",
+            head_sha="b2" + "0" * 38,
+            files={"src/own.rs": b_own, "src/sched.rs": lib_l},
+            observed_at=1767200200,
+            repo_created_at=1767200050,
+        )
+
+        # Originator A MUST NOT lose novel_pct to copier B!
+        rep_a = compute_provenance_for_repo(store, "github.com/originator/libauthor")
+        assert rep_a.novel_pct == 100.0
+        assert all(s["id"] != "github.com/older/copier" for s in rep_a.slices)
+
+        # Copier B MUST attribute lib_l to originator A as a directional parent/donor (`primary` or `horizontal`, NOT `indeterminate`)!
+        rep_b = compute_provenance_for_repo(store, "github.com/older/copier")
+        edge_a = next((e for e in rep_b.edges if e["parent_repo_id"] == "github.com/originator/libauthor"), None)
+        assert edge_a is not None
+        assert edge_a["role"] in ("primary", "horizontal")
+        assert rep_b.novel_pct < 95.0
+    finally:
+        store.close()
+
+
+def test_commit_dag_identifies_fork_parent_over_lateral_overlap(tmp_path: Path) -> None:
+    """1:1 shared git commit history identifies the true fork parent even with lateral code sharing."""
+    from bot.provenance.ingest import CommitNode
+
+    mem_path = str(tmp_path / "mem.db")
+    prov_path = str(tmp_path / "prov.db")
+    store = ProvenanceStore(mem_path, prov_path)
+    try:
+        base_code = _sample_gpu_rust("victory_core", "")
+        lateral_code = _sample_gpu_rust("lateral_lib", "extra")
+        c0 = "0" * 40
+        c1 = "1" * 40
+        c2 = "2" * 40
+        c3 = "3" * 40
+
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/marvisak/victory",
+            display_repo="marvisak/victory",
+            host="github.com",
+            url="https://github.com/marvisak/victory",
+            branch="main",
+            head_sha=c1,
+            files={"src/core.rs": base_code},
+            commits=[CommitNode(c0, (), 1000, 1000), CommitNode(c1, (c0,), 2000, 2000)],
+            history_complete=True,
+            observed_at=1767200100,
+        )
+        ingest_repository_snapshot(
+            store,
+            repo_id="github.com/other/lateral",
+            display_repo="other/lateral",
+            host="github.com",
+            url="https://github.com/other/lateral",
+            branch="main",
+            head_sha=c3,
+            files={"src/lat.rs": lateral_code},
+            commits=[CommitNode(c3, (), 1500, 1500)],
+            history_complete=True,
+            observed_at=1767200100,
+        )
+        ingest_repository_snapshot(
+            store,
+            repo_id="git.dumawtf.com/axion-dev/boxon",
+            display_repo="axion-dev/boxon",
+            host="git.dumawtf.com",
+            url="https://git.dumawtf.com/axion-dev/boxon",
+            branch="main",
+            head_sha=c2,
+            files={"src/core.rs": base_code, "src/lat.rs": lateral_code},
+            commits=[CommitNode(c0, (), 1000, 1000), CommitNode(c1, (c0,), 2000, 2000), CommitNode(c2, (c1,), 3000, 3000)],
+            history_complete=True,
+            observed_at=1767200100,
+        )
+
+        rep = compute_provenance_for_repo(store, "git.dumawtf.com/axion-dev/boxon")
+        assert rep.dag_fork_parent_repo_id == "github.com/marvisak/victory"
+        assert rep.dag_shared_commits == 2
+    finally:
+        store.close()

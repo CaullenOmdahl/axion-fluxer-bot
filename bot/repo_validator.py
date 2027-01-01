@@ -3319,6 +3319,8 @@ class PublicRepoValidator:
         repo: str,
         tree_paths: list[str],
         source_blobs: list[tuple[str, str, int]],
+        dag_commits: list[tuple[str, tuple[str, ...], int, int]] | None = None,
+        dag_history_complete: bool = False,
     ) -> ValidationReport:
         """Add the name scan, whole-repo trust/compatibility audit, and AI parts, then store the result."""
         apply_name_scan(report, scan)
@@ -3397,6 +3399,12 @@ class PublicRepoValidator:
                             prov_shas[fpath] = bsha
                 if prov_files:
                     def _ingest_and_materialize() -> None:
+                        from .provenance.ingest import CommitNode
+
+                        commit_nodes = [
+                            CommitNode(commit_sha=c[0], parents=c[1], author_ts=c[2], commit_ts=c[3])
+                            for c in (dag_commits or ())
+                        ]
                         ingest_repository_snapshot(
                             self._provenance_store,
                             repo_id=prov_rid,
@@ -3407,6 +3415,9 @@ class PublicRepoValidator:
                             head_sha=run.head_sha,
                             files=prov_files,
                             blob_shas=prov_shas,
+                            commits=commit_nodes,
+                            history_complete=bool(dag_history_complete),
+                            ancestor_closure_complete=bool(dag_history_complete),
                         )
                         from .provenance.engine import compute_provenance_for_repo
 
@@ -5660,6 +5671,8 @@ class PublicRepoValidator:
         def _sources(files: list[RepoFile]) -> list[tuple[str, str, int]]:
             return [(f.path, f.sha, f.size) for f in files if _is_source_file(f.path)]
 
+        dag_commits: list[tuple[str, tuple[str, ...], int, int]] = []
+        dag_history_complete: bool = False
         copy: GitRepo | None = None
         try:
             branch = branch or await remote_default_branch(git_url)
@@ -5748,6 +5761,11 @@ class PublicRepoValidator:
                         )
                     )
             scan = await name_scan.scan_repository(copy, files, extra_names=(display, description))
+            if self._provenance_store is not None and not is_mod and hasattr(copy, "fetch_commit_dag"):
+                try:
+                    dag_commits, dag_history_complete = await copy.fetch_commit_dag(head)
+                except GitError as dag_exc:
+                    logger.debug("Commit DAG fetch skipped for %s/%s: %s", host, repo, dag_exc)
             if not is_mod:
                 anchors = await self._load_anchors(run, extra_anchors, parent_spec)
                 report.overlap_matches, report.novel_code_pct = await self._compute_line_verified_overlap(
@@ -5794,6 +5812,7 @@ class PublicRepoValidator:
         return await self._finish_run(
             run, report, scan, file_contents, deepseek,
             host=host, repo=repo, tree_paths=tree_paths, source_blobs=source_blobs,
+            dag_commits=dag_commits, dag_history_complete=dag_history_complete,
         )
 
     async def _validate_gitlab(

@@ -277,11 +277,21 @@ def ingest_repository_snapshot(
                 (repo_id, eff_algo, eff_head, ts, host_push_ts, "host_push_api" if host_push_ts else "live_fetch"),
             )
 
-        # 1. commit_tree_paths (blobs + kgram_index already committed in bounded chunks above)
+        # 1. commit_tree_paths + append-only repo_scan_snapshots (for negative-witness proof!)
         p.execute(
             "INSERT OR REPLACE INTO commit_tree_paths(repo_id, oid_algo, commit_sha, paths_zjson) VALUES (?, ?, ?, ?)",
             (repo_id, eff_algo, eff_head, packed_paths),
         )
+        if not is_synth:
+            p.execute(
+                """
+                INSERT INTO repo_scan_snapshots(repo_id, oid_algo, commit_sha, observed_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(repo_id, oid_algo, commit_sha) DO UPDATE SET
+                    observed_at = MIN(repo_scan_snapshots.observed_at, excluded.observed_at)
+                """,
+                (repo_id, eff_algo, eff_head, ts),
+            )
 
         # 2. Commits + repo_commits + blob_occurrences (preserving MIN earliest observed_at!)
         if not commits:

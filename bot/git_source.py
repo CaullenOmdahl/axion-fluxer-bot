@@ -220,6 +220,54 @@ class GitRepo:
                        folder=self._folder, seconds=FETCH_SECONDS, extra_cfg=pin, allow_local_bundle=is_bundle)
             return (await _git("rev-parse", "FETCH_HEAD^{commit}", folder=self._folder)).decode().strip()
 
+    async def fetch_commit_dag(
+        self,
+        commit: str,
+        *,
+        max_commits: int = 5000,
+    ) -> tuple[list[tuple[str, tuple[str, ...], int, int]], bool]:
+        """Fetch bounded commit-header DAG (`--filter=blob:none`, zero extra blobs) for fork-point tracing.
+
+        Returns `(commits, history_complete)` where each commit is `(sha, parents, author_ts, commit_ts)`.
+        Gracefully falls back to already-fetched local commits if the remote rejects partial clone.
+        """
+        async with self._lock:
+            is_bundle = _is_local_bundle(self.url)
+            if not is_bundle and "://" in self.url and (self._folder / "shallow").exists():
+                pin = await _pin_remote_url(self.url)
+                try:
+                    await _git(
+                        "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+                        "--filter=blob:none", "--unshallow", "--", self.url, commit,
+                        folder=self._folder, seconds=FETCH_SECONDS, extra_cfg=pin, allow_local_bundle=False,
+                    )
+                except GitError:
+                    # Remote may not support partial clone or unshallow; keep shallow history safely.
+                    pass
+            out = await _git(
+                "rev-list", f"--max-count={int(max_commits)}",
+                "--format=%H%x1f%P%x1f%at%x1f%ct", commit,
+                folder=self._folder,
+            )
+            nodes: list[tuple[str, tuple[str, ...], int, int]] = []
+            for line in out.decode("utf-8", "replace").splitlines():
+                if "\x1f" not in line:
+                    continue
+                parts = line.split("\x1f")
+                if len(parts) != 4:
+                    continue
+                sha = parts[0].strip()
+                parents = tuple(p for p in parts[1].strip().split() if p)
+                try:
+                    a_ts = int(parts[2])
+                    c_ts = int(parts[3])
+                except ValueError:
+                    a_ts = c_ts = 0
+                if sha:
+                    nodes.append((sha, parents, a_ts, c_ts))
+            history_complete = (not (self._folder / "shallow").exists()) and (len(nodes) < max_commits)
+            return nodes, history_complete
+
     async def files(self, commit: str) -> list[RepoFile]:
         """Every file of a commit. Submodules are other repositories and are left out."""
         out = await _git("ls-tree", "-r", "-z", "-l", commit, folder=self._folder)

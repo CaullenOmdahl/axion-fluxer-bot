@@ -85,6 +85,8 @@ class AttributionReport:
     lineage_state: str
     primary_parent_repo_id: str | None
     primary_evidence_class: str | None
+    dag_fork_parent_repo_id: str | None = None
+    dag_shared_commits: int = 0
     co_origin_peers: list[str] = field(default_factory=list)
     slices: list[dict[str, Any]] = field(default_factory=list)
     edges: list[dict[str, Any]] = field(default_factory=list)
@@ -811,6 +813,119 @@ def compute_provenance_for_repo(
 
         peer_denom_tokens = store.run_read_provenance(_load_peer_denoms)
 
+    # Load negative-witness scan snapshots + shared commit-DAG counts for matched peers (single RO pass).
+    # - Negative witness: if Repo B was already scanned at `t_prev < t_first_blob_B` WITHOUT blob `X`,
+    #   and Repo A already had blob `X` witnessed at `t_first_blob_A <= t_prev`, that cryptographically
+    #   proves `A` had `X` before `B` even when `B` is an older repository!
+    # - Commit DAG: count shared non-synthetic commits in `repo_commits` between `target` and each peer.
+    neg_witness_a_before_b: set[str] = set()
+    neg_witness_b_before_a: set[str] = set()
+    dag_shared_commits_map: dict[str, int] = {}
+    peer_has_target_head: set[str] = set()
+
+    if matched_rids:
+        target_path_to_sha = {tf["path"]: tf["blob_sha"] for tf in target_files}
+
+        def _load_neg_witness_and_dag(p: sqlite3.Connection) -> None:
+            # 1. Commit-DAG shared commits between target_repo_id and peers
+            for r_id, cnt in p.execute(
+                """
+                SELECT rc2.repo_id, COUNT(*)
+                FROM repo_commits rc1
+                JOIN repo_commits rc2
+                  ON rc2.oid_algo = rc1.oid_algo
+                 AND rc2.commit_sha = rc1.commit_sha
+                 AND rc2.repo_id != rc1.repo_id
+                WHERE rc1.repo_id = ?
+                GROUP BY rc2.repo_id
+                """,
+                (target_repo_id,),
+            ).fetchall():
+                rr = str(r_id)
+                if rr not in self_equiv_ids and rr not in quarantined_set:
+                    dag_shared_commits_map[rr] = int(cnt)
+
+            if t_head and not t_head.startswith("snap_v1:") and t_head not in SYNTHETIC_ARCHIVE_COMMITS:
+                for (r_id,) in p.execute(
+                    "SELECT repo_id FROM repo_commits WHERE oid_algo = ? AND commit_sha = ? AND repo_id != ?",
+                    (t_algo, t_head, target_repo_id),
+                ).fetchall():
+                    peer_has_target_head.add(str(r_id))
+
+            # 2. Per-blob negative-witness proof across `repo_scan_snapshots` + `blob_occurrences`
+            try:
+                t_snaps = [
+                    (str(r[0]), int(r[1]))
+                    for r in p.execute(
+                        "SELECT commit_sha, observed_at FROM repo_scan_snapshots WHERE repo_id = ? ORDER BY observed_at ASC",
+                        (target_repo_id,),
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError:
+                return
+
+            # Earliest observed_at per blob_sha in target across ALL target snapshots
+            t_blob_earliest: dict[str, int] = {}
+            for bsha, min_obs in p.execute(
+                "SELECT blob_sha, MIN(observed_at) FROM blob_occurrences WHERE repo_id = ? GROUP BY blob_sha",
+                (target_repo_id,),
+            ).fetchall():
+                t_blob_earliest[str(bsha)] = int(min_obs)
+
+            for rid in matched_rids:
+                p_snaps = [
+                    (str(r[0]), int(r[1]))
+                    for r in p.execute(
+                        "SELECT commit_sha, observed_at FROM repo_scan_snapshots WHERE repo_id = ? ORDER BY observed_at ASC",
+                        (rid,),
+                    ).fetchall()
+                ]
+                if len(t_snaps) <= 1 and len(p_snaps) <= 1:
+                    continue
+                matched_shas = [
+                    target_path_to_sha[fp]
+                    for fp in peer_file_intervals[rid]
+                    if fp in target_path_to_sha
+                ]
+                if not matched_shas:
+                    continue
+                # Load peer's earliest observed_at for those exact shared blobs
+                p_blob_earliest: dict[str, int] = {}
+                for i in range(0, len(matched_shas), 400):
+                    chunk = matched_shas[i : i + 400]
+                    q = ",".join("?" * len(chunk))
+                    for bsha, min_obs in p.execute(
+                        f"SELECT blob_sha, MIN(observed_at) FROM blob_occurrences WHERE repo_id = ? AND blob_sha IN ({q}) GROUP BY blob_sha",
+                        [rid, *chunk],
+                    ).fetchall():
+                        p_blob_earliest[str(bsha)] = int(min_obs)
+
+                a_proves = 0
+                b_proves = 0
+                for bsha in matched_shas:
+                    ta = p_blob_earliest.get(bsha)
+                    tb = t_blob_earliest.get(bsha)
+                    if ta is None or tb is None:
+                        continue
+                    # Did target (B) have a scan strictly BEFORE `tb` (so blob was absent in B then)
+                    # while peer (A) already had it at `ta <= t_b_prev`?
+                    if len(t_snaps) > 1:
+                        prev_b = max((obs for _c, obs in t_snaps if obs < tb), default=None)
+                        if prev_b is not None and ta <= prev_b:
+                            a_proves += 1
+                    # Symmetric: did peer (A) have a scan strictly BEFORE `ta` (absent in A then)
+                    # while target (B) already had it at `tb <= t_a_prev`?
+                    if len(p_snaps) > 1:
+                        prev_a = max((obs for _c, obs in p_snaps if obs < ta), default=None)
+                        if prev_a is not None and tb <= prev_a:
+                            b_proves += 1
+                if a_proves > 0 and b_proves == 0:
+                    neg_witness_a_before_b.add(rid)
+                elif b_proves > 0 and a_proves == 0:
+                    neg_witness_b_before_a.add(rid)
+
+        store.run_read_provenance(_load_neg_witness_and_dag)
+
     # Resolve v6 directionality & score every matched peer (NEVER drop sub-0.5% donors into Novel!)
     t_lower = _lower_bound(target_repo_id)
     peer_stats: dict[str, dict[str, Any]] = {}
@@ -856,6 +971,14 @@ def compute_provenance_for_repo(
             containment_b_in_a=t_in_c,
             base_evidence_class=peer_evidence_best.get(rid, "kgram_dual"),
         )
+        # Upgrade indeterminate direction using unforgeable per-blob negative-witness proof:
+        # if we scanned B without blob X while A already had X (or vice versa), direction is proven!
+        # Preserve `dir_res.evidence_class` so `provenance_edges` CHECK constraint stays 100% compatible.
+        if dir_res.outcome == "indeterminate_co_origin":
+            if rid in neg_witness_a_before_b:
+                dir_res = DirectionResult("a_before_b", dir_res.evidence_class, dir_res.scope_annotation)
+            elif rid in neg_witness_b_before_a:
+                dir_res = DirectionResult("b_before_a", dir_res.evidence_class, dir_res.scope_annotation)
         if dir_res.outcome == "b_before_a":
             continue
         if dir_res.outcome in ("mirror_co_origin", "indeterminate_co_origin"):
@@ -1095,6 +1218,26 @@ def compute_provenance_for_repo(
 
         store.run_write(_save_edges)
 
+    # Identify commit-DAG fork parent from 1:1 shared commit history in `repo_commits`
+    # (excluding downstream peers that contain target's own HEAD commit without being identical).
+    dag_fork_parent: str | None = None
+    dag_shared_commits: int = 0
+    dag_cands: list[tuple[int, int, float, str]] = []
+    for rid, cnt in dag_shared_commits_map.items():
+        if cnt <= 0 or rid not in peer_stats:
+            continue
+        # Skip peers that strictly descend from target's HEAD (target's HEAD is in peer's commits,
+        # while peer's HEAD != target's HEAD).
+        p_head = str(peer_heads.get(rid, {}).get("head_sha") or "")
+        if rid in peer_has_target_head and p_head and p_head != t_head:
+            continue
+        is_t0 = 1 if _effective_tier0_id(rid) is not None else 0
+        dag_cands.append((is_t0, cnt, float(peer_stats[rid]["shared_pct"]), rid))
+    if dag_cands:
+        dag_cands.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3]))
+        dag_fork_parent = dag_cands[0][3]
+        dag_shared_commits = dag_cands[0][1]
+
     return AttributionReport(
         repo_id=target_repo_id,
         commit_sha=t_head,
@@ -1106,6 +1249,8 @@ def compute_provenance_for_repo(
         lineage_state=lineage_state,
         primary_parent_repo_id=primary_parent,
         primary_evidence_class=primary_ev,
+        dag_fork_parent_repo_id=dag_fork_parent,
+        dag_shared_commits=dag_shared_commits,
         co_origin_peers=sorted(set(co_origin_peers)),
         slices=slices,
         edges=edges,

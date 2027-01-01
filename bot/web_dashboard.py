@@ -540,6 +540,12 @@ def build_dashboard_payload(
                     item["lineage"]["parent_pct"] = total_matched_pct if total_matched_pct > 0 else None
                     item["lineage"]["path"] = node_path(self_t0.node_id)
                 elif peer_comp and total_matched_pct >= 5.0:
+                    # 1. If commit-DAG history proved a 1:1 shared-commit fork parent (`dag_fork_parent_repo_id`),
+                    #    honor it directly for vertical Direct Lineage (even if lateral overlap is larger).
+                    dag_parent_raw = str(mat.get("dag_fork_parent_repo_id") or "")
+                    dag_parent_canon = _canon_slice_id(dag_parent_raw) if dag_parent_raw else ""
+                    dag_t0 = TIER0_BY_REPO_ID.get(dag_parent_canon) if dag_parent_canon else None
+
                     # Find deepest Tier 0 backbone node present in v4 slices (highest epoch_rank, tiebreak pct DESC).
                     t0_hits: list[tuple[int, float, Any]] = []
                     for ps in peer_comp:
@@ -553,7 +559,16 @@ def build_dashboard_payload(
                         or (TIER0_BY_REPO_ID[top_peer["id"]].node_id not in NODE_BY_ID)
                     )
 
-                    if t0_hits and t0_total_pct >= 5.0:
+                    if dag_t0 is not None and dag_t0.node_id in NODE_BY_ID:
+                        fam_id = dag_t0.family or "victory"
+                        fam_lbl, fam_col = family_meta(fam_id)
+                        item["lineage"]["primary_family"] = fam_id
+                        item["lineage"]["primary_family_label"] = fam_lbl
+                        item["lineage"]["primary_family_color"] = fam_col
+                        item["lineage"]["parent_node"] = dag_t0.node_id
+                        item["lineage"]["parent_pct"] = total_matched_pct
+                        item["lineage"]["path"] = list(node_path(dag_t0.node_id))
+                    elif t0_hits and t0_total_pct >= 5.0:
                         # Only step Direct Lineage down into a deeper child branch (`epoch_rank > 0`)
                         # when that branch contributes >= 10.0% exclusive tokens above its ancestors;
                         # smaller matches on deeper branches (e.g. 0.7% ReVIctory on Boxon) are lateral
@@ -615,6 +630,8 @@ def build_dashboard_payload(
                 "fp_version": mat.get("fp_version", 4),
                 "lineage_state": mat.get("lineage_state", ""),
                 "primary_parent_repo_id": mat.get("primary_parent_repo_id"),
+                "dag_fork_parent_repo_id": mat.get("dag_fork_parent_repo_id"),
+                "dag_shared_commits": int(mat.get("dag_shared_commits") or 0),
                 "denom_tokens": denom_tok,
                 "slices": folded_slices,
             }
