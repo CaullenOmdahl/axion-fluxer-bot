@@ -22,6 +22,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any
 from urllib.parse import urlparse
 
@@ -897,6 +898,8 @@ def _load_cached_report_details(
         "release_provenance": dict(rel_prov) if isinstance(rel_prov, dict) else {},
         "deep_summary": str(data.get("deep_summary") or "").strip()[:420],
         "security_capabilities": sec_names[:6],
+        "source_files": int(data.get("source_files") or 0),
+        "files_scanned": int(data.get("files_scanned") or 0),
     }
 
 
@@ -1027,6 +1030,7 @@ def lookup_axion_build(
             entries = memory.list_ledger_entries(limit=250)
         except Exception:
             entries = []
+        chosen_entry = None
         for e in entries:
             tail = (e.display_repo or e.repo_key).rsplit("/", 1)[-1]
             tail_norm = re.sub(r"[^a-z0-9]+", "", tail.lower())
@@ -1037,30 +1041,56 @@ def lookup_axion_build(
                 or (len(q_norm) >= 4 and q_norm in re.sub(r"[^a-z0-9]+", "", hay))
             )
             if is_hit:
-                matched_key = e.repo_key
-                ledger_info = {
-                    "repo_key": e.repo_key,
-                    "display_repo": e.display_repo or e.repo_key,
-                    "host": getattr(e, "host", "") or "",
-                    "url": getattr(e, "url", "") or "",
-                    "head_sha": getattr(e, "last_head_sha", "") or "",
-                    "last_validated_at": int(getattr(e, "last_validated_at", 0) or 0),
-                    "status": e.status,
-                    "verdict": e.last_verdict,
-                    "fidelity": e.last_fidelity,
-                    "dmca_risk": e.last_dmca_risk,
-                    "novel_pct": e.last_novel_pct,
-                    "report_url": f"{AXION_REPORT_BASE}/{e.repo_key}",
-                }
-                details = _load_cached_report_details(
-                    memory,
-                    e.repo_key,
-                    preferred_head_sha=str(getattr(e, "last_head_sha", "") or ""),
-                )
-                for dk, dv in details.items():
-                    if dv:
-                        ledger_info[dk] = dv
+                chosen_entry = e
                 break
+
+        # Fuzzy fallback for minor typos/misspellings (e.g. "bizzarelli" -> "Bizarelli22/...")
+        if chosen_entry is None and len(q_norm) >= 5:
+            best_ratio = 0.0
+            best_e = None
+            for e in entries:
+                disp = e.display_repo or e.repo_key
+                segs = [re.sub(r"[^a-z0-9]+", "", s.lower()) for s in re.split(r"[/_\-\s]+", disp) if s]
+                for seg in segs:
+                    if len(seg) < 4:
+                        continue
+                    # Compare full segment and digit-stripped prefix (e.g. "bizarelli22" -> "bizarelli")
+                    cands = {seg, re.sub(r"\d+$", "", seg)}
+                    for c_seg in cands:
+                        if len(c_seg) < 4:
+                            continue
+                        ratio = SequenceMatcher(None, q_norm, c_seg).ratio()
+                        if ratio > best_ratio:
+                            best_ratio = ratio
+                            best_e = e
+            if best_e is not None and best_ratio >= 0.78:
+                chosen_entry = best_e
+
+        if chosen_entry is not None:
+            e = chosen_entry
+            matched_key = e.repo_key
+            ledger_info = {
+                "repo_key": e.repo_key,
+                "display_repo": e.display_repo or e.repo_key,
+                "host": getattr(e, "host", "") or "",
+                "url": getattr(e, "url", "") or "",
+                "head_sha": getattr(e, "last_head_sha", "") or "",
+                "last_validated_at": int(getattr(e, "last_validated_at", 0) or 0),
+                "status": e.status,
+                "verdict": e.last_verdict,
+                "fidelity": e.last_fidelity,
+                "dmca_risk": e.last_dmca_risk,
+                "novel_pct": e.last_novel_pct,
+                "report_url": f"{AXION_REPORT_BASE}/{e.repo_key}",
+            }
+            details = _load_cached_report_details(
+                memory,
+                e.repo_key,
+                preferred_head_sha=str(getattr(e, "last_head_sha", "") or ""),
+            )
+            for dk, dv in details.items():
+                if dv:
+                    ledger_info[dk] = dv
 
     prov_info: dict[str, Any] = {}
     if provenance is not None:
@@ -1077,10 +1107,27 @@ def lookup_axion_build(
                     matched_key = rid
                     mat = m
                     break
+        if mat is None and len(q_norm) >= 5:
+            best_ratio = 0.0
+            best_pair: tuple[str, dict[str, Any]] | None = None
+            for rid, m in all_mat.items():
+                segs = [re.sub(r"[^a-z0-9]+", "", s.lower()) for s in re.split(r"[/_\-\s]+", rid) if s]
+                for seg in segs:
+                    c_seg = re.sub(r"\d+$", "", seg)
+                    if len(c_seg) < 4:
+                        continue
+                    ratio = SequenceMatcher(None, q_norm, c_seg).ratio()
+                    if ratio > best_ratio:
+                        best_ratio = ratio
+                        best_pair = (rid, m)
+            if best_pair is not None and best_ratio >= 0.78:
+                matched_key, mat = best_pair
         if isinstance(mat, dict):
             prov_info = {
                 "repo_key": matched_key,
                 "novel_pct": mat.get("novel_pct"),
+                "novel_tokens": mat.get("novel_tokens"),
+                "denom_tokens": mat.get("denom_tokens"),
                 "primary_origin": mat.get("primary_origin") or mat.get("dag_fork_parent_repo_id") or "",
                 "report_url": f"{AXION_REPORT_BASE}/{matched_key}",
             }
@@ -1346,7 +1393,14 @@ def _resolve_build_bundle(
     if ax:
         ax_bits: list[str] = []
         if ax.get("novel_pct") is not None:
-            ax_bits.append(f"Novel `{float(ax['novel_pct']):.1f}%`")
+            nov_s = f"Novel `{float(ax['novel_pct']):.1f}%`"
+            nt = ax.get("novel_tokens")
+            dt_tok = ax.get("denom_tokens")
+            if nt is not None and dt_tok:
+                nov_s += f" (`{int(nt):,}` / `{int(dt_tok):,}` tokens)"
+            ax_bits.append(nov_s)
+        if ax.get("source_files"):
+            ax_bits.append(f"`{int(ax['source_files']):,}` source files")
         if ax.get("primary_origin"):
             clean_orig = strip_repo_source_label(str(ax["primary_origin"]))
             if clean_orig:

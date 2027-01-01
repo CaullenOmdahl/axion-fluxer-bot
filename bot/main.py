@@ -1297,8 +1297,16 @@ class AxionBot:
                     )
                     return
 
-                reply_target_id = target_msg_id or message_id
-                question_text = target_text or parsed_ans.text
+                # If the moderator typed a custom question/prompt after `!a` while replying to another
+                # message, honor the moderator's explicit prompt as `question_text` and pass the
+                # replied-to message in `context_lines` instead of silently discarding `parsed_ans.text`.
+                has_custom_prompt = bool(parsed_ans.text and parsed_ans.text.strip())
+                if has_custom_prompt:
+                    question_text = parsed_ans.text.strip()
+                    reply_target_id = message_id
+                else:
+                    question_text = target_text
+                    reply_target_id = target_msg_id or message_id
 
                 cd_key = f"ans:{channel_id}:{parsed_ans.slug or reply_target_id}"
                 now = time.monotonic()
@@ -1314,6 +1322,9 @@ class AxionBot:
                         target_msg_id=target_msg_id or message_id,
                         exclude_ids={message_id, target_msg_id},
                     )
+                    if has_custom_prompt and target_text:
+                        t_user = str(((target_msg_obj or {}).get("author") or {}).get("username") or "user")
+                        ctx_lines.insert(0, f"[Replied-to message] {t_user}: {target_text[:450]}")
 
                 reply_text = await build_answer_reply(
                     slug=parsed_ans.slug,

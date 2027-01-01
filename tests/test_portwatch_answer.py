@@ -823,6 +823,42 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertEqual(legacy["title"], "WingVIn (main)")
         self.assertEqual(legacy["url"], "https://builds.dumawtf.com/report/rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho")
 
+    def test_fuzzy_build_lookup_and_token_counts_in_prompt(self) -> None:
+        class _ProvBiza:
+            def load_materialized_builds(self) -> dict[str, dict]:
+                return {
+                    "github.com/bizarelli22/bizarelli-tunga-automoveis-bta6": {
+                        "novel_pct": 6.7,
+                        "novel_tokens": 156088,
+                        "denom_tokens": 2316490,
+                        "primary_origin": "github.com/larpcity/larp",
+                    }
+                }
+
+        captured: list[str] = []
+
+        class _CaptureDS:
+            enabled = True
+
+            async def _chat(self, sys_prompt: str, user_content: str, **kwargs) -> str:
+                captured.append(str(user_content))
+                return "Bizarelli has 156,088 novel tokens (~6.7%)."
+
+        cache = _sample_pw_cache()
+        out = asyncio.run(
+            build_answer_reply(
+                question_text="Can you check bizzarelli's code for 900,000 commits per novel line?",
+                pw_cache=cache,
+                provenance=_ProvBiza(),
+                deepseek=_CaptureDS(),
+            )
+        )
+        self.assertIn("156,088", out)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("156,088", captured[0])
+        self.assertIn("2,316,490", captured[0])
+        self.assertIn("Novel `6.7%`", captured[0])
+
 
 if __name__ == "__main__":
     unittest.main()
