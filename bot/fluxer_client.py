@@ -157,6 +157,10 @@ class FluxerClient:
         INVARIANT: text can only notify everyone or a role when `notify_all` is set, so a
         reply that merely quotes "@everyone" never pings the server.
         """
+        if content:
+            from .source_sanitize import scrub_gtahub_mentions
+
+            content = scrub_gtahub_mentions(content)
         if len(content) > MAX_MESSAGE_CHARS:
             sent = None
             parts = split_message(content)

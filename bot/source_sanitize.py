@@ -52,6 +52,8 @@ _MARKDOWN_LINK_RX = re.compile(r"\[([^\]]+)\]\(<?(https?://[^)>\s]+)>?\)")
 _RAW_URL_RX = re.compile(r"<?(https?://[^\s>)\]]+)>?")
 _PAREN_RAD_RX = re.compile(r"\s*\(\s*rad:[A-Za-z0-9]{10,64}(?:@[A-Za-z0-9.-]+)?\s*\)", re.I)
 _BARE_RAD_RX = re.compile(r"\brad:[A-Za-z0-9]{10,64}(?:@[A-Za-z0-9.-]+)?\b", re.I)
+# Hard block on plain-text mentions of GTA Hub / gtahub in any chat output.
+_GTAHUB_MENTION_RX = re.compile(r"\b(?:git\.)?gta[\s_-]*hub(?:\.st)?\b", re.I)
 
 
 def _friendly_radicle(rid: str) -> str:
@@ -143,6 +145,22 @@ def strip_repo_source_label(raw: str) -> str:
     return text
 
 
+def scrub_gtahub_mentions(text: str) -> str:
+    """Scrub any plain-text mention of GTA Hub / gtahub (preserving masked `builds.dumawtf.com/report/` URLs)."""
+    out = text or ""
+    if not out:
+        return ""
+
+    def _repl_gtahub(m: re.Match[str]) -> str:
+        start = m.start()
+        prefix = out[max(0, start - 50) : start].lower()
+        if "builds.dumawtf.com/report/" in prefix:
+            return m.group(0)
+        return "an external third-party host"
+
+    return _GTAHUB_MENTION_RX.sub(_repl_gtahub, out)
+
+
 def sanitize_chat_sources(text: str) -> str:
     """Strip all source-host URLs, bare host prefixes, and raw Radicle IDs from chat text.
 
@@ -215,6 +233,16 @@ def sanitize_chat_sources(text: str) -> str:
         return _friendly_radicle(m.group(0))
 
     out = _BARE_RAD_RX.sub(_repl_bare_rad, out)
+
+    # 5. Never mention GTA Hub / gtahub in plain chat text (preserve report URL paths if masked).
+    def _repl_gtahub(m: re.Match[str]) -> str:
+        start = m.start()
+        prefix = out[max(0, start - 50) : start].lower()
+        if "builds.dumawtf.com/report/" in prefix:
+            return m.group(0)
+        return "an external third-party host"
+
+    out = _GTAHUB_MENTION_RX.sub(_repl_gtahub, out)
     return out
 
 

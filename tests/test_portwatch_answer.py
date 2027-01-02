@@ -143,7 +143,7 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertEqual(detect_macro_slug("Whats the best build right now for nvidia?"), "best")
         self.assertEqual(detect_macro_slug("Why tequila got removed from pw?"), "tequila")
         self.assertEqual(detect_macro_slug("Where can I find the download of tequila"), "tequila")
-        self.assertEqual(detect_macro_slug("you wont link ports to gtahub?"), "gtahub")
+        self.assertIsNone(detect_macro_slug("you wont link ports to gtahub?"))
         self.assertEqual(detect_macro_slug("how do I get my build listed on portwatch?"), "listing")
         self.assertEqual(detect_macro_slug("why aren't crypto memecoins allowed if donations are?"), "crypto")
         self.assertEqual(detect_macro_slug("vodka-continued is dead? codefloe is 404"), "vodka")
@@ -766,6 +766,9 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertNotIn("https://github.com/shadder6", cleaned)
         self.assertNotIn("codefloe.com", cleaned)
         self.assertNotIn("git.gtahub.st", cleaned)
+        scrubbed_hub = sanitize_chat_sources("PortWatch does not link to GTA Hub or gtahub.st.")
+        self.assertNotIn("gta hub", scrubbed_hub.lower())
+        self.assertNotIn("gtahub", scrubbed_hub.lower())
 
         # Validation embed never sets `url` to GitHub/Codefloe/gtahub
         rep = ValidationReport(
