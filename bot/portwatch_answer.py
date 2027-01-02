@@ -2265,7 +2265,7 @@ async def build_answer_reply(
                     user_payload,
                     tools=guild_tools,
                     execute_tool=exec_guild_tool,
-                    max_rounds=4,
+                    max_rounds=6,
                     max_tokens=900,
                     timeout=35.0,
                 )

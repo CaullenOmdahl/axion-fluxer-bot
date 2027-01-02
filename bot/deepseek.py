@@ -12,6 +12,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -262,7 +263,16 @@ class DeepSeekClient:
                 max_tokens,
                 data.get("usage"),
             )
-        return content
+        return self._strip_dsml_markup(content)
+
+    _DSML_BLOCK_RX = re.compile(r"<\s*[｜|]\s*DSML\s*[｜|][\s\S]*?(?:</\s*[｜|]\s*DSML\s*[｜|][^>]*>|$)", re.I)
+
+    @classmethod
+    def _strip_dsml_markup(cls, text: str) -> str:
+        """Strip any raw DeepSeek internal `<｜DSML｜...>` tool-call XML leaked into message content."""
+        if not text or "DSML" not in text:
+            return (text or "").strip()
+        return cls._DSML_BLOCK_RX.sub("", text).strip()
 
     async def chat_with_tools(
         self,
@@ -277,8 +287,8 @@ class DeepSeekClient:
     ) -> str:
         """Bounded single-turn chat with optional read-only tool calls (used by `!a`).
 
-        Falls back cleanly to `_chat` if no tools are provided, and enforces a strict round cap
-        so moderator quick-answers stay fast and never loop.
+        Falls back cleanly to `_chat` if no tools are provided, enforces a strict round cap,
+        and strips/recovers if DeepSeek V4.1 leaks raw `<｜DSML｜...>` tool XML into `content`.
         """
         if not tools:
             return await self._chat(system_prompt, user_content, max_tokens=max_tokens, timeout=timeout)
@@ -288,8 +298,20 @@ class DeepSeekClient:
             {"role": "user", "content": user_content},
         ]
         last_text = ""
+        used_tools = False
+        dsml_recovered = False
         for round_idx in range(max(1, max_rounds)):
             is_last = round_idx == max(1, max_rounds) - 1
+            if is_last and used_tools:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Tool-call limit reached. Do NOT call any more tools or output XML/DSML markup. "
+                            "Write your concise final answer now from the tool results already gathered."
+                        ),
+                    }
+                )
             payload: dict[str, Any] = {
                 "model": self._model,
                 "messages": messages,
@@ -337,17 +359,56 @@ class DeepSeekClient:
             resp.raise_for_status()
             data = resp.json()
             msg = (data.get("choices") or [{}])[0].get("message") or {}
-            text = str(msg.get("content") or "").strip()
+            raw_text = str(msg.get("content") or "").strip()
+            had_dsml = "DSML" in raw_text
+            text = self._strip_dsml_markup(raw_text)
             if text:
                 last_text = text
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls or is_last:
-                return text or last_text
+                if text:
+                    return text
+                if had_dsml and not dsml_recovered:
+                    dsml_recovered = True
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Do NOT output raw tool XML/DSML markup. Write your concise final answer "
+                                "in plain text using the tool results already gathered."
+                            ),
+                        }
+                    )
+                    # One final no-tools recovery call so raw DSML never reaches chat.
+                    rec_payload = {
+                        "model": self._model,
+                        "messages": messages,
+                        "temperature": 0.25,
+                        "max_tokens": max_tokens,
+                    }
+                    if self._is_commandcode():
+                        rec_payload["reasoning_effort"] = "low"
+                    rec_resp = await self._http.post(
+                        f"{self._base_url}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {self._api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=rec_payload,
+                        timeout=timeout,
+                    )
+                    if rec_resp.status_code == 200:
+                        rec_msg = (rec_resp.json().get("choices") or [{}])[0].get("message") or {}
+                        rec_clean = self._strip_dsml_markup(str(rec_msg.get("content") or ""))
+                        if rec_clean:
+                            return rec_clean
+                return last_text
 
+            used_tools = True
             messages.append(
                 {
                     "role": "assistant",
-                    "content": msg.get("content") or "",
+                    "content": text,
                     "tool_calls": tool_calls,
                 }
             )
