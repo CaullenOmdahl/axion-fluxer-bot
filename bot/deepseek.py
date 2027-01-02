@@ -282,8 +282,8 @@ class DeepSeekClient:
         tools: list[dict[str, Any]],
         execute_tool: Any,
         max_rounds: int = 4,
-        max_tokens: int = 2000,
-        timeout: float = 35.0,
+        max_tokens: int = 4000,
+        timeout: float = 45.0,
     ) -> str:
         """Bounded single-turn chat with optional read-only tool calls (used by `!a`).
 
@@ -322,7 +322,8 @@ class DeepSeekClient:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
             if self._is_commandcode():
-                payload["reasoning_effort"] = "medium"
+                # DeepSeek V4.1 supports off/low/high/max (no medium); give generous max_tokens instead.
+                payload["reasoning_effort"] = "low"
 
             resp: httpx.Response | None = None
             for attempt in range(3):
@@ -706,7 +707,8 @@ class DeepSeekClient:
                 "max_tokens": max_tokens,
             }
             if self._is_commandcode():
-                payload["reasoning_effort"] = "medium"
+                # DeepSeek V4.1 supports off/low/high/max (no medium); give generous max_tokens instead.
+                payload["reasoning_effort"] = "low"
             try:
                 for attempt in range(2):
                     resp = await self._http.post(

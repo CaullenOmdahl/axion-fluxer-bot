@@ -2266,11 +2266,11 @@ async def build_answer_reply(
                     tools=guild_tools,
                     execute_tool=exec_guild_tool,
                     max_rounds=6,
-                    max_tokens=2000,
+                    max_tokens=4000,
                     timeout=45.0,
                 )
             else:
-                reply = await deepseek._chat(sys_prompt, user_payload, max_tokens=900, timeout=30.0)
+                reply = await deepseek._chat(sys_prompt, user_payload, max_tokens=2000, timeout=35.0)
             if reply and reply.strip():
                 return _suppress_bare_urls(reply.strip())
         except Exception as exc:
