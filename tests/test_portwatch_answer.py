@@ -999,13 +999,19 @@ class PortWatchAnswerTests(unittest.TestCase):
 
         user_search = json.loads(asyncio.run(exec_tool("search_user_messages", {"username": "spicy"})))
         self.assertEqual(user_search["public_hits_returned"], 2)
-        self.assertEqual(user_search["profanity_or_insult_hits"], 1)
+        self.assertNotIn("profanity_or_insult_hits", user_search)
         self.assertTrue(all("private staff secret" not in m for m in user_search["messages"]))
+
+        # Opt-in profanity stats when explicitly requested for toxicity checks.
+        user_prof = json.loads(
+            asyncio.run(exec_tool("search_user_messages", {"username": "spicy", "include_profanity_stats": True}))
+        )
+        self.assertEqual(user_prof["profanity_or_insult_hits"], 1)
 
         # Any non-staff member can also be looked up by username, and server-wide keyword search works without username.
         non_staff = json.loads(asyncio.run(exec_tool("search_user_messages", {"username": "regular_user"})))
         self.assertEqual(non_staff["public_hits_returned"], 1)
-        self.assertEqual(non_staff["profanity_or_insult_hits"], 1)
+        self.assertNotIn("profanity_or_insult_hits", non_staff)
         kw_only = json.loads(asyncio.run(exec_tool("search_user_messages", {"query": "fuck"})))
         self.assertEqual(kw_only["public_hits_returned"], 1)
         self.assertIn("regular_user:", kw_only["messages"][0])
