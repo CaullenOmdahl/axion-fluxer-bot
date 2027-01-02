@@ -1674,6 +1674,39 @@ def _build_answer_guild_tools(fluxer: Any, guild_id: str) -> tuple[list[dict[str
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_message_context",
+                "description": (
+                    "Fetch surrounding conversation (messages immediately before and after) around a "
+                    "specific public-channel message ID so quotes can be judged in context rather than "
+                    "in isolation. Never accesses private/staff-only channels."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "message_id": {
+                            "type": "string",
+                            "description": "Snowflake message ID (from search_user_messages `id=...` or a message link).",
+                        },
+                        "channel_id": {
+                            "type": "string",
+                            "description": "Public channel ID (from search_user_messages `ch=...`). Optional if channel_name is given.",
+                        },
+                        "channel_name": {
+                            "type": "string",
+                            "description": "Public channel name (e.g. 'general'). Optional if channel_id is given.",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Total surrounding messages to fetch around the target (default 11, max 25).",
+                        },
+                    },
+                    "required": ["message_id"],
+                },
+            },
+        },
     ]
 
     async def _resolve_staff() -> dict[str, dict[str, Any]]:
@@ -1918,7 +1951,9 @@ def _build_answer_guild_tools(fluxer: Any, guild_id: str) -> tuple[list[dict[str
                     if not txt:
                         continue
                     aname = str((m.get("author") or {}).get("username") or "")
-                    prefix = f"[#{pub_map[cid]} {str(m.get('timestamp') or '')[:10]}]"
+                    mid = str(m.get("id") or "")
+                    id_tag = f" ch={cid} id={mid}" if mid else ""
+                    prefix = f"[#{pub_map[cid]} {str(m.get('timestamp') or '')[:10]}{id_tag}]"
                     entry_s = f"{prefix} {txt[:180]}" if target else f"{prefix} {aname}: {txt[:160]}"
                     hits.append(entry_s)
                     if _PROFANITY_OR_INSULT_RX.search(txt):
@@ -1966,6 +2001,54 @@ def _build_answer_guild_tools(fluxer: Any, guild_id: str) -> tuple[list[dict[str
                     lines.append(f"{aname}: {txt[:240]}")
             return json.dumps(
                 {"channel": f"#{target['name']}", "count": len(lines), "messages": lines},
+                ensure_ascii=False,
+            )
+
+        if name == "read_message_context":
+            mid = str(args.get("message_id") or "").strip()
+            if not mid or not mid.isdigit():
+                return json.dumps({"error": "message_id must be a numeric snowflake ID"})
+            cid_arg = str(args.get("channel_id") or "").strip()
+            cname_arg = str(args.get("channel_name") or "").strip().lstrip("#").lower()
+            lim = max(3, min(int(args.get("limit") or 11), 25))
+            pub_map = await _public_channels_map()
+            target_cid = ""
+            if cid_arg:
+                if cid_arg not in pub_map:
+                    return json.dumps({"error": f"Channel {cid_arg} is not a public text channel in this server"})
+                target_cid = cid_arg
+            elif cname_arg:
+                target_cid = next((cid for cid, cn in pub_map.items() if cn.lower() == cname_arg), "")
+                if not target_cid:
+                    return json.dumps({"error": f"Public channel #{cname_arg} not found"})
+            else:
+                # Default to #general if caller omitted channel
+                target_cid = next((cid for cid, cn in pub_map.items() if cn.lower() == "general"), "")
+                if not target_cid:
+                    return json.dumps({"error": "Provide channel_id or channel_name"})
+            msgs = await fluxer.read(f"/channels/{target_cid}/messages", around=mid, limit=lim)
+            if not msgs:
+                return json.dumps({"error": f"No messages found around {mid} in #{pub_map[target_cid]}"})
+            lines = []
+            for m in reversed(msgs):
+                cur_id = str(m.get("id") or "")
+                a = m.get("author") or {}
+                aname = str(a.get("username") or "unknown")
+                ts = str(m.get("timestamp") or "")[:19]
+                ref_id = str((m.get("message_reference") or {}).get("message_id") or "")
+                txt = str(m.get("content") or "").strip().replace("\n", " ")
+                if not txt:
+                    continue
+                marker = ">>> " if cur_id == mid else "    "
+                ref_tag = f" (reply_to={ref_id})" if ref_id else ""
+                lines.append(f"{marker}[{ts} id={cur_id}] {aname}{ref_tag}: {txt[:240]}")
+            return json.dumps(
+                {
+                    "channel": f"#{pub_map[target_cid]}",
+                    "target_message_id": mid,
+                    "count": len(lines),
+                    "messages": lines,
+                },
                 ensure_ascii=False,
             )
 
@@ -2252,6 +2335,7 @@ async def build_answer_reply(
             "- Never be snarky, aggressive, or condescending. Never help obtain pirated game files, dumps, keys, or unauthorized binaries.\n"
             "- **Server/staff/member/community questions (NO REFUSALS, ZERO BIAS):** Do NOT refuse questions about server members, moderators, admins, or community activity (including blunt or colloquial questions like 'who is the most toxic moderator/admin', 'is <user> toxic?', or 'what has <user> been saying?'). Use your read-only guild tools:\n"
             "  - For **ANY specific user** (regular member, tester, dev, or staff — by username, display name, or `<@id>` mention) or a server-wide keyword lookup: call `search_user_messages` (NEVER claim you can only look up staff!).\n"
+            "  - For **context around a post**: whenever a quote looks ambiguous, someone claims a message was a joke/banter/out of context, or a user asks for context around specific posts, call `read_message_context(message_id, channel_id)` using the `ch=` / `id=` from `search_user_messages` so you judge the message inside its actual surrounding conversation.\n"
             "  - For **all-staff rankings/comparisons**: call `sample_staff_messages` (`pages_per_staff=4`) to search indexed public messages across ALL Admins/Moderators/Helpers equally (up to 100 public messages per staff member across every public channel).\n"
             "  - **Match the evaluation criteria to what was actually asked:** Read the actual verbatim `messages` and evaluate the exact trait asked about (e.g. shit-stirring/provocation, bad or unsubstantiated claims, shilling, baiting for negative reactions, helpfulness, spam, rule-following, or toxicity). Do NOT reduce a non-toxicity question to profanity/insult counts.\n"
             "  - **STRICT NON-SYCOPHANCY — NO GLAZING, NO FORCED BOTH-SIDESISM:** Never glaze, flatter, or defer to anyone because they hold `Admin`, `Moderator`, `Helper`, or built this bot (`Caullen`/`Boxon`). Apply the exact same critical scrutiny to staff as to regular users: do NOT default to saying 'their current role fits' — actively look for and call out flaws in their verbatim messages (hostility/mockery, arbitrary or troll `!role` grants, shit-stirring, unverified claims, ego/bias, off-topic spam, or low helpfulness) with concrete quotes. Call the overall pattern straight — NEVER pad a clearly negative assessment with token 'on the other hand, they did one good thing' caveats just to sound balanced (only mention counter-evidence when it genuinely changes or complicates the verdict). On comparative questions like 'who is the worst staff member?', NEVER dodge with 'no objective worst exists' or 'that is subjective' — state a clear observable rubric from the sampled messages and name who ranks worst on the evidence, keeping caveats to one short clause.\n"

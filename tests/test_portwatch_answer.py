@@ -981,7 +981,13 @@ class PortWatchAnswerTests(unittest.TestCase):
         tool_names = [t["function"]["name"] for t in tools]
         self.assertEqual(
             tool_names,
-            ["list_guild_staff", "sample_staff_messages", "search_user_messages", "read_public_channel_recent"],
+            [
+                "list_guild_staff",
+                "sample_staff_messages",
+                "search_user_messages",
+                "read_public_channel_recent",
+                "read_message_context",
+            ],
         )
 
         staff_out = json.loads(asyncio.run(exec_tool("list_guild_staff", {})))
@@ -1016,9 +1022,18 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertEqual(kw_only["public_hits_returned"], 1)
         self.assertIn("regular_user:", kw_only["messages"][0])
 
-        # Private channels must never be readable via read_public_channel_recent.
+        # Private channels must never be readable via read_public_channel_recent or read_message_context.
         priv_out = json.loads(asyncio.run(exec_tool("read_public_channel_recent", {"channel_name": "mod-chat"})))
         self.assertIn("error", priv_out)
+        priv_ctx = json.loads(
+            asyncio.run(exec_tool("read_message_context", {"channel_id": "c_priv", "message_id": "9001"}))
+        )
+        self.assertIn("error", priv_ctx)
+        pub_ctx = json.loads(
+            asyncio.run(exec_tool("read_message_context", {"channel_id": "c_pub", "message_id": "9001", "limit": 5}))
+        )
+        self.assertEqual(pub_ctx["channel"], "#general")
+        self.assertGreaterEqual(pub_ctx["count"], 1)
 
         # Verify build_answer_reply passes guild tools + no-refusal prompt via chat_with_tools.
         captured_prompt: list[str] = []
@@ -1044,7 +1059,15 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertIn("admin_spicy", out)
         self.assertEqual(
             captured_tools,
-            [["list_guild_staff", "sample_staff_messages", "search_user_messages", "read_public_channel_recent"]],
+            [
+                [
+                    "list_guild_staff",
+                    "sample_staff_messages",
+                    "search_user_messages",
+                    "read_public_channel_recent",
+                    "read_message_context",
+                ]
+            ],
         )
         self.assertIn("Do NOT refuse questions about server members, moderators, admins", captured_prompt[0])
         self.assertIn("NEVER claim you can only look up staff", captured_prompt[0])
