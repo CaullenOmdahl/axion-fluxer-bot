@@ -958,6 +958,20 @@ class PortWatchAnswerTests(unittest.TestCase):
                             {"id": "m_priv", "channel_id": "c_priv", "author": {"id": "u2", "username": "admin_spicy"}, "content": "private staff secret fuck", "timestamp": now_iso},
                         ],
                     }
+                if uid == "u4":
+                    return {
+                        "total": 12,
+                        "messages": [
+                            {"id": "m4", "channel_id": "c_pub", "author": {"id": "u4", "username": "regular_user"}, "content": "fuck this", "timestamp": now_iso},
+                        ],
+                    }
+                if not uid and content:
+                    return {
+                        "total": 1,
+                        "messages": [
+                            {"id": "m4", "channel_id": "c_pub", "author": {"id": "u4", "username": "regular_user"}, "content": "fuck this", "timestamp": now_iso},
+                        ],
+                    }
                 return {"messages": [], "total": 0}
 
         tools, exec_tool = _build_answer_guild_tools(_FakeFluxer(), "g1")
@@ -982,7 +996,16 @@ class PortWatchAnswerTests(unittest.TestCase):
 
         user_search = json.loads(asyncio.run(exec_tool("search_user_messages", {"username": "spicy"})))
         self.assertEqual(user_search["public_hits_returned"], 2)
+        self.assertEqual(user_search["profanity_or_insult_hits"], 1)
         self.assertTrue(all("private staff secret" not in m for m in user_search["messages"]))
+
+        # Any non-staff member can also be looked up by username, and server-wide keyword search works without username.
+        non_staff = json.loads(asyncio.run(exec_tool("search_user_messages", {"username": "regular_user"})))
+        self.assertEqual(non_staff["public_hits_returned"], 1)
+        self.assertEqual(non_staff["profanity_or_insult_hits"], 1)
+        kw_only = json.loads(asyncio.run(exec_tool("search_user_messages", {"query": "fuck"})))
+        self.assertEqual(kw_only["public_hits_returned"], 1)
+        self.assertIn("regular_user:", kw_only["messages"][0])
 
         # Private channels must never be readable via read_public_channel_recent.
         priv_out = json.loads(asyncio.run(exec_tool("read_public_channel_recent", {"channel_name": "mod-chat"})))
@@ -1014,7 +1037,8 @@ class PortWatchAnswerTests(unittest.TestCase):
             captured_tools,
             [["list_guild_staff", "sample_staff_messages", "search_user_messages", "read_public_channel_recent"]],
         )
-        self.assertIn("Do NOT refuse questions about server moderators, admins", captured_prompt[0])
+        self.assertIn("Do NOT refuse questions about server members, moderators, admins", captured_prompt[0])
+        self.assertIn("NEVER claim you can only look up staff", captured_prompt[0])
 
 
 if __name__ == "__main__":
