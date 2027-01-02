@@ -322,7 +322,7 @@ class DeepSeekClient:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
             if self._is_commandcode():
-                payload["reasoning_effort"] = "low"
+                payload["reasoning_effort"] = "medium"
 
             resp: httpx.Response | None = None
             for attempt in range(3):
@@ -706,7 +706,7 @@ class DeepSeekClient:
                 "max_tokens": max_tokens,
             }
             if self._is_commandcode():
-                payload["reasoning_effort"] = "low"
+                payload["reasoning_effort"] = "medium"
             try:
                 for attempt in range(2):
                     resp = await self._http.post(
