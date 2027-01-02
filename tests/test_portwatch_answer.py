@@ -987,6 +987,9 @@ class PortWatchAnswerTests(unittest.TestCase):
                 "search_user_messages",
                 "read_public_channel_recent",
                 "read_message_context",
+                "query_portwatch_builds",
+                "search_gpu_benchmarks",
+                "read_bot_source",
             ],
         )
 
@@ -1035,6 +1038,50 @@ class PortWatchAnswerTests(unittest.TestCase):
         self.assertEqual(pub_ctx["channel"], "#general")
         self.assertGreaterEqual(pub_ctx["count"], 1)
 
+        # read_bot_source must allow tracked bot/*.py files and block private notes / secrets.
+        src_list = json.loads(asyncio.run(exec_tool("read_bot_source", {})))
+        self.assertIn("bot/portwatch_answer.py", src_list["files"])
+        self.assertNotIn("bot/owner_notes.md", src_list["files"])
+        blocked = json.loads(asyncio.run(exec_tool("read_bot_source", {"path": "bot/owner_notes.md"})))
+        self.assertIn("error", blocked)
+        blocked_env = json.loads(asyncio.run(exec_tool("read_bot_source", {"path": ".env"})))
+        self.assertIn("error", blocked_env)
+        src_read = json.loads(
+            asyncio.run(exec_tool("read_bot_source", {"path": "bot/portwatch_answer.py", "start_line": 1, "end_line": 5}))
+        )
+        self.assertIn("https://github.com/CaullenOmdahl/axion-fluxer-bot/blob/main/bot/portwatch_answer.py#L1-L5", src_read["permalink"])
+        self.assertEqual(len(src_read["lines"]), 5)
+
+        # Substring lookup must never false-match an unplayable score-0 build like "smooth" -> "Smoothlarp".
+        pw_sub = PortWatchFeedCache()
+        pw_sub.seed_for_test(
+            "community.json",
+            {
+                "builds": {
+                    "larp": {"name": "Smoothlarp", "repo": None, "status": "testing", "lab": {"score": 0, "playable": False}},
+                    "vodka-continued": {
+                        "name": "vodka-continued",
+                        "repo": "x/vodka",
+                        "status": "testing",
+                        "reports": 250,
+                        "fpsMedian": 30.6,
+                        "crashesPerHour": 0.28,
+                        "worksShare": 0.9,
+                        "gta": {"vramGb": 11},
+                        "lab": {"score": 97.6, "playable": True, "tracks": {"render": 0.93}},
+                        "seriesS1080": {"score": 95.1, "fpsMedian": 44.2, "reports": 11, "gta": {"vramGb": 6.7}, "lab": {"playable": True}},
+                        "features": {"lighting": 0.95, "shadows": 0.93},
+                    },
+                }
+            },
+        )
+        self.assertEqual(pw_sub.lookup_build("smooth"), {})
+        _, exec_with_pw = _build_answer_guild_tools(_FakeFluxer(), "g1", pw_cache=pw_sub)
+        q_out = json.loads(asyncio.run(exec_with_pw("query_portwatch_builds", {"gpu_vendor": "nvidia", "vram_gb": 8, "series_s": True})))
+        self.assertEqual(q_out["count"], 1)
+        self.assertEqual(q_out["builds"][0]["name"], "vodka-continued")
+        self.assertEqual(q_out["builds"][0]["series_s_1080"]["vram_gb"], 6.7)
+
         # Verify build_answer_reply passes guild tools + no-refusal prompt via chat_with_tools.
         captured_prompt: list[str] = []
         captured_tools: list[list[str]] = []
@@ -1066,6 +1113,9 @@ class PortWatchAnswerTests(unittest.TestCase):
                     "search_user_messages",
                     "read_public_channel_recent",
                     "read_message_context",
+                    "query_portwatch_builds",
+                    "search_gpu_benchmarks",
+                    "read_bot_source",
                 ]
             ],
         )

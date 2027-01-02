@@ -23,6 +23,7 @@ import re
 import time
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -32,6 +33,7 @@ from .pipeline_knowledge import select_pipeline_knowledge
 from .source_sanitize import sanitize_chat_sources, strip_repo_source_label
 
 logger = logging.getLogger("axion.pw_answer")
+BOT_PUBLIC_REPO_URL = "https://github.com/CaullenOmdahl/axion-fluxer-bot"
 
 PORTWATCH_DATA_BASE = "https://portwatch-vi.xyz/data"
 PORTWATCH_GUILD_ID = "1576681696193949697"
@@ -529,6 +531,13 @@ class PortWatchFeedCache:
                 prio = 2
             elif len(q) >= 5 and q in bid_norm:
                 prio = 1
+            # INVARIANT (no-substring-unplayable-false-match): Never let a loose substring match
+            # (e.g. adjective "smooth" -> "Smoothlarp") attach an unplayable / score-0 groundwork
+            # entry; require an exact name/id/tail match for unplayable builds.
+            if prio in (1, 3):
+                lab_b = b.get("lab") if isinstance(b.get("lab"), dict) else {}
+                if lab_b.get("playable") is False or (lab_b.get("score") in (0, None) and b.get("siteScore") in (0, None)):
+                    prio = 0
             if prio > 0 and (best_comm is None or prio > best_comm[0]):
                 best_comm = (prio, dict(b, _id=bid))
         if best_comm is not None:
@@ -1292,7 +1301,18 @@ def _format_live_best_builds(
         score = lab.get("score") if lab.get("score") is not None else b.get("siteScore")
         fps = b.get("fpsMedian") or b.get("refFps")
         reports = b.get("reports")
-        vram_gb = (b.get("gta") or {}).get("vramGb") if isinstance(b.get("gta"), dict) else None
+        gta_d = b.get("gta") if isinstance(b.get("gta"), dict) else {}
+        vram_gb = gta_d.get("vramGb")
+        # Prefer per-vendor filter metrics when a specific GPU vendor is requested.
+        filters = b.get("filters") if isinstance(b.get("filters"), dict) else {}
+        v_key = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}.get((gpu or "").lower(), "")
+        v_flt = filters.get(v_key) if v_key and isinstance(filters.get(v_key), dict) else {}
+        if v_flt:
+            v_gta = v_flt.get("gta") if isinstance(v_flt.get("gta"), dict) else {}
+            if v_flt.get("fpsMedian") is not None:
+                fps = v_flt.get("fpsMedian")
+            if v_gta.get("vramGb") is not None:
+                vram_gb = v_gta.get("vramGb")
         bits: list[str] = []
         if score is not None:
             bits.append(f"Score `{score}`")
@@ -1302,7 +1322,23 @@ def _format_live_best_builds(
             bits.append(f"{reports} reports")
         if vram_gb is not None:
             bits.append(f"~`{vram_gb}`GB VRAM")
+        cph = b.get("crashesPerHour")
+        if cph is not None:
+            bits.append(f"`{cph}` crashes/hr")
+        ws = b.get("worksShare")
+        if ws is not None:
+            bits.append(f"`{round(float(ws) * 100)}%` works")
+        # Surface verified Series S 1080p mode stats (critical for 6–8GB GPUs).
+        ss = b.get("seriesS1080") if isinstance(b.get("seriesS1080"), dict) else {}
+        ss_gta = ss.get("gta") if isinstance(ss.get("gta"), dict) else {}
+        ss_lab = ss.get("lab") if isinstance(ss.get("lab"), dict) else {}
+        if ss_lab.get("playable") and ss.get("fpsMedian") is not None:
+            ss_vram = f", ~`{ss_gta['vramGb']}`GB VRAM" if ss_gta.get("vramGb") is not None else ""
+            ss_sc = f"Score `{ss['score']}`, " if ss.get("score") else ""
+            bits.append(f"Series S 1080p: {ss_sc}~`{ss['fpsMedian']}` FPS{ss_vram} ({ss.get('reports') or 0} reports)")
         ax = lookup_axion_build(str(b.get("repo") or name), memory, provenance)
+        if ax.get("verdict"):
+            bits.append(f"Axion `{ax['verdict']}`")
         if ax.get("novel_pct") is not None:
             bits.append(f"Novel `{float(ax['novel_pct']):.1f}%`")
         detail = " · ".join(bits)
@@ -1573,11 +1609,46 @@ def _is_public_text_channel(ch: dict[str, Any], guild_id: str) -> bool:
     return True
 
 
-def _build_answer_guild_tools(fluxer: Any, guild_id: str) -> tuple[list[dict[str, Any]], Any]:
-    """Build read-only, unbiased guild staff & public chat analysis tools for `!a`.
+def _extract_message_text_with_embeds(m: dict[str, Any]) -> str:
+    """Return message `content` plus compact text from any rich embeds (e.g. LabBot benchmark cards)."""
+    parts: list[str] = []
+    txt = str(m.get("content") or "").strip()
+    if txt:
+        parts.append(txt)
+    for emb in (m.get("embeds") or [])[:2]:
+        if not isinstance(emb, dict):
+            continue
+        ebits: list[str] = []
+        title = str(emb.get("title") or "").strip()
+        desc = str(emb.get("description") or "").strip()
+        if title:
+            ebits.append(title)
+        if desc:
+            ebits.append(desc[:220])
+        for fld in (emb.get("fields") or [])[:6]:
+            if isinstance(fld, dict):
+                fn = str(fld.get("name") or "").strip()
+                fv = str(fld.get("value") or "").strip()
+                if fn or fv:
+                    ebits.append(f"{fn}: {fv}"[:100])
+        if ebits:
+            parts.append("[embed: " + " | ".join(ebits) + "]")
+    return " ".join(parts).strip()
+
+
+def _build_answer_guild_tools(
+    fluxer: Any,
+    guild_id: str,
+    *,
+    pw_cache: PortWatchFeedCache | None = None,
+    memory: Any | None = None,
+    provenance: Any | None = None,
+) -> tuple[list[dict[str, Any]], Any]:
+    """Build read-only, unbiased guild, benchmark, and bot-source transparency tools for `!a`.
 
     INVARIANT: Strictly read-only and strictly public-channel-only; applies identical sampling
-    windows and metrics across every moderator/admin with zero hardcoded user exemptions.
+    windows and metrics across every moderator/admin with zero hardcoded user exemptions, and
+    never exposes private notes, `.env`, or secret files via `read_bot_source`.
     """
     tool_defs: list[dict[str, Any]] = [
         {
@@ -1704,6 +1775,113 @@ def _build_answer_guild_tools(fluxer: Any, guild_id: str) -> tuple[list[dict[str
                         },
                     },
                     "required": ["message_id"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "query_portwatch_builds",
+                "description": (
+                    "Query live PortWatch Lab benchmark data (`community.json` + Axion Validator verdicts) "
+                    "filtered by GPU vendor, OS, VRAM budget, and Series S 1080p mode. Returns per-vendor "
+                    "FPS/VRAM, Series S 1080p stats, visual `features` scores (lighting/shadows/textures/RT), "
+                    "`crashesPerHour`, `worksShare`, and Axion verdict/novelty."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "gpu_vendor": {
+                            "type": "string",
+                            "description": "Optional GPU vendor filter: 'nvidia', 'amd', or 'intel'.",
+                        },
+                        "os": {
+                            "type": "string",
+                            "description": "Optional OS filter: 'windows' or 'linux'.",
+                        },
+                        "vram_gb": {
+                            "type": "number",
+                            "description": "Optional user VRAM in GB (e.g. 6, 8, 10, 12) to prioritize builds that fit (including Series S 1080p mode).",
+                        },
+                        "series_s": {
+                            "type": "boolean",
+                            "description": "If true, prioritize builds with verified playable Series S 1080p mode data (ideal for 6-8GB GPUs).",
+                        },
+                        "sort_by": {
+                            "type": "string",
+                            "description": "Sort metric: 'score' (default), 'vram', 'stability', 'render', or 'fps'.",
+                        },
+                        "include_unscored": {
+                            "type": "boolean",
+                            "description": "If true, also include unscored/groundwork builds (default false).",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Max builds to return (default 8, max 12).",
+                        },
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_gpu_benchmarks",
+                "description": (
+                    "Search PortWatch public benchmark & testing channels (#results, #evidence, #build-talk, "
+                    "#general) for real user-uploaded runs/reports on a specific GPU model (e.g. '4060', "
+                    "'1660 super', '3080', 'rx 6600'), including LabBot embed cards and recent #now-testing "
+                    "unscored experimental builds."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "gpu_query": {
+                            "type": "string",
+                            "description": "GPU model substring to search for (e.g. '4060', '1660 super', '3080').",
+                        },
+                        "build_name": {
+                            "type": "string",
+                            "description": "Optional build name to narrow the search (e.g. 'vodka', 'suspect').",
+                        },
+                        "include_now_testing": {
+                            "type": "boolean",
+                            "description": "If true (default), also include recent #now-testing announcements (clearly labeled unscored).",
+                        },
+                    },
+                    "required": ["gpu_query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_bot_source",
+                "description": (
+                    "Read or search Axion Bot's own public source code (tracked `bot/*.py` files and `README.md`) "
+                    "to answer transparency questions about how the bot, its prompts, tools, or validator scoring work. "
+                    f"Public repo: {BOT_PUBLIC_REPO_URL}"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative path such as 'bot/portwatch_answer.py' or 'bot/deepseek.py' (omit to list allowed files).",
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Optional case-insensitive keyword/substring to grep across allowed `bot/*.py` files.",
+                        },
+                        "start_line": {
+                            "type": "integer",
+                            "description": "1-based start line when reading `path` (default 1).",
+                        },
+                        "end_line": {
+                            "type": "integer",
+                            "description": "1-based end line when reading `path` (max 100 lines per call).",
+                        },
+                    },
                 },
             },
         },
@@ -1947,14 +2125,14 @@ def _build_answer_guild_tools(fluxer: Any, guild_id: str) -> tuple[list[dict[str
                     cid = str(m.get("channel_id") or "")
                     if cid not in pub_map:
                         continue
-                    txt = str(m.get("content") or "").strip()
+                    txt = _extract_message_text_with_embeds(m)
                     if not txt:
                         continue
                     aname = str((m.get("author") or {}).get("username") or "")
                     mid = str(m.get("id") or "")
                     id_tag = f" ch={cid} id={mid}" if mid else ""
                     prefix = f"[#{pub_map[cid]} {str(m.get('timestamp') or '')[:10]}{id_tag}]"
-                    entry_s = f"{prefix} {txt[:180]}" if target else f"{prefix} {aname}: {txt[:160]}"
+                    entry_s = f"{prefix} {txt[:220]}" if target else f"{prefix} {aname}: {txt[:200]}"
                     hits.append(entry_s)
                     if _PROFANITY_OR_INSULT_RX.search(txt):
                         prof_hits += 1
@@ -2052,6 +2230,244 @@ def _build_answer_guild_tools(fluxer: Any, guild_id: str) -> tuple[list[dict[str
                 ensure_ascii=False,
             )
 
+        if name == "query_portwatch_builds":
+            if pw_cache is None:
+                return json.dumps({"error": "PortWatch feed cache unavailable"})
+            await pw_cache.ensure_loaded(("community.json", "tracker.json"))
+            comm = pw_cache._data.get("community.json") or {}
+            builds_map = comm.get("builds") or {}
+            want_gpu = str(args.get("gpu_vendor") or "").strip().lower()
+            want_os = str(args.get("os") or "").strip().lower()
+            vram_cap = float(args["vram_gb"]) if args.get("vram_gb") is not None else None
+            want_ss = bool(args.get("series_s"))
+            sort_by = str(args.get("sort_by") or "score").strip().lower()
+            include_unscored = bool(args.get("include_unscored"))
+            lim = max(1, min(int(args.get("limit") or 8), 12))
+            v_key = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}.get(want_gpu, "")
+
+            rows: list[dict[str, Any]] = []
+            for bid, b in builds_map.items():
+                if not isinstance(b, dict):
+                    continue
+                status = str(b.get("status") or "").lower()
+                if status in ("retired", "nuked", "dmca", "removed", "flagged", "dead", "archived"):
+                    continue
+                lab = b.get("lab") if isinstance(b.get("lab"), dict) else {}
+                playable = bool(lab.get("playable"))
+                score = float(lab.get("score") if lab.get("score") is not None else (b.get("siteScore") or 0.0))
+                if not include_unscored and (not playable or score <= 0.0):
+                    continue
+
+                gpus = [str(g).lower() for g in (b.get("gpus") or []) if g]
+                plats = [str(p).lower() for p in (b.get("platforms") or []) if p]
+                name_low = f"{bid} {b.get('name') or ''}".lower()
+                if want_gpu:
+                    if gpus and not any(want_gpu in g or g in ("all", "both", "any") for g in gpus):
+                        continue
+                    if not gpus and want_gpu != "amd" and ("wingvin" in name_low or "rdna" in name_low):
+                        continue
+                if want_os:
+                    if plats and not any(want_os in p or p in ("all", "both", "any") for p in plats):
+                        continue
+                    if not plats and want_os == "windows" and "pengvin" in name_low:
+                        continue
+                    if not plats and want_os == "linux" and "wingvin" in name_low:
+                        continue
+
+                gta = b.get("gta") if isinstance(b.get("gta"), dict) else {}
+                filters = b.get("filters") if isinstance(b.get("filters"), dict) else {}
+                v_flt = filters.get(v_key) if v_key and isinstance(filters.get(v_key), dict) else {}
+                v_gta = v_flt.get("gta") if isinstance(v_flt.get("gta"), dict) else {}
+                ss = b.get("seriesS1080") if isinstance(b.get("seriesS1080"), dict) else {}
+                ss_gta = ss.get("gta") if isinstance(ss.get("gta"), dict) else {}
+                ss_lab = ss.get("lab") if isinstance(ss.get("lab"), dict) else {}
+                ss_playable = bool(ss_lab.get("playable"))
+                ss_vram = ss_gta.get("vramGb")
+                eff_vram = (
+                    ss_vram
+                    if (want_ss and ss_playable and ss_vram is not None)
+                    else (v_gta.get("vramGb") if v_gta.get("vramGb") is not None else gta.get("vramGb"))
+                )
+                eff_fps = (
+                    ss.get("fpsMedian")
+                    if (want_ss and ss_playable and ss.get("fpsMedian") is not None)
+                    else (v_flt.get("fpsMedian") if v_flt.get("fpsMedian") is not None else (b.get("fpsMedian") or b.get("refFps")))
+                )
+                cph = b.get("crashesPerHour")
+                ws = b.get("worksShare")
+                render_sc = (lab.get("tracks") or {}).get("render") if isinstance(lab.get("tracks"), dict) else None
+                feats = b.get("features") if isinstance(b.get("features"), dict) else {}
+                ax = lookup_axion_build(str(b.get("repo") or b.get("name") or bid), memory, provenance) if (memory or provenance) else {}
+                row = {
+                    "id": bid,
+                    "name": str(b.get("name") or bid),
+                    "score": score,
+                    "playable": playable,
+                    "reports": int(b.get("reports") or 0),
+                    "fps_median": eff_fps,
+                    "vram_gb": eff_vram,
+                    "crashes_per_hr": cph,
+                    "works_share_pct": round(float(ws) * 100, 1) if ws is not None else None,
+                    "render_score": render_sc,
+                    "by_vendor": b.get("byVendor") or {},
+                    "by_os": b.get("byOs") or {},
+                    "series_s_1080": (
+                        {
+                            "score": ss.get("score"),
+                            "playable": ss_playable,
+                            "fps_median": ss.get("fpsMedian"),
+                            "ref_fps": ss.get("refFps"),
+                            "vram_gb": ss_vram,
+                            "reports": int(ss.get("reports") or 0),
+                            "with_evidence": int(ss.get("withEvidence") or 0),
+                        }
+                        if ss
+                        else None
+                    ),
+                    "features": {k: v for k, v in feats.items() if v is not None},
+                    "axion": {
+                        "verdict": ax.get("verdict"),
+                        "novel_pct": ax.get("novel_pct"),
+                        "report_url": ax.get("report_url"),
+                    }
+                    if ax
+                    else None,
+                }
+                rows.append(row)
+
+            def _sort_key(r: dict[str, Any]) -> tuple[Any, ...]:
+                fits_vram = 1 if (vram_cap is not None and r["vram_gb"] is not None and float(r["vram_gb"]) <= vram_cap) else 0
+                has_ss = 1 if (want_ss and (r.get("series_s_1080") or {}).get("playable") and (r.get("series_s_1080") or {}).get("vram_gb") is not None) else 0
+                not_fail = 0 if str((r.get("axion") or {}).get("verdict") or "").upper() == "FAIL" else 1
+                if sort_by == "vram":
+                    return (not_fail, fits_vram, -(float(r["vram_gb"]) if r["vram_gb"] is not None else 99.0), r["score"])
+                if sort_by == "stability":
+                    return (not_fail, -(float(r["crashes_per_hr"]) if r["crashes_per_hr"] is not None else 9.0), float(r["works_share_pct"] or 0.0), r["score"])
+                if sort_by == "render":
+                    return (not_fail, float(r["render_score"] or 0.0), r["score"])
+                if sort_by == "fps":
+                    return (not_fail, fits_vram, float(r["fps_median"] or 0.0), r["score"])
+                return (not_fail, has_ss if want_ss else 0, fits_vram if vram_cap is not None else 0, r["score"], float(r["fps_median"] or 0.0))
+
+            rows.sort(key=_sort_key, reverse=True)
+            return json.dumps({"count": len(rows[:lim]), "builds": rows[:lim]}, ensure_ascii=False)
+
+        if name == "search_gpu_benchmarks":
+            gpu_q = str(args.get("gpu_query") or "").strip()
+            if not gpu_q:
+                return json.dumps({"error": "gpu_query is required"})
+            bname = str(args.get("build_name") or "").strip()
+            inc_nt = True if args.get("include_now_testing") is None else bool(args.get("include_now_testing"))
+            pub_map = await _public_channels_map()
+            bench_cids = [
+                cid for cid, cn in pub_map.items()
+                if cn.lower() in ("results", "evidence", "build-talk", "general", "testers-talk")
+            ]
+            q_str = f"{gpu_q} {bname}".strip()
+            hits: list[str] = []
+            if hasattr(fluxer, "search_messages"):
+                res = await fluxer.search_messages(
+                    guild_id,
+                    content=q_str,
+                    channel_ids=bench_cids or None,
+                    hits_per_page=25,
+                    page=1,
+                )
+                for m in (res.get("messages") or []):
+                    cid = str(m.get("channel_id") or "")
+                    if cid not in pub_map:
+                        continue
+                    txt = _extract_message_text_with_embeds(m)
+                    if not txt:
+                        continue
+                    aname = str((m.get("author") or {}).get("username") or "?")
+                    ts = str(m.get("timestamp") or "")[:10]
+                    hits.append(f"[#{pub_map[cid]} {ts}] {aname}: {txt[:260]}")
+            now_testing: list[str] = []
+            if inc_nt:
+                nt_cid = next((cid for cid, cn in pub_map.items() if cn.lower() == "now-testing"), "")
+                if nt_cid:
+                    nt_msgs = await fluxer.read(f"/channels/{nt_cid}/messages", limit=8)
+                    for m in (nt_msgs or []):
+                        txt = _extract_message_text_with_embeds(m)
+                        if txt:
+                            now_testing.append(f"[#now-testing UNSCORED {str(m.get('timestamp') or '')[:10]}] {txt[:180]}")
+            return json.dumps(
+                {
+                    "query": q_str,
+                    "benchmark_hits": hits[:25],
+                    "now_testing_unscored": now_testing[:8],
+                },
+                ensure_ascii=False,
+            )
+
+        if name == "read_bot_source":
+            repo_root = Path(__file__).resolve().parent.parent
+            bot_dir = repo_root / "bot"
+            # INVARIANT (public-source-only): NEVER expose private notes, .env, DBs, or anchor snapshots.
+            allowed_files: dict[str, Path] = {}
+            readme_p = repo_root / "README.md"
+            if readme_p.is_file():
+                allowed_files["README.md"] = readme_p
+            if bot_dir.is_dir():
+                for p in sorted(bot_dir.rglob("*.py")):
+                    rel = p.relative_to(repo_root).as_posix()
+                    if any(bad in rel for bad in ("anchor_snapshots", "seed_reports", "owner_notes")):
+                        continue
+                    allowed_files[rel] = p
+
+            req_path = str(args.get("path") or "").strip().lstrip("./")
+            req_query = str(args.get("query") or "").strip()
+            if req_query and not req_path:
+                ql = req_query.lower()
+                matches: list[str] = []
+                for rel, fp in allowed_files.items():
+                    try:
+                        for lineno, line in enumerate(fp.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                            if ql in line.lower():
+                                matches.append(f"{rel}:{lineno}: {line.strip()[:160]}")
+                                if len(matches) >= 25:
+                                    break
+                    except OSError:
+                        continue
+                    if len(matches) >= 25:
+                        break
+                return json.dumps(
+                    {"repo_url": BOT_PUBLIC_REPO_URL, "query": req_query, "matches": matches},
+                    ensure_ascii=False,
+                )
+            if not req_path:
+                return json.dumps(
+                    {"repo_url": BOT_PUBLIC_REPO_URL, "files": sorted(allowed_files.keys())},
+                    ensure_ascii=False,
+                )
+            fp = allowed_files.get(req_path)
+            if fp is None:
+                return json.dumps(
+                    {
+                        "error": f"File '{req_path}' is not in the public bot source allowlist.",
+                        "repo_url": BOT_PUBLIC_REPO_URL,
+                        "files": sorted(allowed_files.keys()),
+                    },
+                    ensure_ascii=False,
+                )
+            lines_all = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+            start = max(1, int(args.get("start_line") or 1))
+            end = min(len(lines_all), max(start, int(args.get("end_line") or (start + 79))))
+            if end - start >= 100:
+                end = start + 99
+            numbered = [f"{i}: {lines_all[i - 1]}" for i in range(start, end + 1)]
+            return json.dumps(
+                {
+                    "repo_url": BOT_PUBLIC_REPO_URL,
+                    "permalink": f"{BOT_PUBLIC_REPO_URL}/blob/main/{req_path}#L{start}-L{end}",
+                    "path": req_path,
+                    "total_lines": len(lines_all),
+                    "lines": numbered,
+                },
+                ensure_ascii=False,
+            )
+
         return json.dumps({"error": f"Unknown tool: {name}"})
 
     return tool_defs, execute_tool
@@ -2144,6 +2560,12 @@ async def build_answer_reply(
         "best", "good", "work", "working", "crash", "crashing", "vram", "nvidia",
         "windows", "linux", "game", "files", "download", "link", "github", "portwatch",
         "shader", "shaders", "save", "saves", "support", "native", "compared", "better",
+        "smooth", "visual", "quality", "glitch", "glitches", "screen", "monitor", "frame", "frames",
+        "stutter", "stuttering", "playable", "stable", "stability", "memory", "system", "driver",
+        "drivers", "settings", "medium", "ultra", "render", "rendering", "resolution", "upscaling",
+        "think", "would", "should", "could", "about", "around", "really", "between", "other",
+        "their", "there", "these", "those", "after", "before", "since", "still", "using", "running",
+        "playing", "worth", "safest", "fastest", "cleanest",
     }
     matched_bundles: list[dict[str, Any]] = []
     seen_toks: set[str] = set()
@@ -2326,7 +2748,8 @@ async def build_answer_reply(
             "- Follow multi-turn continuity: read `[Earlier in reply thread]` / `[Replied-to message]` and any `Axion (your previous reply)` lines carefully. If new evidence or a follow-up corrects something you said earlier, own it briefly and update the answer cleanly.\n"
             "- If an Axion Validator freshness notice states that a build's page is >24h old and queued for refresh, briefly mention in one short clause that our validator data is >24h old and a refresh is queued.\n"
             "- If an image or log attachment is provided (e.g. a crash popup, error screenshot, Task Manager / GPU specs, or VIrage error), read it directly and address what is shown.\n"
-            "- When the user gives their PC specs (in text or screenshot) and asks what build to play, give a direct, specific recommendation based on their GPU vendor, VRAM tier, and the live PortWatch builds provided (e.g. if tier=unplayable_low like 2GB-4GB GT 1030 / RX 6400, honestly say it is below realistic minimum specs; never recommend AMD-only builds like WingVIn/VDL-FSR to NVIDIA users).\n"
+            "- When the user gives their PC specs (in text or screenshot) and asks what build to play, call `query_portwatch_builds` (setting `series_s=true` and `vram_gb` for 6–8GB cards so verified Series S 1080p data is checked!) and optionally `search_gpu_benchmarks` to pull real user runs on their exact GPU. Give a direct, specific recommendation grounded in per-vendor FPS/VRAM, Series S 1080p mode, visual `features`, and `crashesPerHour`. **NEVER recommend a `playable: false`, `score == 0`, or Axion `FAIL` build as a primary pick when vetted playable builds exist.** If mentioning a `#now-testing` build, explicitly label it as unscored/experimental. (If tier=unplayable_low like 2GB–4GB GT 1030 / RX 6400, honestly say it is below realistic minimum specs; never recommend AMD-only builds like WingVIn/VDL-FSR to NVIDIA users.)\n"
+            f"- **Bot Transparency (Public Repo):** Your own source code is public at <{BOT_PUBLIC_REPO_URL}>. Whenever someone asks how you work, whether you are biased/rigged, what your prompt/rules are, or how validator scoring works, call `read_bot_source` and cite the exact file, line numbers, and GitHub permalink.\n"
             "- **BE CONCISE — ANSWER ONLY WHAT WAS ASKED:**\n"
             "  - Treat `Reference FAQ & policy snippets` strictly as background lookup context — pull ONLY the fact(s) that directly answer the user's question and NEVER volunteer unrelated details from a snippet (such as save-file locations, validator scores, or generic disclaimers) unless the user asked about them.\n"
             "  - Simple yes/no, status, or single-fact questions: **1–2 short sentences (~250 chars max)**. Never start with 'Short answer:', never tack on a second paragraph or parenthetical side-facts.\n"
@@ -2360,7 +2783,13 @@ async def build_answer_reply(
         )
         try:
             if fluxer is not None and guild_id and hasattr(deepseek, "chat_with_tools"):
-                guild_tools, exec_guild_tool = _build_answer_guild_tools(fluxer, guild_id)
+                guild_tools, exec_guild_tool = _build_answer_guild_tools(
+                    fluxer,
+                    guild_id,
+                    pw_cache=pw_cache,
+                    memory=memory,
+                    provenance=provenance,
+                )
                 reply = await deepseek.chat_with_tools(
                     sys_prompt,
                     user_payload,
